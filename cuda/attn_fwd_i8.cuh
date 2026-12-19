@@ -33,7 +33,8 @@ template<
 	const usize _HEAD_DIM,
 	const usize Q_STRIDE,
 	const usize KV_STRIDE,
-	const usize O_STRIDE
+	const usize O_STRIDE,
+	const f64 OUT_SCALE
 >
 struct AttnForward {
 	// Expose template parameters needed by dependent kernels.
@@ -318,12 +319,13 @@ struct AttnForward {
 			bot_stats.sum += shuffle_xor_sync(bot_stats.sum, 1);
 			bot_stats.sum += shuffle_xor_sync(bot_stats.sum, 2);
 
-			// Rescale, folding in normalization
+			// Keep log-sum-exp independent of the output scale.
 			top_L[h] = math::fast::logb(top_stats.sum) + top_stats.max;
 			bot_L[h] = math::fast::logb(bot_stats.sum) + bot_stats.max;
 
-			f32 top_rescale = math::fast::recip(top_stats.sum);
-			f32 bot_rescale = math::fast::recip(bot_stats.sum);
+			// Scale the entire weighted sum, including the sink, before INT8 rounding.
+			f32 top_rescale = math::fast::divide(f32(OUT_SCALE), top_stats.sum);
+			f32 bot_rescale = math::fast::divide(f32(OUT_SCALE), bot_stats.sum);
 
 			X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
 				X17_UNROLL for (usize j = 0; j < 2; ++j) {

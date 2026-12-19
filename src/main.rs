@@ -31,6 +31,7 @@ const N_HEADS: usize = 64;
 const ATTN_WIDTH: usize = N_HEADS * HEAD_DIM;
 const F_WIDTH: usize = 2048;
 const FIXED_I8_SCALE: f64 = 8.0;
+const V_SCALE_FIX: f64 = 1.5;
 const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
 
@@ -504,6 +505,7 @@ fn create_attn_kernel(
 		q_stride,
 		kv_stride,
 		o_stride,
+		out_scale: V_SCALE_FIX,
 	};
 
 	match attn::AttnKernel::new(

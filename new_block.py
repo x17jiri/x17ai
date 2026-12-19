@@ -9,8 +9,14 @@ from block_utils import *
 
 #---------------------------------------------------------------------------------------------------
 
+PROB_SCALE = 255.0  # Matches AttnForward::PROB_SCALE in cuda/attn_fwd_i8.cuh.
+
 def quantize(a):
 	return torch.clamp(torch.round(a * 8.0), -127.0, +127.0) / 8.0
+
+def quantize_prob_u8(p: torch.Tensor) -> torch.Tensor:
+	# After subtracting the row maximum, exp(score) is already in [0, 1].
+	return torch.round(p * PROB_SCALE) / PROB_SCALE
 
 def quantize_i8_codes(a: torch.Tensor) -> torch.Tensor:
 	return torch.clamp(torch.round(a * 8.0), -127.0, +127.0).to(torch.int32)
@@ -45,8 +51,6 @@ def create_inputs() -> None:
 
 	attn_k_weights = attn_kv_weights[:, 0, :, :]
 	attn_v_weights = attn_kv_weights[:, 1, :, :]
-	attn_v_weights *= V_SCALE_FIX
-	sinks_v *= V_SCALE_FIX
 
 	ffn_f_weights = new_randn(2*F_WIDTH, MODEL_DIM, generator=generator)
 	ffn_y_weights = new_randn(2*MODEL_DIM, F_WIDTH, generator=generator)
@@ -57,7 +61,7 @@ def create_inputs() -> None:
 	store_tensor(sinks_k, "sinks_k_f32.bin", expected_variance=1.0)
 	store_tensor(sinks_k, "sinks_k_i8.bin")
 	store_tensor(sinks_k, "sinks_k_i8.safetensors")
-	store_tensor(sinks_v, "sinks_v_f32.bin", expected_variance=V_SCALE_FIX*V_SCALE_FIX)
+	store_tensor(sinks_v, "sinks_v_f32.bin", expected_variance=1.0)
 	store_tensor(sinks_v, "sinks_v_i8.bin")
 	store_tensor(sinks_v, "sinks_v_i8.safetensors")
 	store_tensor(attn_temperature, "attn_temperature_f32.bin", expected_variance=0.0)
@@ -66,7 +70,7 @@ def create_inputs() -> None:
 	store_tensor(attn_q_weights, "attn_q_weights_i8.bin")
 	store_tensor(attn_q_weights, "attn_q_weights_i8.safetensors")
 	store_tensor(attn_k_weights, "attn_k_weights_f32.bin", expected_variance=1.0)
-	store_tensor(attn_v_weights, "attn_v_weights_f32.bin", expected_variance=V_SCALE_FIX*V_SCALE_FIX)
+	store_tensor(attn_v_weights, "attn_v_weights_f32.bin", expected_variance=1.0)
 	store_tensor(attn_kv_weights, "attn_kv_weights_f32.bin", expected_variance=1.0)
 	store_tensor(attn_kv_weights, "attn_kv_weights_i8.bin")
 	store_tensor(attn_kv_weights, "attn_kv_weights_i8.safetensors")
@@ -220,14 +224,13 @@ def attn_one_head(
 	P = torch.exp(S)
 	sum = P.sum(dim=1, keepdim=True)
 	LOG2_E = 1.0 / math.log(2.0)
-	l = (torch.log(sum) + max).squeeze(1) * LOG2_E + math.log2(255.0)
+	l = (torch.log(sum) + max).squeeze(1) * LOG2_E + math.log2(PROB_SCALE)
 
-	P = torch.cat((P[:, :1], quantize(P[:, 1:])), dim=1)
+	# CUDA rounds only real-token weights for P @ V. The sink and denominator stay unrounded.
+	P = torch.cat((P[:, :1], quantize_prob_u8(P[:, 1:])), dim=1)
 
 	o = P @ v
-
-	sum_recip = torch.reciprocal(sum)
-	o *= sum_recip
+	o *= V_SCALE_FIX / sum
 
 	return o, l, max.squeeze(1) * LOG2_E, bare_max
 

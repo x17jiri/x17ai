@@ -29,7 +29,8 @@ int main(int argc, char *argv[]) {
 		HEAD_DIM,
 		PACKED_DIM,
 		KV_PACKED_DIM,
-		PACKED_DIM
+		PACKED_DIM,
+		V_SCALE_FIX
 	>;
 
 	if (seq_len % AF::Q_PER_BLOCK != 0) {
