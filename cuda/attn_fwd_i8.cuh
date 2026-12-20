@@ -34,6 +34,7 @@ template<
 	const usize Q_STRIDE,
 	const usize KV_STRIDE,
 	const usize O_STRIDE,
+	const f64 QK_SCALE,
 	const f64 OUT_SCALE
 >
 struct AttnForward {
@@ -439,16 +440,14 @@ struct AttnForward {
 		//             - sink token
 		//             - NOT self
 		//         - `e_approx` is integer approximation of `e` and is used to ensure `ssmax >= 1`
-		//     - 1.0 / FIXED_I8_SCALE^2: because both inputs to the dot product
-		//       are scaled up by FIXED_I8_SCALE
+		//     - 1.0 / QK_SCALE undoes the product of the Q and K scales, including sink K.
 		// Since we're multiplying and dividing by logb(e), it cancels out, so:
-		//     temperature = BASE_TEMPERATURE * logb(n) / FIXED_I8_SCALE^2
+		//     temperature = BASE_TEMPERATURE * logb(n) / QK_SCALE
 		f32 row_temperature[OWNED_ROWS];
 		X17_UNROLL for (usize row = 0; row < OWNED_ROWS; ++row) {
 			constexpr u32 e_approx = 3;
-			constexpr f64 FIXED_I8_SCALE_2 = f64(b8::FIXED_I8_SCALE) * f64(b8::FIXED_I8_SCALE);
 			u32 n = std::min(window_size + 1 + e_approx, q_start + tid / 4 + (8*row + 1 + e_approx));
-			row_temperature[row] = f32(BASE_TEMPERATURE / FIXED_I8_SCALE_2) * math::fast::logb(f32(n));
+			row_temperature[row] = f32(BASE_TEMPERATURE / QK_SCALE) * math::fast::logb(f32(n));
 		}
 
 		// Per-head temperature parameter

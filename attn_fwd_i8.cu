@@ -30,6 +30,7 @@ int main(int argc, char *argv[]) {
 		PACKED_DIM,
 		KV_PACKED_DIM,
 		PACKED_DIM,
+		b8::FIXED_I8_SCALE * K_I8_SCALE,
 		V_SCALE_FIX
 	>;
 

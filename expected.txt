@@ -19,13 +19,13 @@ B outside [-126, +126]: 0
 A: tmp/block_torch/kv_i8.safetensors
 B: tmp/block_rust/kv_i8.safetensors
 Shape: [16384, 64, 64]
-A min/max:      -44 / 44
-B min/max:      -44 / 44
-A mean/var:     -1.257494e-03 / 6.413930e+01
-B mean/var:     -1.257390e-03 / 6.413929e+01
-Mismatched i8:  17/67108864 (0.00%)
+A min/max:      -71 / 72
+B min/max:      -71 / 72
+A mean/var:     -1.237407e-03 / 1.601388e+02
+B mean/var:     -1.237497e-03 / 1.601388e+02
+Mismatched i8:  26/67108864 (0.00%)
 Max abs diff:   1
-Abs diff == 1: 17/67108864 (0.00%)
+Abs diff == 1: 26/67108864 (0.00%)
 A outside [-100, +100]: 0
 B outside [-100, +100]: 0
 A outside [-126, +126]: 0
@@ -35,8 +35,8 @@ B outside [-126, +126]: 0
 A: tmp/block_torch/k_rrms_f32.safetensors
 B: tmp/block_rust/k_rrms_f32.safetensors
 Shape: [16384, 64]
-Max abs diff:     6.984919e-10
-Mean abs diff:    9.465317e-11
+Max abs diff:     1.396984e-09
+Mean abs diff:    1.893063e-10
 Max pct diff:     0.0000%, 0.0000%, 0.0000%, 0.0000%, 0.0000%, 0.0000%
   (MIN_MAG after scaling each tensor to variance 1:
                1e-6,     1e-5,     1e-4,     1e-3,     1e-2,     1e-1)
@@ -44,29 +44,28 @@ Exact f32 match:  634729/1048576 (60.53%)
 Raw exact bits:   634729/1048576 (60.53%)
 Signed-zero-only mismatches: 0
 Sign-flipped values: 0, largest magnitude: 0.000000e+00
-Within  1 ULP:     1038063/1048576 (99.00%)  example miss [120, 37]: ref=3.890147e-03, other=3.890146e-03, ulp=3
-Within  2 ULP:     1048564/1048576 (100.00%)  example miss [120, 37]: ref=3.890147e-03, other=3.890146e-03, ulp=3
+Within  1 ULP:     1038063/1048576 (99.00%)  example miss [120, 37]: ref=7.780293e-03, other=7.780292e-03, ulp=3
+Within  2 ULP:     1048564/1048576 (100.00%)  example miss [120, 37]: ref=7.780293e-03, other=7.780292e-03, ulp=3
 Within  3 ULP:     1048576/1048576 (100.00%)
 A non-finite: nan=0, +inf=0, -inf=0
 B non-finite: nan=0, +inf=0, -inf=0
-Worst abs mismatch at [120, 37]: ref=3.890147e-03, other=3.890146e-03
-Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [29, 7]: ref=2.597814e-03, other=2.597814e-03, pct=0.000023842%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [29, 7]: ref=2.597814e-03, other=2.597814e-03, pct=0.000023842%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [29, 7]: ref=2.597814e-03, other=2.597814e-03, pct=0.000023842%
+Worst abs mismatch at [120, 37]: ref=7.780293e-03, other=7.780292e-03
+Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [29, 7]: ref=5.195628e-03, other=5.195629e-03, pct=0.000023842%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [29, 7]: ref=5.195628e-03, other=5.195629e-03, pct=0.000023842%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [29, 7]: ref=5.195628e-03, other=5.195629e-03, pct=0.000023842%
 
 --- I8 Tensor Compare ---
 A: tmp/block_torch/attn_out_i8.safetensors
 B: tmp/block_rust/attn_out_i8.safetensors
 Shape: [16384, 2048]
-A min/max:      -57 / 61
-B min/max:      -57 / 61
-A mean/var:     -2.502143e-03 / 5.965687e+01
-B mean/var:     -2.484173e-03 / 5.966587e+01
-Mismatched i8:  755080/33554432 (2.25%)
-Max abs diff:   3
-Abs diff == 1: 755066/33554432 (2.25%)
-Abs diff == 2: 11/33554432 (0.00%)
-Abs diff == 3: 3/33554432 (0.00%)
+A min/max:      -58 / 61
+B min/max:      -58 / 61
+A mean/var:     -2.978086e-03 / 5.957313e+01
+B mean/var:     -2.986401e-03 / 5.958265e+01
+Mismatched i8:  756141/33554432 (2.25%)
+Max abs diff:   2
+Abs diff == 1: 756135/33554432 (2.25%)
+Abs diff == 2: 6/33554432 (0.00%)
 A outside [-100, +100]: 0
 B outside [-100, +100]: 0
 A outside [-126, +126]: 0
@@ -76,61 +75,61 @@ B outside [-126, +126]: 0
 A: tmp/block_torch/attn_l_f32.safetensors
 B: tmp/block_rust/attn_l_f32.safetensors
 Shape: [64, 16384]
-Max abs diff:     8.109512e-01
-Mean abs diff:    6.296995e-06
-Max pct diff:     1.0321%, 1.0321%, 1.0321%, 1.0321%, 1.0321%, 1.0321%
+Max abs diff:     2.927742e-01
+Mean abs diff:    6.619413e-06
+Max pct diff:     0.4640%, 0.4640%, 0.4640%, 0.4640%, 0.4640%, 0.4640%
   (MIN_MAG after scaling each tensor to variance 1:
                1e-6,     1e-5,     1e-4,     1e-3,     1e-2,     1e-1)
-Exact f32 match:  379839/1048576 (36.22%)
-Raw exact bits:   379839/1048576 (36.22%)
+Exact f32 match:  378730/1048576 (36.12%)
+Raw exact bits:   378730/1048576 (36.12%)
 Signed-zero-only mismatches: 0
 Sign-flipped values: 0, largest magnitude: 0.000000e+00
-Within  1 ULP:     948597/1048576 (90.47%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  2 ULP:     1043692/1048576 (99.53%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  3 ULP:     1046705/1048576 (99.82%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  4 ULP:     1046903/1048576 (99.84%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  5 ULP:     1047053/1048576 (99.85%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  6 ULP:     1047158/1048576 (99.86%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  7 ULP:     1047244/1048576 (99.87%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  8 ULP:     1047310/1048576 (99.88%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within  9 ULP:     1047381/1048576 (99.89%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
-Within 10 ULP:     1047442/1048576 (99.89%)  example miss [61, 12738]: ref=7.938081e+01, other=7.856986e+01, ulp=106293
+Within  1 ULP:     947499/1048576 (90.36%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  2 ULP:     1043314/1048576 (99.50%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  3 ULP:     1046400/1048576 (99.79%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  4 ULP:     1046644/1048576 (99.82%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  5 ULP:     1046796/1048576 (99.83%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  6 ULP:     1046923/1048576 (99.84%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  7 ULP:     1047016/1048576 (99.85%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  8 ULP:     1047107/1048576 (99.86%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within  9 ULP:     1047182/1048576 (99.87%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
+Within 10 ULP:     1047245/1048576 (99.87%)  example miss [46, 11926]: ref=6.309266e+01, other=6.338544e+01, ulp=76749
 A non-finite: nan=0, +inf=0, -inf=0
 B non-finite: nan=0, +inf=0, -inf=0
-Worst abs mismatch at [61, 12738]: ref=7.938081e+01, other=7.856986e+01
-Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [61, 12738]: ref=7.938081e+01, other=7.856986e+01, pct=1.032137871%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [61, 12738]: ref=7.938081e+01, other=7.856986e+01, pct=1.032137871%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [61, 12738]: ref=7.938081e+01, other=7.856986e+01, pct=1.032137871%
+Worst abs mismatch at [46, 11926]: ref=6.309266e+01, other=6.338544e+01
+Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [46, 11926]: ref=6.309266e+01, other=6.338544e+01, pct=0.464034081%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [46, 11926]: ref=6.309266e+01, other=6.338544e+01, pct=0.464034081%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [46, 11926]: ref=6.309266e+01, other=6.338544e+01, pct=0.464034081%
 
 --- F8 E4M3FN Tensor Compare ---
 A: tmp/block_torch/attn_y_f8.safetensors
 B: tmp/block_rust/attn_y_f8.safetensors
 Shape: [16384, 2048]
 Max abs diff:     1.000000e+00
-Mean abs diff:    1.240560e-02
-Max pct diff:     1000.0000%, 1000.0000%, 1000.0000%, 1000.0000%, 1000.0000%, 166.6667%
+Mean abs diff:    1.242667e-02
+Max pct diff:     1000.0000%, 1000.0000%, 1000.0000%, 1000.0000%, 1000.0000%, 214.2857%
   (MIN_MAG after scaling each tensor to variance 1:
                1e-6,     1e-5,     1e-4,     1e-3,     1e-2,     1e-1)
-Exact f8 value match: 23893657/33554432 (71.21%)
-Raw exact bytes:       23893657/33554432 (71.21%)
+Exact f8 value match: 23880525/33554432 (71.17%)
+Raw exact bytes:       23880525/33554432 (71.17%)
 Signed-zero-only mismatches: 0
-Sign-flipped values: 12063, largest magnitude: 2.343750e-01
-Within  1 ULP:     31221634/33554432 (93.05%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  2 ULP:     32255627/33554432 (96.13%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  3 ULP:     32664915/33554432 (97.35%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  4 ULP:     32877245/33554432 (97.98%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  5 ULP:     33003159/33554432 (98.36%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  6 ULP:     33082741/33554432 (98.59%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  7 ULP:     33136103/33554432 (98.75%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  8 ULP:     33211656/33554432 (98.98%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within  9 ULP:     33278677/33554432 (99.18%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
-Within 10 ULP:     33329419/33554432 (99.33%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Sign-flipped values: 12138, largest magnitude: 2.343750e-01
+Within  1 ULP:     31217868/33554432 (93.04%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  2 ULP:     32253774/33554432 (96.12%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  3 ULP:     32663182/33554432 (97.34%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  4 ULP:     32875142/33554432 (97.98%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  5 ULP:     33001419/33554432 (98.35%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  6 ULP:     33081313/33554432 (98.59%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  7 ULP:     33134210/33554432 (98.75%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  8 ULP:     33210089/33554432 (98.97%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within  9 ULP:     33277462/33554432 (99.17%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
+Within 10 ULP:     33328626/33554432 (99.33%)  example miss [0, 2019]: ref=1.171875e-01, other=-1.718750e-01, ulp=66
 A non-finite: nan=0, +inf=0, -inf=0
 B non-finite: nan=0, +inf=0, -inf=0
 Worst abs mismatch at [0, 698]: ref=7.000000e+00 (0x4e), other=6.000000e+00 (0x4c)
-Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [0, 151]: ref=-3.750000e-01, other=-1.406250e-01, pct=166.666671753%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [12149, 1211]: ref=-1.718750e-01, other=-1.562500e-02, pct=1000.000000000%
-Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [12149, 1211]: ref=-1.718750e-01, other=-1.562500e-02, pct=1000.000000000%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-1) at [7162, 1168]: ref=1.093750e-01, other=3.437500e-01, pct=214.285705566%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-2) at [9670, 1879]: ref=-1.562500e-02, other=-1.718750e-01, pct=1000.000000000%
+Worst pct mismatch (variance-1 MIN_MAG > 1e-3) at [9670, 1879]: ref=-1.562500e-02, other=-1.718750e-01, pct=1000.000000000%
 
 --- F8 E4M3FN Tensor Compare ---
 A: tmp/block_torch/ffn_f_f8.safetensors

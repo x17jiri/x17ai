@@ -13,6 +13,7 @@ namespace {
 	static constexpr usize Q_STRIDE = {{q_stride}};
 	static constexpr usize KV_STRIDE = {{kv_stride}};
 	static constexpr usize O_STRIDE = {{o_stride}};
+	static constexpr f64 QK_SCALE = {{qk_scale}};
 	static constexpr f64 OUT_SCALE = {{out_scale}};
 
 	using Kernel = AttnForward<
@@ -22,6 +23,7 @@ namespace {
 		Q_STRIDE,
 		KV_STRIDE,
 		O_STRIDE,
+		QK_SCALE,
 		OUT_SCALE
 	>;
 }

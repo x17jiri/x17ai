@@ -26,6 +26,8 @@ HEAD_DIM = int(config_value("HEAD_DIM"))
 F_WIDTH = int(config_value("F_WIDTH"))
 WINDOW_SIZE = int(config_value("WINDOW_SIZE"))
 L2_NORM_EPS = float(config_value("L2_NORM_EPS"))
+FIXED_I8_SCALE = 8.0
+K_I8_SCALE = float(config_value("K_I8_SCALE"))
 
 V_SCALE_FIX = float(config_value("V_SCALE_FIX"))
 
@@ -99,28 +101,48 @@ def safetensors_tensor_name(file_name: str) -> str:
 	base_name, _, _ = stem.rpartition("_")
 	return base_name
 
+def i8_scales(path: str | Path) -> tuple[float, ...]:
+	stem = Path(path).stem
+	if stem in ("k_i8", "sinks_k_i8"):
+		return (K_I8_SCALE,)
+	if stem == "kv_i8":
+		return (K_I8_SCALE, FIXED_I8_SCALE)
+	return (FIXED_I8_SCALE,)
+
+def scale_i8(data: torch.Tensor, path: str | Path, *, encode: bool) -> torch.Tensor:
+	scales = i8_scales(path)
+	if len(scales) == 1:
+		return data * scales[0] if encode else data / scales[0]
+	# Each packed head stores HEAD_DIM keys followed by HEAD_DIM values.
+	kv = data.reshape(-1, 2, HEAD_DIM)
+	scale = data.new_tensor(scales).reshape(1, 2, 1)
+	return (kv * scale if encode else kv / scale).reshape_as(data)
+
+def decode_i8(data: torch.Tensor, path: str | Path) -> torch.Tensor:
+	scaled = scale_i8(data.to(torch.float32), path, encode=False)
+	return scaled.masked_fill_(data == -128, math.nan)
+
 def load_tensor_with_dtype(path: Path, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
 	raw = path.read_bytes()
 	if dtype == torch.float32:
 		data = torch.frombuffer(bytearray(raw), dtype=torch.float32)
-		return load_stored_tensor(data, rows, cols, dtype)
+		return load_stored_tensor(data, rows, cols, dtype, path)
 	if dtype == torch.int8:
 		data = torch.frombuffer(bytearray(raw), dtype=torch.int8)
-		return load_stored_tensor(data, rows, cols, dtype)
+		return load_stored_tensor(data, rows, cols, dtype, path)
 	if dtype == torch.bfloat16:
 		data = torch.frombuffer(bytearray(raw), dtype=torch.int16)
-		return load_stored_tensor(data.view(torch.bfloat16), rows, cols, dtype)
+		return load_stored_tensor(data.view(torch.bfloat16), rows, cols, dtype, path)
 	if F8_DTYPE is not None and dtype == F8_DTYPE:
 		data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
-		return load_stored_tensor(data.view(F8_DTYPE), rows, cols, dtype)
+		return load_stored_tensor(data.view(F8_DTYPE), rows, cols, dtype, path)
 	raise ValueError(f"Unsupported tensor storage dtype: {dtype}")
 
-def load_stored_tensor(data: torch.Tensor, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
+def load_stored_tensor(data: torch.Tensor, rows: int, cols: int, dtype: torch.dtype, path: Path) -> torch.Tensor:
 	if data.dtype != dtype:
 		raise ValueError(f"Expected stored tensor dtype {tensor_storage_name(dtype)}, got {data.dtype}")
 	if dtype == torch.int8:
-		scaled = data.to(torch.float32) / 8.0
-		data = torch.where(data == -128, torch.full_like(scaled, math.nan), scaled)
+		data = decode_i8(data, path)
 	return data.reshape(rows, cols).to(my_device).to(my_dtype)
 
 def e4m3_ftz(tensor):
@@ -161,8 +183,8 @@ def store_tensor_with_dtype(
 		raw = stored.numpy().tobytes()
 		warn_tensor = stored.to(torch.float32)
 	elif dtype == torch.int8:
-		warn_tensor = data.to(data.to(torch.float32))
-		stored = torch.clamp(torch.round(warn_tensor * 8.0), -127.0, +127.0).to(torch.int8)
+		warn_tensor = data.to(torch.float32)
+		stored = torch.clamp(torch.round(scale_i8(warn_tensor, path, encode=True)), -127.0, +127.0).to(torch.int8)
 		raw = stored.numpy().tobytes()
 	elif dtype == torch.bfloat16:
 		stored = data.to(torch.bfloat16)
@@ -197,7 +219,7 @@ def load_tensor(tensor: str, rows: int, cols: int) -> torch.Tensor:
 		if len(tensors) != 1:
 			raise ValueError(f"Expected exactly one tensor in {path}, found {len(tensors)}")
 		stored = next(iter(tensors.values())).contiguous()
-		return load_stored_tensor(stored, rows, cols, dtype)
+		return load_stored_tensor(stored, rows, cols, dtype, path)
 	return load_tensor_with_dtype(path, rows, cols, dtype)
 
 def load_f32_tensor(tensor: str, rows: int, cols: int) -> torch.Tensor:

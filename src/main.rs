@@ -31,6 +31,7 @@ const N_HEADS: usize = 64;
 const ATTN_WIDTH: usize = N_HEADS * HEAD_DIM;
 const F_WIDTH: usize = 2048;
 const FIXED_I8_SCALE: f64 = 8.0;
+const K_I8_SCALE: f64 = 16.0;
 const V_SCALE_FIX: f64 = 1.5;
 const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
@@ -470,7 +471,11 @@ fn create_attn_kv_kernel(
 			value: f64::inv_sqrt(model_dim as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
 			description: format!("inv_sqrt({model_dim}) / FIXED_I8_SCALE**2").into(),
 		},
-		out_scale: gemm::Scale {
+		head_out_scale: gemm::Scale {
+			value: K_I8_SCALE,
+			description: "K_I8_SCALE".into(),
+		},
+		sep_out_scale: gemm::Scale {
 			value: FIXED_I8_SCALE,
 			description: "FIXED_I8_SCALE".into(),
 		},
@@ -505,6 +510,7 @@ fn create_attn_kernel(
 		q_stride,
 		kv_stride,
 		o_stride,
+		qk_scale: FIXED_I8_SCALE * K_I8_SCALE,
 		out_scale: V_SCALE_FIX,
 	};
 

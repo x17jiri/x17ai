@@ -11,15 +11,15 @@ from block_utils import *
 
 PROB_SCALE = 255.0  # Matches AttnForward::PROB_SCALE in cuda/attn_fwd_i8.cuh.
 
-def quantize(a):
-	return torch.clamp(torch.round(a * 8.0), -127.0, +127.0) / 8.0
+def quantize(a, scale=FIXED_I8_SCALE):
+	return torch.clamp(torch.round(a * scale), -127.0, +127.0) / scale
 
 def quantize_prob_u8(p: torch.Tensor) -> torch.Tensor:
 	# After subtracting the row maximum, exp(score) is already in [0, 1].
 	return torch.round(p * PROB_SCALE) / PROB_SCALE
 
-def quantize_i8_codes(a: torch.Tensor) -> torch.Tensor:
-	return torch.clamp(torch.round(a * 8.0), -127.0, +127.0).to(torch.int32)
+def quantize_i8_codes(a: torch.Tensor, scale: float = FIXED_I8_SCALE) -> torch.Tensor:
+	return torch.clamp(torch.round(a * scale), -127.0, +127.0).to(torch.int32)
 
 def quantize_e4m3(a):
 	return e4m3_ftz(a).to(F8_DTYPE).to(my_dtype)
@@ -198,7 +198,7 @@ def attn_one_head(
 	k = torch.cat((sink_k.unsqueeze(0), k), dim=0)
 	v = torch.cat((sink_v.unsqueeze(0), v), dim=0)
 	q_i32 = quantize_i8_codes(q)
-	k_i32 = quantize_i8_codes(k)
+	k_i32 = quantize_i8_codes(k, K_I8_SCALE)
 	bare_scores_i32 = torch.matmul(q_i32, k_i32.transpose(0, 1))
 
 	S = q @ k.transpose(0, 1)
@@ -277,12 +277,13 @@ def run_attn(run_full_attention: bool) -> None:
 
 	kv = kv.reshape(N_INPUTS, N_HEADS, 2*HEAD_DIM)
 	k, k_rrms = rms_norm(kv[..., :HEAD_DIM])
-	k_rrms /= 8.0 # The CUDA output is actually scaled by `FIXED_I8_SCALE`. Need to keep that in mind
+	# CUDA stores the multiplier from the raw INT32 accumulator to the K code.
+	k_rrms *= K_I8_SCALE / (FIXED_I8_SCALE ** 2)
 	v = kv[..., HEAD_DIM:] * scale
 	kv = torch.cat((k, v), dim=2)
 
 	q_i8 = quantize(q)
-	k_i8 = quantize(k)
+	k_i8 = quantize(k, K_I8_SCALE)
 	v_i8 = quantize(v)
 	kv_i8 = torch.cat((k_i8, v_i8), dim=2)
 

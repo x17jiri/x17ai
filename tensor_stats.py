@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import torch
+from block_utils import decode_i8, i8_scales
 
 if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
 	import matplotlib
@@ -27,8 +28,7 @@ def load_f32(path: str) -> torch.Tensor:
 def load_i8(path: str) -> torch.Tensor:
 	raw = Path(path).read_bytes()
 	data = torch.frombuffer(bytearray(raw), dtype=torch.int8)
-	scaled = data.to(torch.float32) / 8.0
-	return torch.where(data == -128, torch.full_like(scaled, math.nan), scaled)
+	return decode_i8(data, path)
 
 
 def load_tensor(path: str, dtype: str) -> torch.Tensor:
@@ -86,10 +86,10 @@ def summarize_values(values: torch.Tensor) -> tuple[float, float, float]:
 	return mean, std, var
 
 
-def plotted_quantization_step(dtype: str, reference_variance: float) -> float | None:
+def plotted_quantization_step(path: str, dtype: str, reference_variance: float) -> float | None:
 	if dtype != "i8":
 		return None
-	step = 1.0 / 8.0
+	step = 1.0 / max(i8_scales(path))
 	if reference_variance > 0.0:
 		step /= math.sqrt(reference_variance)
 	return step
@@ -124,7 +124,7 @@ def load_tensor_summary(tensor_file: str, dtype: str, var_file: str | None) -> d
 	if var_file is not None:
 		reference_variance = read_expected_variance(var_file)
 	plotted_values = normalize_values(finite, reference_variance)
-	plotted_step = plotted_quantization_step(dtype, reference_variance)
+	plotted_step = plotted_quantization_step(tensor_file, dtype, reference_variance)
 	mean, std, var = summarize_values(finite)
 	plotted_mean, plotted_std, plotted_var = summarize_values(plotted_values)
 	return {

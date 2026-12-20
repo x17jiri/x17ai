@@ -30,6 +30,7 @@ struct AttnCommonTemplate {
 	q_stride: usize,
 	kv_stride: usize,
 	o_stride: usize,
+	qk_scale: f64,
 	out_scale: f64,
 }
 
@@ -51,6 +52,8 @@ pub struct AttnKernelConfig {
 	pub q_stride: usize,
 	pub kv_stride: usize,
 	pub o_stride: usize,
+	/// Product of the Q and K fixed-point scales, including sink keys.
+	pub qk_scale: f64,
 	/// Applied during softmax normalization before rounding the output to INT8.
 	pub out_scale: f64,
 }
@@ -87,6 +90,11 @@ impl AttnKernelConfig {
 	}
 
 	fn validate(self, diag: &mut Diagnostics) -> Result<(), KernelGeneratorError> {
+		if !self.qk_scale.is_finite() || self.qk_scale <= 0.0 {
+			cold_path();
+			diag.add_error("attention kernel config requires a finite positive qk_scale".to_owned());
+			return Err(KernelGeneratorError);
+		}
 		if !self.out_scale.is_finite() {
 			cold_path();
 			diag.add_error("attention kernel config requires a finite out_scale".to_owned());
@@ -261,6 +269,7 @@ impl AttnKernel {
 			q_stride: config.q_stride,
 			kv_stride: config.kv_stride,
 			o_stride: config.o_stride,
+			qk_scale: config.qk_scale,
 			out_scale: config.out_scale,
 		};
 		kernel_build::write_generated_file(

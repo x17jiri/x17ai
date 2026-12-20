@@ -28,10 +28,11 @@ namespace Attn_kv_fwd {
 		>;
 
 	using Writer = b8::L2NormMatrixWriter<
+		b8::I8Store,
 		HEAD_DIM,
 		HEAD_DIM,
-		L2_NORM_EPS, math::constexpr_sqrt(f64(HEAD_DIM)),
-		math::constexpr_inv_sqrt(f64(config::MODEL_DIM)),
+		L2_NORM_EPS, K_I8_SCALE * math::constexpr_sqrt(f64(HEAD_DIM)),
+		math::constexpr_inv_sqrt(f64(config::MODEL_DIM)) / b8::FIXED_I8_SCALE,
 		InputLoader::M,
 		WeightLoader::K
 	>;

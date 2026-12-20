@@ -41,7 +41,8 @@ pub struct RMSNormConfig {
 	pub sep_dim: usize,
 
 	pub inp_scale: Scale,
-	pub out_scale: Scale,
+	pub head_out_scale: Scale,
+	pub sep_out_scale: Scale,
 }
 
 pub struct ResidualConfig {
@@ -116,7 +117,9 @@ impl EpilogueConfig for RMSNormConfig {
 
 	fn writer_template(&self, _c_cols: Option<NonZeroUsize>, _c_dtype: DType) -> BasicGemmWriterTemplate {
 		if !self.eps.is_finite() || self.eps < 0.0
-			|| !self.inp_scale.value.is_finite() || !self.out_scale.value.is_finite() {
+			|| !self.inp_scale.value.is_finite()
+			|| !self.head_out_scale.value.is_finite()
+			|| !self.sep_out_scale.value.is_finite() {
 			todo!("error for invalid values");
 		}
 
@@ -143,17 +146,17 @@ impl EpilogueConfig for RMSNormConfig {
 			head_dim: self.head_dim,
 			sep_dim: self.sep_dim,
 			eps_val: format_cpp_f64(self.eps),
-			head_scale_val: format_cpp_f64(self.out_scale.value * f64::sqrt(self.head_dim as f64)),
+			head_scale_val: format_cpp_f64(self.head_out_scale.value * f64::sqrt(self.head_dim as f64)),
 			head_scale_dscr: format!(
 				"({}) * sqrt({})",
-				self.out_scale.description.as_ref(),
+				self.head_out_scale.description.as_ref(),
 				self.head_dim,
 			),
-			sep_scale_val: format_cpp_f64(self.inp_scale.value * self.out_scale.value),
+			sep_scale_val: format_cpp_f64(self.inp_scale.value * self.sep_out_scale.value),
 			sep_scale_dscr: format!(
 				"({}) * ({})",
 				self.inp_scale.description.as_ref(),
-				self.out_scale.description.as_ref(),
+				self.sep_out_scale.description.as_ref(),
 			),
 			inp_scale_val: String::new(),
 			inp_scale_dscr: String::new(),
