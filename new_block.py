@@ -49,8 +49,16 @@ def create_inputs() -> None:
 	attn_kv_weights = new_randn(N_HEADS, 2, HEAD_DIM, MODEL_DIM, generator=generator)
 	attn_y_weights = new_randn(2*MODEL_DIM, ATTN_WIDTH, generator=generator)
 
-	attn_k_weights = attn_kv_weights[:, 0, :, :]
-	attn_v_weights = attn_kv_weights[:, 1, :, :]
+	# Draw all heads before slicing to keep the same seed-42 weights across layouts.
+	sinks_k = sinks_k[:N_LEARNED_HEADS]
+	attn_temperature = attn_temperature[:N_LEARNED_HEADS]
+	attn_q_weights = attn_q_weights[:Q_WIDTH]
+	attn_k_weights = attn_kv_weights[:N_LEARNED_HEADS, 0]
+	attn_v_weights = attn_kv_weights[:, 1]
+	attn_kv_weights = torch.cat((
+		attn_kv_weights[:N_LEARNED_HEADS].reshape(2*Q_WIDTH, MODEL_DIM),
+		attn_v_weights[N_LEARNED_HEADS:].reshape(ATTN_WIDTH - Q_WIDTH, MODEL_DIM),
+	))
 
 	ffn_f_weights = new_randn(2*F_WIDTH, MODEL_DIM, generator=generator)
 	ffn_y_weights = new_randn(2*MODEL_DIM, F_WIDTH, generator=generator)
@@ -234,6 +242,14 @@ def attn_one_head(
 
 	return o, l, max.squeeze(1) * LOG2_E, bare_max
 
+def positional_values(v: torch.Tensor, sinks_v: torch.Tensor) -> torch.Tensor:
+	"""Copy V at each head's lag, falling back to that head's sink before row zero."""
+	out = torch.empty_like(v)
+	for lag in range(v.shape[1]):
+		out[:lag, lag] = sinks_v[lag]
+		out[lag:, lag] = v[:max(0, v.shape[0] - lag), lag]
+	return out
+
 def attn(
 	q: torch.Tensor,
 	k: torch.Tensor,
@@ -255,37 +271,44 @@ def attn(
 		for h in range(n_heads)
 	]
 	out = torch.stack([head_out for head_out, _, _, _ in head_results], dim=1)
+	if v.shape[1] > n_heads:
+		fixed = positional_values(v[:, n_heads:], sinks_v[n_heads:])
+		out = torch.cat((out, fixed), dim=1)
 	l_values = torch.stack([head_l for _, head_l, _, _ in head_results], dim=1)
 	max_values = torch.stack([head_max for _, _, head_max, _ in head_results], dim=1)
 	bare_max_values = torch.stack([head_max_i32 for _, _, _, head_max_i32 in head_results], dim=1)
 	return out, l_values, max_values, bare_max_values
 
+def pack_kv(k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+	pairs = torch.stack((k, v[:, :k.shape[1]]), dim=2)
+	return torch.cat((pairs.flatten(1), v[:, k.shape[1]:].flatten(1)), dim=1)
+
 def run_attn(run_full_attention: bool) -> None:
 	x = load_tensor("x_i8.bin", N_INPUTS, MODEL_DIM)
-	sinks_k = load_tensor("sinks_k_i8.bin", N_HEADS, HEAD_DIM)
+	sinks_k = load_tensor("sinks_k_i8.bin", N_LEARNED_HEADS, HEAD_DIM)
 	sinks_v = load_tensor("sinks_v_i8.bin", N_HEADS, HEAD_DIM)
-	attn_temperature = load_tensor("attn_temperature_f32.bin", N_HEADS, 1)
-	q_weights = load_tensor("attn_q_weights_i8.bin", N_HEADS*HEAD_DIM, MODEL_DIM)
-	kv_weights = load_tensor("attn_kv_weights_i8.bin", 2*N_HEADS*HEAD_DIM, MODEL_DIM)
+	attn_temperature = load_tensor("attn_temperature_f32.bin", N_LEARNED_HEADS, 1)
+	q_weights = load_tensor("attn_q_weights_i8.bin", Q_WIDTH, MODEL_DIM)
+	kv_weights = load_tensor("attn_kv_weights_i8.bin", KV_WIDTH, MODEL_DIM)
 	y_weights = load_tensor("attn_y_weights_i8.bin", 2*MODEL_DIM, ATTN_WIDTH)
 
 	scale = torch.rsqrt(torch.tensor(float(MODEL_DIM)))
 	q = torch.matmul(x, q_weights.transpose(0, 1)) * scale
 	kv = torch.matmul(x, kv_weights.transpose(0, 1))
 
-	q = q.reshape(N_INPUTS, N_HEADS, HEAD_DIM)
+	q = q.reshape(N_INPUTS, N_LEARNED_HEADS, HEAD_DIM)
 
-	kv = kv.reshape(N_INPUTS, N_HEADS, 2*HEAD_DIM)
-	k, k_rrms = rms_norm(kv[..., :HEAD_DIM])
+	pairs = kv[:, :2*Q_WIDTH].reshape(N_INPUTS, N_LEARNED_HEADS, 2, HEAD_DIM)
+	k, k_rrms = rms_norm(pairs[:, :, 0])
 	# CUDA stores the multiplier from the raw INT32 accumulator to the K code.
 	k_rrms *= K_I8_SCALE / (FIXED_I8_SCALE ** 2)
-	v = kv[..., HEAD_DIM:] * scale
-	kv = torch.cat((k, v), dim=2)
+	fixed_v = kv[:, 2*Q_WIDTH:].reshape(N_INPUTS, N_POSITIONAL_HEADS, HEAD_DIM)
+	v = torch.cat((pairs[:, :, 1], fixed_v), dim=1) * scale
+	del pairs, fixed_v, kv
 
 	q_i8 = quantize(q)
 	k_i8 = quantize(k, K_I8_SCALE)
 	v_i8 = quantize(v)
-	kv_i8 = torch.cat((k_i8, v_i8), dim=2)
 
 	if run_full_attention:
 		attn_out, attn_l, attn_maxes, attn_maxes_i32 = attn(q_i8, k_i8, v_i8, sinks_k, sinks_v, attn_temperature)
@@ -306,7 +329,8 @@ def run_attn(run_full_attention: bool) -> None:
 	store_tensor(k_rrms.squeeze(-1), "k_rrms_f32.safetensors")
 	store_tensor(v, "v_f32.bin", expected_variance=1.0)
 	store_tensor(v_i8, "v_i8.bin")
-	store_tensor(kv, "kv_f32.bin", expected_variance=1.0)
+	store_tensor(pack_kv(k, v), "kv_f32.bin", expected_variance=1.0)
+	kv_i8 = pack_kv(k_i8, v_i8)
 	store_tensor(kv_i8, "kv_i8.bin")
 	store_tensor(kv_i8, "kv_i8.safetensors")
 	if run_full_attention:
@@ -325,7 +349,7 @@ def run_attn(run_full_attention: bool) -> None:
 		store_tensor(attn_y, "attn_y_f8.safetensors")
 	else:
 		store_cached_safetensors("attn_out_i8.bin", "attn_out_i8.safetensors", N_INPUTS, ATTN_WIDTH)
-		store_cached_safetensors("attn_l_f32.bin", "attn_l_f32.safetensors", N_HEADS, N_INPUTS)
+		store_cached_safetensors("attn_l_f32.bin", "attn_l_f32.safetensors", N_LEARNED_HEADS, N_INPUTS)
 		store_cached_safetensors("attn_y_i8.bin", "attn_y_i8.safetensors", N_INPUTS, MODEL_DIM)
 
 #---------------------------------------------------------------------------------------------------

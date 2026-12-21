@@ -19,7 +19,7 @@ int main(int argc, char *argv[]) {
 	constexpr usize HEADS_PER_KERNEL = 4;
 	constexpr usize SCORE_DUMP_HEAD = 22;
 	constexpr usize PACKED_DIM = N_HEADS * HEAD_DIM;
-	constexpr usize KV_PACKED_DIM = 2 * PACKED_DIM;
+	constexpr usize KV_PACKED_DIM = KV_WIDTH;
 
 	static_assert(MODEL_DIM == N_HEADS * HEAD_DIM);
 
@@ -27,11 +27,12 @@ int main(int argc, char *argv[]) {
 		N_HEADS,
 		HEADS_PER_KERNEL,
 		HEAD_DIM,
-		PACKED_DIM,
+		Q_WIDTH,
 		KV_PACKED_DIM,
 		PACKED_DIM,
 		b8::FIXED_I8_SCALE * K_I8_SCALE,
-		V_SCALE_FIX
+		V_SCALE_FIX,
+		N_LEARNED_HEADS
 	>;
 
 	if (seq_len % AF::Q_PER_BLOCK != 0) {
@@ -42,7 +43,7 @@ int main(int argc, char *argv[]) {
 	std::vector<b8::FixedI8> h_Q = load_i8_tensor(
 		torch_tensor_path("q_i8.bin"),
 		seq_len,
-		PACKED_DIM
+		Q_WIDTH
 	);
 	std::vector<b8::FixedI8> h_KV = load_i8_tensor(
 		torch_tensor_path("kv_i8.bin"),
@@ -51,7 +52,7 @@ int main(int argc, char *argv[]) {
 	);
 	std::vector<b8::FixedI8> h_sink_k = load_i8_tensor(
 		torch_tensor_path("sinks_k_i8.bin"),
-		N_HEADS,
+		N_LEARNED_HEADS,
 		HEAD_DIM
 	);
 	std::vector<b8::FixedI8> h_sink_v = load_i8_tensor(
@@ -61,12 +62,12 @@ int main(int argc, char *argv[]) {
 	);
 	std::vector<f32> h_attn_temperature = load_f32_tensor(
 		torch_tensor_path("attn_temperature_f32.bin"),
-		N_HEADS,
+		N_LEARNED_HEADS,
 		1
 	);
 	std::vector<i32> h_maxes;
 	if (cli.use_torch_maxes && std::filesystem::exists(torch_tensor_path("attn_maxes_i32.bin"))) {
-		h_maxes = load_i32_tensor(torch_tensor_path("attn_maxes_i32.bin"), N_HEADS, seq_len);
+		h_maxes = load_i32_tensor(torch_tensor_path("attn_maxes_i32.bin"), N_LEARNED_HEADS, seq_len);
 		if (h_maxes.empty()) {
 			return 1;
 		}
@@ -80,7 +81,7 @@ int main(int argc, char *argv[]) {
 
 	std::vector<b8::FixedI8> h_out_i8(seq_len * PACKED_DIM);
 	std::vector<bf16> h_out(h_out_i8.size());
-	std::vector<f32> h_L(N_HEADS * seq_len);
+	std::vector<f32> h_L(N_LEARNED_HEADS * seq_len);
 
 	b8::FixedI8 *d_Q = nullptr;
 	b8::FixedI8 *d_KV = nullptr;
@@ -179,7 +180,7 @@ int main(int argc, char *argv[]) {
 
 	float median_ms = times_ms[num_runs / 2];
 	float min_ms = times_ms[0];
-	double tflops = AF::flops(seq_len, WINDOW_SIZE) * N_HEADS / (median_ms * 1e-3) / 1e12;
+	double tflops = AF::flops(seq_len, WINDOW_SIZE) * N_LEARNED_HEADS / (median_ms * 1e-3) / 1e12;
 	printf("Kernel time over %d runs: median %.3f ms  min %.3f ms\n", num_runs, median_ms, min_ms);
 	printf("TFLOPS: %.2f\n", tflops);
 
@@ -193,7 +194,7 @@ int main(int argc, char *argv[]) {
 	std::filesystem::create_directories("tmp/block_cuda");
 	store_i8_tensor("tmp/block_cuda/attn_out_i8.bin", h_out_i8, seq_len, PACKED_DIM);
 	store_tensor("tmp/block_cuda/attn_out.bin", h_out, seq_len, PACKED_DIM);
-	store_f32_tensor("tmp/block_cuda/attn_L_f32.bin", h_L, N_HEADS, seq_len);
+	store_f32_tensor("tmp/block_cuda/attn_L_f32.bin", h_L, N_LEARNED_HEADS, seq_len);
 	printf("Wrote raw score dump for head %u\n", SCORE_DUMP_HEAD);
 
 	printf("Used SMEM per kernel: %u\n", AF::SMEM_BYTES);

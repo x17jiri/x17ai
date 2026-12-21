@@ -21,6 +21,7 @@ pub struct BasicGemmWriterTemplate {
 	pub c_stride_expr: &'static str,
 	pub head_dim: usize,
 	pub sep_dim: usize,
+	pub n_heads: usize,
 	pub eps_val: String,
 	pub head_scale_val: String,
 	pub head_scale_dscr: String,

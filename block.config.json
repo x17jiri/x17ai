@@ -3,6 +3,7 @@
 	"MODEL_DIM": 2048,
 	"HEAD_DIM": 32,
 	"N_HEADS": 64,
+	"N_POSITIONAL_HEADS": 4, // Trailing heads copy V at consecutive lags starting at zero.
 
 	"F_WIDTH": 2048,
 	"WINDOW_SIZE": 0,
@@ -11,4 +12,7 @@
 	"V_SCALE_FIX": 1.5, // Scale the normalized attention output before INT8 rounding.
 
 	"ATTN_WIDTH": { "type": "usize", "expr": "N_HEADS*HEAD_DIM" },
+	"N_LEARNED_HEADS": { "type": "usize", "expr": "N_HEADS-N_POSITIONAL_HEADS" },
+	"Q_WIDTH": { "type": "usize", "expr": "N_LEARNED_HEADS*HEAD_DIM" },
+	"KV_WIDTH": { "type": "usize", "expr": "Q_WIDTH+ATTN_WIDTH" },
 }

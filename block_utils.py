@@ -22,6 +22,10 @@ def config_value(name: str):
 N_INPUTS = int(config_value("seq_len"))
 MODEL_DIM = int(config_value("MODEL_DIM"))
 N_HEADS = int(config_value("N_HEADS"))
+N_POSITIONAL_HEADS = int(config_value("N_POSITIONAL_HEADS"))
+if not 0 <= N_POSITIONAL_HEADS < N_HEADS or N_POSITIONAL_HEADS % 4:
+	raise ValueError("N_POSITIONAL_HEADS must be a nonnegative multiple of four smaller than N_HEADS")
+N_LEARNED_HEADS = N_HEADS - N_POSITIONAL_HEADS
 HEAD_DIM = int(config_value("HEAD_DIM"))
 F_WIDTH = int(config_value("F_WIDTH"))
 WINDOW_SIZE = int(config_value("WINDOW_SIZE"))
@@ -40,6 +44,8 @@ GELU_VAR_FIX = math.sqrt(GELU_VAR_FIX_2)
 # Each split projection should see unit total input variance, so each coordinate of the
 # GeGLU output should contribute variance about 1 / branch_width.
 ATTN_WIDTH = N_HEADS * HEAD_DIM
+Q_WIDTH = N_LEARNED_HEADS * HEAD_DIM
+KV_WIDTH = Q_WIDTH + ATTN_WIDTH
 ATTN_GEGLU_SCALE = math.sqrt(GELU_VAR_FIX_2 / ATTN_WIDTH)
 F_GEGLU_SCALE = math.sqrt(GELU_VAR_FIX_2 / F_WIDTH)
 
@@ -113,9 +119,10 @@ def scale_i8(data: torch.Tensor, path: str | Path, *, encode: bool) -> torch.Ten
 	scales = i8_scales(path)
 	if len(scales) == 1:
 		return data * scales[0] if encode else data / scales[0]
-	# Each packed head stores HEAD_DIM keys followed by HEAD_DIM values.
-	kv = data.reshape(-1, 2, HEAD_DIM)
-	scale = data.new_tensor(scales).reshape(1, 2, 1)
+	# Only the learned prefix alternates K and V. All remaining vectors are V.
+	kv = data.reshape(-1, KV_WIDTH)
+	scale = data.new_full((KV_WIDTH,), scales[1])
+	scale[:2*Q_WIDTH].view(N_LEARNED_HEADS, 2, HEAD_DIM)[:, 0] = scales[0]
 	return (kv * scale if encode else kv / scale).reshape_as(data)
 
 def decode_i8(data: torch.Tensor, path: str | Path) -> torch.Tensor:

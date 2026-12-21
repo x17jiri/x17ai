@@ -73,7 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		device.clone(),
 	)?;
 	let (n_inputs, model_dim, q_proj_outputs) = validate_attn_q_inputs(&x, &q_weights)?;
-	let kv_proj_outputs = validate_attn_kv_inputs(&x, &kv_weights, model_dim)?;
+	// Only learned heads have Q rows. The KV suffix contains the remaining V rows.
+	let learned_heads = q_proj_outputs / HEAD_DIM;
+	let positional_heads = N_HEADS - learned_heads;
+	let kv_proj_outputs = validate_attn_kv_inputs(&x, &kv_weights, model_dim, q_proj_outputs)?;
 	let ffn_f_proj_outputs = validate_ffn_f_inputs(&x, &ffn_f_weights, model_dim)?;
 	let ffn_y_proj_outputs = validate_ffn_y_inputs(&ffn_y_weights, model_dim, F_WIDTH)?;
 	let attn_y_proj_outputs = validate_attn_y_inputs(&attn_y_weights, model_dim, ATTN_WIDTH)?;
@@ -81,9 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	let q = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
 	let kv = Tensor::new_empty(&[n_inputs, kv_proj_outputs], DType::Int8, device.clone())?;
-	let k_rrms = Tensor::new_empty(&[n_inputs, N_HEADS], DType::F32, device.clone())?;
-	let attn_out = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
-	let attn_l = Tensor::new_empty(&[N_HEADS, n_inputs], DType::F32, device.clone())?;
+	let k_rrms = Tensor::new_empty(&[n_inputs, learned_heads], DType::F32, device.clone())?;
+	let attn_out = Tensor::new_empty(&[n_inputs, ATTN_WIDTH], DType::Int8, device.clone())?;
+	let attn_l = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
 	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
 	let ffn_f = Tensor::new_empty(&[n_inputs, F_WIDTH], DType::E4m3, device.clone())?;
 	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
@@ -110,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		device.clone(),
 		model_dim,
 		kv_proj_outputs,
-		HEAD_DIM,
+		learned_heads,
 		&mut kv_diagnostics,
 	) {
 		Ok(kernel) => {
@@ -129,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		device.clone(),
 		q_proj_outputs,
 		kv_proj_outputs,
-		q_proj_outputs,
+		learned_heads,
 		&mut attn_diagnostics,
 	) {
 		Ok(kernel) => {
@@ -257,7 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	ffn_y_timer.stop()?;
 
 	let q = q.to_cpu()?;
-	let kv = kv.to_cpu()?.reshape(&[n_inputs, N_HEADS, 2, HEAD_DIM])?;
+	let kv = kv.to_cpu()?;
 	let k_rrms = k_rrms.to_cpu()?;
 	let attn_out = attn_out.to_cpu()?;
 	let attn_l = attn_l.to_cpu()?;
@@ -332,6 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		attn_temperature.bytes()
 	);
 	println!("dimensions:");
+	println!("\tattention heads: {learned_heads} learned, {positional_heads} positional");
 	println!(
 		"\tattn_q: n_inputs={n_inputs}, model_dim={model_dim}, q_proj_outputs={q_proj_outputs}"
 	);
@@ -441,7 +445,7 @@ fn create_attn_kv_kernel(
 	device: Rc<CudaDevice>,
 	model_dim: usize,
 	kv_proj_outputs: usize,
-	head_dim: usize,
+	learned_heads: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::RMSNormEpilogue>, Box<dyn std::error::Error>> {
 	let Some(kv_proj_outputs) = NonZeroUsize::new(kv_proj_outputs) else {
@@ -465,8 +469,9 @@ fn create_attn_kv_kernel(
 	};
 	let rms_norm_config = gemm::RMSNormConfig {
 		eps: L2_NORM_EPS,
-		head_dim,
-		sep_dim: head_dim,
+		head_dim: HEAD_DIM,
+		sep_dim: HEAD_DIM,
+		n_heads: learned_heads,
 		inp_scale: gemm::Scale {
 			value: f64::inv_sqrt(model_dim as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
 			description: format!("inv_sqrt({model_dim}) / FIXED_I8_SCALE**2").into(),
@@ -500,16 +505,17 @@ fn create_attn_kernel(
 	device: Rc<CudaDevice>,
 	q_stride: usize,
 	kv_stride: usize,
-	o_stride: usize,
+	learned_heads: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<attn::AttnKernel, Box<dyn std::error::Error>> {
 	let config = attn::AttnKernelConfig {
 		dtype: DType::Int8,
 		n_heads: N_HEADS,
+		learned_heads,
 		head_dim: HEAD_DIM,
 		q_stride,
 		kv_stride,
-		o_stride,
+		o_stride: ATTN_WIDTH,
 		qk_scale: FIXED_I8_SCALE * K_I8_SCALE,
 		out_scale: V_SCALE_FIX,
 	};
@@ -748,9 +754,9 @@ fn validate_attn_q_inputs(
 			"expected x rows to be a multiple of 64 for this kernel, got {n_inputs}"
 		)).into());
 	}
-	if q_proj_outputs % 128 != 0 {
+	if q_proj_outputs > ATTN_WIDTH || q_proj_outputs % 128 != 0 {
 		return Err(invalid_data(format!(
-			"expected attn_q output columns to be a multiple of 128 for this kernel, got {q_proj_outputs}"
+			"expected attn_q output columns to be a multiple of 128 up to {ATTN_WIDTH}, got {q_proj_outputs}"
 		)).into());
 	}
 
@@ -761,6 +767,7 @@ fn validate_attn_kv_inputs(
 	x: &Tensor,
 	kv_weights: &Tensor,
 	model_dim: usize,
+	q_width: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
 	if kv_weights.dtype() != DType::Int8 {
 		return Err(invalid_data(format!(
@@ -797,7 +804,7 @@ fn validate_attn_kv_inputs(
 		)).into());
 	}
 
-	let expected_outputs = 2 * N_HEADS * HEAD_DIM;
+	let expected_outputs = ATTN_WIDTH + q_width;
 	if kv_proj_outputs != expected_outputs {
 		return Err(invalid_data(format!(
 			"expected attn_kv_weights to contain {expected_outputs} output rows, got {kv_proj_outputs}"

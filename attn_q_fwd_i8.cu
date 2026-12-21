@@ -2,7 +2,6 @@
 #include "utils2.cuh"
 #include "cuda/utils_b8.cuh"
 #include "cuda/gemm_b8.cuh"
-#include "cuda/qkvg_fwd_i8.cuh"
 
 #include <algorithm>
 #include <filesystem>
@@ -10,7 +9,7 @@
 using namespace config;
 
 namespace Attn_q_fwd {
-	static constexpr usize Q_PROJ_OUTPUTS = ATTN_WIDTH;
+	static constexpr usize Q_PROJ_OUTPUTS = Q_WIDTH;
 
 	using InputLoader =
 		b8::MatrixLoader<
@@ -28,10 +27,11 @@ namespace Attn_q_fwd {
 			>
 		>;
 
-	using Writer = b8::FixedI8MatrixWriter<
+	using Writer = b8::ScaledMatrixWriter<
+		b8::I8Store,
 		InputLoader::M,
 		WeightLoader::K,
-		math::constexpr_inv_sqrt(f64(config::MODEL_DIM))
+		math::constexpr_inv_sqrt(f64(config::MODEL_DIM)) / b8::FIXED_I8_SCALE
 	>;
 
 	using Kernel = b8::Gemm<InputLoader, WeightLoader, Writer>;
@@ -73,17 +73,12 @@ int main(int argc, char *argv[]) {
 		Q_PROJ_OUTPUTS,
 		MODEL_DIM
 	);
-	std::vector<bf16> h_q_norm_scales = load_tensor(
-		torch_tensor_path("q_norm_scales.bin"),
-		1,
-		Q_PROJ_OUTPUTS
-	);
 	std::vector<b8::FixedI8> h_inputs = load_i8_tensor(
 		tensor_path(cli.input_dir, "x_i8.bin"),
 		seq_len,
 		MODEL_DIM
 	);
-	if (h_weights.empty() || h_q_norm_scales.empty() || h_inputs.empty()) {
+	if (h_weights.empty() || h_inputs.empty()) {
 		return 1;
 	}
 

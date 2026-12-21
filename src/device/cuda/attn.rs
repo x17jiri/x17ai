@@ -25,6 +25,7 @@ use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 #[template(escape = "none", path = "attn/common.cuh")]
 struct AttnCommonTemplate {
 	n_heads: usize,
+	learned_heads: usize,
 	heads_per_kernel: usize,
 	head_dim: usize,
 	q_stride: usize,
@@ -48,6 +49,7 @@ struct AttnMetaTemplate {}
 pub struct AttnKernelConfig {
 	pub dtype: DType,
 	pub n_heads: usize,
+	pub learned_heads: usize,
 	pub head_dim: usize,
 	pub q_stride: usize,
 	pub kv_stride: usize,
@@ -85,7 +87,7 @@ impl AttnKernelConfig {
 
 		#[allow(clippy::cast_precision_loss)]
 		{
-			4.0 * ((self.n_heads * self.head_dim) as f64) * (seq_len as f64) * attended_tokens_per_query
+			4.0 * ((self.learned_heads * self.head_dim) as f64) * (seq_len as f64) * attended_tokens_per_query
 		}
 	}
 
@@ -130,12 +132,25 @@ impl AttnKernelConfig {
 			));
 			return Err(KernelGeneratorError);
 		}
-		let q_cols = self.n_heads * self.head_dim;
-		let kv_cols = 2 * q_cols;
+		if self.learned_heads == 0 || self.learned_heads > self.n_heads
+			|| self.learned_heads % heads_per_kernel != 0 {
+			diag.add_error(format!(
+				"learned heads ({}) must be in 1..={} and fill groups of {}",
+				self.learned_heads, self.n_heads, heads_per_kernel,
+			));
+			return Err(KernelGeneratorError);
+		}
+		if self.kv_stride % 16 != 0 || self.o_stride % 16 != 0 {
+			diag.add_error("attention requires 16-byte aligned KV and output rows".to_owned());
+			return Err(KernelGeneratorError);
+		}
+		let q_cols = self.learned_heads * self.head_dim;
+		let o_cols = self.n_heads * self.head_dim;
+		let kv_cols = q_cols + o_cols;
 		if self.q_stride < q_cols {
 			cold_path();
 			diag.add_error(format!(
-				"attention kernel config requires q_stride >= n_heads * head_dim, got {} vs {}",
+				"attention kernel config requires q_stride >= learned_heads * head_dim, got {} vs {}",
 				self.q_stride, q_cols,
 			));
 			return Err(KernelGeneratorError);
@@ -143,16 +158,16 @@ impl AttnKernelConfig {
 		if self.kv_stride < kv_cols {
 			cold_path();
 			diag.add_error(format!(
-				"attention kernel config requires kv_stride >= 2 * n_heads * head_dim, got {} vs {}",
+				"attention kernel config requires kv_stride >= (learned_heads + n_heads) * head_dim, got {} vs {}",
 				self.kv_stride, kv_cols,
 			));
 			return Err(KernelGeneratorError);
 		}
-		if self.o_stride < q_cols {
+		if self.o_stride < o_cols {
 			cold_path();
 			diag.add_error(format!(
 				"attention kernel config requires o_stride >= n_heads * head_dim, got {} vs {}",
-				self.o_stride, q_cols,
+				self.o_stride, o_cols,
 			));
 			return Err(KernelGeneratorError);
 		}
@@ -264,6 +279,7 @@ impl AttnKernel {
 	) -> Result<(), KernelGeneratorError> {
 		let common = AttnCommonTemplate {
 			n_heads: config.n_heads,
+			learned_heads: config.learned_heads,
 			heads_per_kernel: config.heads_per_kernel(),
 			head_dim: config.head_dim,
 			q_stride: config.q_stride,
@@ -390,7 +406,7 @@ impl AttnKernelLauncher {
 			&self.device, config.dtype
 		)?;
 		tensor_check::matrix_shape(
-			"attention", "sink_k", sink_k, [Some(config.n_heads), Some(config.head_dim)],
+			"attention", "sink_k", sink_k, [Some(config.learned_heads), Some(config.head_dim)],
 			&self.device, config.dtype
 		)?;
 		tensor_check::matrix_shape(
@@ -398,7 +414,7 @@ impl AttnKernelLauncher {
 			&self.device, config.dtype
 		)?;
 		tensor_check::vector_shape(
-			"attention", "attn_temperature", attn_temperature, config.n_heads,
+			"attention", "attn_temperature", attn_temperature, config.learned_heads,
 			&self.device, DType::F32
 		)?;
 		tensor_check::matrix_shape(
@@ -407,7 +423,7 @@ impl AttnKernelLauncher {
 		)?;
 		if let Some(l) = l {
 			tensor_check::matrix_shape(
-				"attention", "l", l, [Some(config.n_heads), Some(seq_len)],
+				"attention", "l", l, [Some(config.learned_heads), Some(seq_len)],
 				&self.device, DType::F32
 			)?;
 		}

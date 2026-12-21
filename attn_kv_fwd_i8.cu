@@ -9,7 +9,7 @@
 using namespace config;
 
 namespace Attn_kv_fwd {
-	static constexpr usize KV_PROJ_OUTPUTS = 2 * ATTN_WIDTH;
+	static constexpr usize KV_PROJ_OUTPUTS = KV_WIDTH;
 
 	using InputLoader =
 		b8::MatrixLoader<
@@ -34,7 +34,8 @@ namespace Attn_kv_fwd {
 		L2_NORM_EPS, K_I8_SCALE * math::constexpr_sqrt(f64(HEAD_DIM)),
 		math::constexpr_inv_sqrt(f64(config::MODEL_DIM)) / b8::FIXED_I8_SCALE,
 		InputLoader::M,
-		WeightLoader::K
+		WeightLoader::K,
+		N_LEARNED_HEADS
 	>;
 
 	using Kernel = b8::Gemm<InputLoader, WeightLoader, Writer>;
@@ -87,7 +88,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	std::vector<b8::FixedI8> h_out(seq_len * KV_PROJ_OUTPUTS);
-	std::vector<f32> h_rrms(seq_len * N_HEADS);
+	std::vector<f32> h_rrms(seq_len * N_LEARNED_HEADS);
 
 	b8::FixedI8 *d_weights = nullptr;
 	b8::FixedI8 *d_inputs = nullptr;
@@ -168,7 +169,7 @@ int main(int argc, char *argv[]) {
 	cudaMemcpy(h_rrms.data(), d_rrms, h_rrms.size() * sizeof(f32), cudaMemcpyDeviceToHost);
 	std::filesystem::create_directories("tmp/block_cuda");
 	store_i8_tensor("tmp/block_cuda/kv_i8.bin", h_out, seq_len, KV_PROJ_OUTPUTS);
-	store_f32_tensor("tmp/block_cuda/k_rrms_f32.bin", h_rrms, seq_len, N_HEADS);
+	store_f32_tensor("tmp/block_cuda/k_rrms_f32.bin", h_rrms, seq_len, N_LEARNED_HEADS);
 
 	printf("Used SMEM per kernel: %u\n", Kernel::SMEM_BYTES);
 

@@ -39,6 +39,8 @@ pub struct RMSNormConfig {
 	pub eps: f64,
 	pub head_dim: usize,
 	pub sep_dim: usize,
+	/// Number of (head_dim + sep_dim) groups. Remaining columns use the separator scale.
+	pub n_heads: usize,
 
 	pub inp_scale: Scale,
 	pub head_out_scale: Scale,
@@ -95,6 +97,7 @@ impl EpilogueConfig for ScaleConfig {
 			c_stride_expr: "b_rows",
 			head_dim: 0,
 			sep_dim: 0,
+			n_heads: 0,
 			eps_val: String::new(),
 			head_scale_val: String::new(),
 			head_scale_dscr: String::new(),
@@ -127,10 +130,6 @@ impl EpilogueConfig for RMSNormConfig {
 			todo!("support RMSNorm GEMM epilogue dimensions that are not multiples of 32");
 		}
 
-		let chunk = self.head_dim + self.sep_dim;
-		if !chunk.is_power_of_two() {
-			todo!("assumed in `rrms_cols = b_rows >> chunk.trailing_zeros()`");
-		}
 		// Note: Other HEAD_DIM and SEP_DIM constraints depend on N_PER_WARP,
 		// which is unknown at this point. We could get it from meta.json after the compilation,
 		// but the compilation will fail if the constraints are not met.
@@ -145,6 +144,7 @@ impl EpilogueConfig for RMSNormConfig {
 			c_stride_expr: "b_rows",
 			head_dim: self.head_dim,
 			sep_dim: self.sep_dim,
+			n_heads: self.n_heads,
 			eps_val: format_cpp_f64(self.eps),
 			head_scale_val: format_cpp_f64(self.head_out_scale.value * f64::sqrt(self.head_dim as f64)),
 			head_scale_dscr: format!(
@@ -199,6 +199,7 @@ impl EpilogueConfig for ResidualConfig {
 			c_stride_expr: "b_rows / 2",
 			head_dim: 0,
 			sep_dim: 0,
+			n_heads: 0,
 			eps_val: String::new(),
 			head_scale_val: String::new(),
 			head_scale_dscr: String::new(),
@@ -242,6 +243,7 @@ impl EpilogueConfig for GeGluConfig {
 			c_stride_expr: "b_rows / 2",
 			head_dim: 0,
 			sep_dim: 0,
+			n_heads: 0,
 			eps_val: String::new(),
 			head_scale_val: String::new(),
 			head_scale_dscr: String::new(),
@@ -835,6 +837,7 @@ pub struct RMSNormGemmLauncher {
 	basic: BasicGemmLauncher,
 	head_dim: usize,
 	sep_dim: usize,
+	n_heads: usize,
 }
 
 impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
@@ -851,11 +854,12 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 			basic,
 			head_dim: epilogue_config.head_dim,
 			sep_dim: epilogue_config.sep_dim,
+			n_heads: epilogue_config.n_heads,
 		})
 	}
 
 	fn launch(&self, args: GemmArgs<RMSNormEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
-		let Self {basic, head_dim, sep_dim} = &self;
+		let Self {ref basic, head_dim, sep_dim, n_heads} = *self;
 		let GemmArgs {a, b, c, extra: RMSNormExtraArgs { rrms }} = args;
 
 		let [a_rows, _a_cols] = tensor_check::matrix_shape(
@@ -883,10 +887,13 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 		}
 
 		let chunk = head_dim + sep_dim;
-		debug_assert!(chunk.is_power_of_two());
-		let rrms_cols = b_rows >> chunk.trailing_zeros();
+		if chunk == 0 || n_heads > b_rows / chunk || (n_heads * chunk) % basic.metadata.N_PER_BLOCK != 0 {
+			return Err(ErrPack::new(TensorOpError::Other, format!(
+				"RMSNorm requires {n_heads} groups of {chunk} columns to fit in {b_rows} outputs and end on a tile boundary"
+			)));
+		}
 		tensor_check::matrix_shape(
-			"GEMM", "rrms", rrms, [Some(a_rows), Some(rrms_cols)],
+			"GEMM", "rrms", rrms, [Some(a_rows), Some(n_heads)],
 			&basic.device, DType::F32
 		)?;
 

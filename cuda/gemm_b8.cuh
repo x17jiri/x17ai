@@ -865,7 +865,8 @@ namespace b8 {
 		f64 EPS, f64 HEAD_SCALE,
 		f64 SEP_SCALE,
 		usize _M_PER_BLOCK,
-		usize _N_PER_BLOCK
+		usize _N_PER_BLOCK,
+		isize N_HEADS = -1
 	>
 	struct L2NormMatrixWriter: Store {
 		static constexpr usize M_PER_BLOCK = _M_PER_BLOCK;
@@ -876,6 +877,7 @@ namespace b8 {
 		static_assert(SEP_DIM % 32 == 0);
 		static_assert(HEAD_DIM == SEP_DIM);
 		static_assert(_N_PER_BLOCK % (HEAD_DIM + SEP_DIM) == 0);
+		static_assert(N_HEADS < 0 || N_HEADS * (HEAD_DIM + SEP_DIM) % _N_PER_BLOCK == 0);
 
 		f32 *g_rrms_ptr;
 		usize rrms_cols;
@@ -887,7 +889,7 @@ namespace b8 {
 		):
 			Store(gC, c_stride),
 			g_rrms_ptr(g_rrms_ptr),
-			rrms_cols(c_stride / (HEAD_DIM + SEP_DIM))
+			rrms_cols(N_HEADS >= 0 ? N_HEADS : c_stride / (HEAD_DIM + SEP_DIM))
 		{}
 
 		template<const u32 CAP>
@@ -902,6 +904,17 @@ namespace b8 {
 			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
 		) {
 			b32::Fragment_32x32<f32> t[M_TILES][N_TILES];
+
+			// The positional suffix starts on a block boundary and has no K or RRMS.
+			if constexpr (N_HEADS >= 0) {
+				if (col >= N_HEADS * (HEAD_DIM + SEP_DIM)) {
+					kv_helpers::raw_output<SEP_SCALE, N_TILES>(acc, t, 0);
+					X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
+						Store::conv_store(row + 32*mi, col, t[mi]);
+					}
+					return;
+				}
+			}
 
 			constexpr usize K_TILES = HEAD_DIM / 32;
 			constexpr usize V_TILES = SEP_DIM / 32;

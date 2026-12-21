@@ -24,6 +24,7 @@ namespace {
 		KV_STRIDE,
 		O_STRIDE,
 		QK_SCALE,
-		OUT_SCALE
+		OUT_SCALE,
+		{{learned_heads}} // LEARNED_HEADS
 	>;
 }

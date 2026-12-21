@@ -14,7 +14,8 @@ using b8::FixedI8;
 //   - Attention sinks: The sink token is handled separately since it lives outside the sliding window.
 //   - Scalable-Softmax (SSMax): per-query temperature = ln(e + n_tokens).
 //   - Online softmax with lazy rescaling for numerical stability.
-//   - A token does NOT attend to itself
+//   - Strict causal masking for learned heads
+//   - Optional trailing heads that directly copy V at lags 0, 1, ...
 //
 // Grid: (seq_len / Q_PER_BLOCK, HEAD_GROUP_CNT)
 // Block: WARPS_PER_BLOCK * 32 threads
@@ -35,7 +36,8 @@ template<
 	const usize KV_STRIDE,
 	const usize O_STRIDE,
 	const f64 QK_SCALE,
-	const f64 OUT_SCALE
+	const f64 OUT_SCALE,
+	const usize LEARNED_HEADS = _N_HEADS
 >
 struct AttnForward {
 	// Expose template parameters needed by dependent kernels.
@@ -50,6 +52,12 @@ struct AttnForward {
 
 	static_assert(HEADS_PER_KERNEL > 0, "HEADS_PER_KERNEL must be > 0");
 	static_assert(N_HEADS % HEADS_PER_KERNEL == 0, "N_HEADS must be divisible by HEADS_PER_KERNEL");
+	static_assert(LEARNED_HEADS <= N_HEADS);
+	static_assert(LEARNED_HEADS % HEADS_PER_KERNEL == 0);
+	static_assert(Q_STRIDE >= LEARNED_HEADS * HEAD_DIM);
+	static_assert(KV_STRIDE >= (LEARNED_HEADS + N_HEADS) * HEAD_DIM);
+	static_assert(O_STRIDE >= N_HEADS * HEAD_DIM);
+	static_assert((KV_STRIDE % 16 == 0 && O_STRIDE % 16 == 0));
 	static_assert(HEAD_DIM % 32 == 0, "HEAD_DIM must be divisible by 32");
 	static_assert(
 		(HEADS_PER_KERNEL * HEAD_DIM * sizeof(FixedI8)) % 128 == 0,
@@ -368,6 +376,24 @@ struct AttnForward {
 		}
 	}
 
+	// Each row ends with [V_0, V_1, ...] in lag order, after the learned KV pairs.
+	// Copy the original INT8 codes including sink V. No averaging or OUT_SCALE here.
+	X17_DEVICE void copy_positional_heads(
+		usize head_base, FixedI8 const *kv, FixedI8 const *sink_v, FixedI8 *out
+	) {
+		constexpr usize VEC = sizeof(uint4) / sizeof(FixedI8);
+		constexpr usize VECS_PER_ROW = HEAD_GROUP_DIM / VEC;
+		constexpr usize KV_PREFIX = 2 * LEARNED_HEADS * HEAD_DIM;
+		X17_UNROLL for (usize i = threadIdx.x; i < Q_PER_BLOCK * VECS_PER_ROW; i += THREADS_PER_BLOCK) {
+			usize row = blockIdx.x * Q_PER_BLOCK + i / VECS_PER_ROW;
+			usize col = head_base * HEAD_DIM + (i % VECS_PER_ROW) * VEC;
+			usize lag = col / HEAD_DIM - LEARNED_HEADS;
+			usize v_col = KV_PREFIX + (col - LEARNED_HEADS * HEAD_DIM);
+			FixedI8 const *src = row < lag ? sink_v + col : kv + (row - lag) * KV_STRIDE + v_col;
+			*reinterpret_cast<uint4 *>(out + row * O_STRIDE + col) = *reinterpret_cast<uint4 const *>(src);
+		}
+	}
+
 	X17_DEVICE void run(
 		usize seq_len, FixedI8 *gQ_ptr, FixedI8 *gKV_ptr,
 		FixedI8 const *gSinkK_ptr,
@@ -380,6 +406,12 @@ struct AttnForward {
 		static_assert(KV_WARPS == 1, "current algorithm doesn't reduce over KV warps");
 		usize i_head_group = blockIdx.y;
 		usize i_head_base = i_head_group * HEADS_PER_KERNEL;
+		if constexpr (LEARNED_HEADS < N_HEADS) {
+			if (i_head_base >= LEARNED_HEADS) {
+				copy_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gOut_ptr);
+				return;
+			}
+		}
 
 		// GMEM Matrices
 		GMatrixDynSize<FixedI8, HEAD_GROUP_DIM> gQ{gQ_ptr + HEAD_DIM * i_head_base, Q_STRIDE};

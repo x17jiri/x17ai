@@ -42,7 +42,8 @@ namespace {
 		{{writer.head_scale_val}}, // HEAD_SCALE = {{writer.head_scale_dscr}}
 		{{writer.sep_scale_val}}, // SEP_SCALE = {{writer.sep_scale_dscr}}
 		InputLoader::M, // M_PER_BLOCK
-		WeightLoader::K // N_PER_BLOCK
+		WeightLoader::K, // N_PER_BLOCK
+		{{writer.n_heads}} // N_HEADS
 	>;
 	{% else %}
 	{% if writer.use_geglu %}
