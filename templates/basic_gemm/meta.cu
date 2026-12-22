@@ -11,6 +11,7 @@ int main() {
 	printf("{\n");
 	printf("\t\"THREADS_PER_BLOCK\": %zu,\n", usize(Kernel::THREADS_PER_BLOCK));
 	printf("\t\"SMEM_BYTES\": %zu,\n", usize(Kernel::SMEM_BYTES));
+	printf("\t\"K_STEP\": %zu,\n", usize(Kernel::K_STEP));
 	printf("\t\"M_PER_BLOCK\": %zu,\n", usize(Kernel::M_PER_BLOCK));
 	printf("\t\"N_PER_BLOCK\": %zu\n", usize(Kernel::N_PER_BLOCK));
 	printf("}\n");

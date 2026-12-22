@@ -344,8 +344,11 @@ namespace b8 {
 		static constexpr usize N_PER_BLOCK = _N_PER_BLOCK;
 		static constexpr usize SMEM_BYTES = 0;
 
-		X17_DEVICE GeGluMatrixWriter(typename Store::Elem *gC, usize c_stride):
-			Store(gC, c_stride)
+		E4m3Store backvec;
+
+		X17_DEVICE GeGluMatrixWriter(typename Store::Elem *gC, E4m3 *gBackvec, usize c_stride):
+			Store(gC, c_stride),
+			backvec(gBackvec, 2 * c_stride)
 		{}
 
 		template<const u32 CAP>
@@ -354,7 +357,9 @@ namespace b8 {
 		template<const usize THREADS_PER_BLOCK>
 		X17_DEVICE void async_load(usize row, usize col) {}
 
-		X17_DEVICE typename Store::Elem geglu(b32::Fragment_8x8<i32> frag) {
+		X17_DEVICE typename Store::Elem geglu(
+			b32::Fragment_8x8<i32> frag, b32::Fragment_8x8<f32> &factors
+		) {
 			// `math::fast::gelu` expects squared scale factors, hence the `_2` suffix:
 			// - `INP_SCALE_2` is the squared scale of the gate input
 			// - `OUT_SCALE_2` is logically the squared scale of the `lin` input, but we
@@ -362,13 +367,17 @@ namespace b8 {
 			//   constants, so the scale is effectively free at runtime.
 			constexpr f64 INP_SCALE_2 = INP_SCALE * INP_SCALE;
 			constexpr f64 OUT_SCALE_2 = OUT_SCALE * OUT_SCALE;
-			f32 gate = math::fast::gelu<
+			auto gate = math::fast::gelu<
 				INP_SCALE_2,
 				INP_SCALE_2 * OUT_SCALE_2,
 				1.0
-			>(f32(frag.get0())).val;
+			>(f32(frag.get0()));
 			f32 lin = f32(frag.get1());
-			return Store::convert(gate * lin);
+			// Differentiate with respect to the scaled gate and linear inputs.
+			// gelu() already folded the linear scale into val and dVal.
+			constexpr f32 INV_SCALE = f32(1.0 / INP_SCALE);
+			factors.set(gate.dVal * lin * INV_SCALE, gate.val * INV_SCALE);
+			return Store::convert(gate.val * lin);
 		}
 
 		template<const usize M_TILES, const usize N_TILES>
@@ -378,63 +387,36 @@ namespace b8 {
 		) {
 			static_assert(N_TILES % 2 == 0);
 
-			union {
-				struct {
-					typename Store::Elem a, b, c, d;
-				} packed;
-				u32 value;
-			} u1, u2, u3, u4, v1, v2, v3, v4;
+			union PackedOut4 {
+				typename Store::Elem bytes[4];
+				u32 data;
+			};
 
 			X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
 				Fragment_32x32<typename Store::Elem> t[N_TILES/2];
+				Fragment_32x32<E4m3> cache[N_TILES];
 				X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {
-					u1.packed.a = geglu(acc[mi][ni].v16x32[0].h16x16[0].v8x16[0].h8x8[0]);
-					u1.packed.b = geglu(acc[mi][ni].v16x32[0].h16x16[0].v8x16[1].h8x8[0]);
-					u1.packed.c = geglu(acc[mi][ni].v16x32[1].h16x16[0].v8x16[0].h8x8[0]);
-					u1.packed.d = geglu(acc[mi][ni].v16x32[1].h16x16[0].v8x16[1].h8x8[0]);
+					b32::Fragment_32x32<f32> factors;
+					PackedOut4 outputs[4];
+					X17_UNROLL for (usize j = 0; j < 4; ++j) {
+						X17_UNROLL for (usize i = 0; i < 4; ++i) {
+							auto &pair = acc[mi][ni].v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
+							auto &grad = factors.v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
+							outputs[j].bytes[i] = geglu(pair, grad);
+						}
+					}
+					backvec.conv(factors, cache[ni]);
 
-					u2.packed.a = geglu(acc[mi][ni].v16x32[0].h16x16[0].v8x16[0].h8x8[1]);
-					u2.packed.b = geglu(acc[mi][ni].v16x32[0].h16x16[0].v8x16[1].h8x8[1]);
-					u2.packed.c = geglu(acc[mi][ni].v16x32[1].h16x16[0].v8x16[0].h8x8[1]);
-					u2.packed.d = geglu(acc[mi][ni].v16x32[1].h16x16[0].v8x16[1].h8x8[1]);
-
-					u3.packed.a = geglu(acc[mi][ni].v16x32[0].h16x16[1].v8x16[0].h8x8[0]);
-					u3.packed.b = geglu(acc[mi][ni].v16x32[0].h16x16[1].v8x16[1].h8x8[0]);
-					u3.packed.c = geglu(acc[mi][ni].v16x32[1].h16x16[1].v8x16[0].h8x8[0]);
-					u3.packed.d = geglu(acc[mi][ni].v16x32[1].h16x16[1].v8x16[1].h8x8[0]);
-
-					u4.packed.a = geglu(acc[mi][ni].v16x32[0].h16x16[1].v8x16[0].h8x8[1]);
-					u4.packed.b = geglu(acc[mi][ni].v16x32[0].h16x16[1].v8x16[1].h8x8[1]);
-					u4.packed.c = geglu(acc[mi][ni].v16x32[1].h16x16[1].v8x16[0].h8x8[1]);
-					u4.packed.d = geglu(acc[mi][ni].v16x32[1].h16x16[1].v8x16[1].h8x8[1]);
-
-					shuffle_4x4(u1.value, u2.value, u3.value, u4.value);
-
-					v1.packed.a = u1.packed.a;
-					v1.packed.b = u2.packed.a;
-					v1.packed.c = u3.packed.a;
-					v1.packed.d = u4.packed.a;
-
-					v2.packed.a = u1.packed.b;
-					v2.packed.b = u2.packed.b;
-					v2.packed.c = u3.packed.b;
-					v2.packed.d = u4.packed.b;
-
-					v3.packed.a = u1.packed.c;
-					v3.packed.b = u2.packed.c;
-					v3.packed.c = u3.packed.c;
-					v3.packed.d = u4.packed.c;
-
-					v4.packed.a = u1.packed.d;
-					v4.packed.b = u2.packed.d;
-					v4.packed.c = u3.packed.d;
-					v4.packed.d = u4.packed.d;
-
-					t[ni/2].v16x32[0].h16x16[ni%2].v8x16[0].data = v1.value;
-					t[ni/2].v16x32[0].h16x16[ni%2].v8x16[1].data = v2.value;
-					t[ni/2].v16x32[1].h16x16[ni%2].v8x16[0].data = v3.value;
-					t[ni/2].v16x32[1].h16x16[ni%2].v8x16[1].data = v4.value;
+					shuffle_4x4(outputs[0].data, outputs[1].data, outputs[2].data, outputs[3].data);
+					X17_UNROLL for (usize i = 0; i < 4; ++i) {
+						PackedOut4 v;
+						X17_UNROLL for (usize j = 0; j < 4; ++j) {
+							v.bytes[j] = outputs[j].bytes[i];
+						}
+						t[ni/2].v16x32[i/2].h16x16[ni%2].v8x16[i%2].data = v.data;
+					}
 				}
+				backvec.direct_store(row + 32*mi, col, cache);
 				Store::direct_store(row + 32*mi, col / 2, t);
 			}
 		}
@@ -451,13 +433,15 @@ namespace b8 {
 
 		static_assert(_N_PER_BLOCK % 2 == 0);
 
+		E4m3Store backvec;
 		GResidual gResidual;
 		SResidual sResidual;
 		usize residualRow0;
 		usize residualCol0;
 
-		X17_DEVICE ResidualMatrixWriter(typename Store::Elem *gC, FixedI8 *gResidual, usize c_stride):
+		X17_DEVICE ResidualMatrixWriter(typename Store::Elem *gC, FixedI8 *gResidual, E4m3 *gBackvec, usize c_stride):
 			Store(gC, c_stride),
+			backvec(gBackvec, 2 * c_stride),
 			gResidual(gResidual, c_stride),
 			sResidual(),
 			residualRow0(0),
@@ -482,7 +466,9 @@ namespace b8 {
 		}
 
 		template<typename A>
-		X17_DEVICE typename Store::Elem residual_gate(b32::Fragment_8x8<A> frag, FixedI8 residual) {
+		X17_DEVICE typename Store::Elem residual_gate(
+			b32::Fragment_8x8<A> frag, FixedI8 residual, b32::Fragment_8x8<f32> &factors
+		) {
 			f32 gate = f32(frag.get0());
 
 			f32 old_weight =
@@ -499,7 +485,18 @@ namespace b8 {
 
 			f32 old_val = f32(residual);
 			f32 new_val = f32(frag.get1());
-			f32 val = math::fma(new_weight, new_val, old_weight * old_val);
+			f32 skip = old_weight * old_val;
+			f32 val = math::fma(new_weight, new_val, skip);
+
+			// Undo the scales folded into the forward coefficients. Cache the
+			// derivatives in projection order [gate, update] before rounding Y.
+			constexpr f64 UPDATE_SCALE = INP_SCALE * OUT_SCALE;
+			constexpr f32 LN4 = 2.0f * std::numbers::ln2_v<f32>;
+			f32 a = old_weight * f32(FIXED_I8_SCALE);
+			f32 b = new_weight * f32(1.0 / UPDATE_SCALE);
+			f32 u = new_val * f32(UPDATE_SCALE);
+			f32 c = (1.0f - a) * math::fma(-LN4, skip, u);
+			factors.set(c, b);
 
 			return Store::convert(val);
 		}
@@ -512,18 +509,13 @@ namespace b8 {
 			static_assert(N_TILES % 2 == 0);
 
 			union PackedOut4 {
-				struct {
-					typename Store::Elem a, b, c, d;
-				} packed;
+				typename Store::Elem bytes[4];
 				u32 data;
-			} u1, u2, u3, u4, v1, v2, v3, v4;
-
+			};
 			union PackedResidual4 {
-				struct {
-					FixedI8 a, b, c, d;
-				} packed;
+				FixedI8 bytes[4];
 				u32 data;
-			} r1, r2, r3, r4, s1, s2, s3, s4;
+			};
 
 			usize local_row = row - residualRow0;
 			usize local_col = (col / 2) - residualCol0;
@@ -535,87 +527,44 @@ namespace b8 {
 				}
 
 				Fragment_32x32<typename Store::Elem> t[N_TILES/2];
+				Fragment_32x32<E4m3> cache[N_TILES];
 				X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {
 					auto &inp32x32 = acc[mi][ni];
 					auto &res32x32 = residual[ni / 2];
+					b32::Fragment_32x32<f32> factors;
+					PackedResidual4 inputs[4];
+					PackedOut4 outputs[4];
 
-					// Residual fragments are loaded in the final stored layout.
-					// Reconstruct the pre-store 8x8 packing so each residual byte lines up
-					// with the corresponding gate/output accumulator pair.
-					r1.data = res32x32.v16x32[0].h16x16[ni % 2].v8x16[0].data;
-					r2.data = res32x32.v16x32[0].h16x16[ni % 2].v8x16[1].data;
-					r3.data = res32x32.v16x32[1].h16x16[ni % 2].v8x16[0].data;
-					r4.data = res32x32.v16x32[1].h16x16[ni % 2].v8x16[1].data;
+					// Transpose and shuffle the stored residual into accumulator order.
+					X17_UNROLL for (usize i = 0; i < 4; ++i) {
+						PackedResidual4 r;
+						r.data = res32x32.v16x32[i/2].h16x16[ni%2].v8x16[i%2].data;
+						X17_UNROLL for (usize j = 0; j < 4; ++j) {
+							inputs[j].bytes[i] = r.bytes[j];
+						}
+					}
+					shuffle_4x4(inputs[0].data, inputs[1].data, inputs[2].data, inputs[3].data);
 
-					s1.packed.a = r1.packed.a;
-					s1.packed.b = r2.packed.a;
-					s1.packed.c = r3.packed.a;
-					s1.packed.d = r4.packed.a;
+					X17_UNROLL for (usize j = 0; j < 4; ++j) {
+						X17_UNROLL for (usize i = 0; i < 4; ++i) {
+							auto &pair = inp32x32.v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
+							auto &grad = factors.v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
+							outputs[j].bytes[i] = residual_gate(pair, inputs[j].bytes[i], grad);
+						}
+					}
+					backvec.conv(factors, cache[ni]);
 
-					s2.packed.a = r1.packed.b;
-					s2.packed.b = r2.packed.b;
-					s2.packed.c = r3.packed.b;
-					s2.packed.d = r4.packed.b;
-
-					s3.packed.a = r1.packed.c;
-					s3.packed.b = r2.packed.c;
-					s3.packed.c = r3.packed.c;
-					s3.packed.d = r4.packed.c;
-
-					s4.packed.a = r1.packed.d;
-					s4.packed.b = r2.packed.d;
-					s4.packed.c = r3.packed.d;
-					s4.packed.d = r4.packed.d;
-
-					shuffle_4x4(s1.data, s2.data, s3.data, s4.data);
-
-					u1.packed.a = residual_gate(inp32x32.v16x32[0].h16x16[0].v8x16[0].h8x8[0], s1.packed.a);
-					u1.packed.b = residual_gate(inp32x32.v16x32[0].h16x16[0].v8x16[1].h8x8[0], s1.packed.b);
-					u1.packed.c = residual_gate(inp32x32.v16x32[1].h16x16[0].v8x16[0].h8x8[0], s1.packed.c);
-					u1.packed.d = residual_gate(inp32x32.v16x32[1].h16x16[0].v8x16[1].h8x8[0], s1.packed.d);
-
-					u2.packed.a = residual_gate(inp32x32.v16x32[0].h16x16[0].v8x16[0].h8x8[1], s2.packed.a);
-					u2.packed.b = residual_gate(inp32x32.v16x32[0].h16x16[0].v8x16[1].h8x8[1], s2.packed.b);
-					u2.packed.c = residual_gate(inp32x32.v16x32[1].h16x16[0].v8x16[0].h8x8[1], s2.packed.c);
-					u2.packed.d = residual_gate(inp32x32.v16x32[1].h16x16[0].v8x16[1].h8x8[1], s2.packed.d);
-
-					u3.packed.a = residual_gate(inp32x32.v16x32[0].h16x16[1].v8x16[0].h8x8[0], s3.packed.a);
-					u3.packed.b = residual_gate(inp32x32.v16x32[0].h16x16[1].v8x16[1].h8x8[0], s3.packed.b);
-					u3.packed.c = residual_gate(inp32x32.v16x32[1].h16x16[1].v8x16[0].h8x8[0], s3.packed.c);
-					u3.packed.d = residual_gate(inp32x32.v16x32[1].h16x16[1].v8x16[1].h8x8[0], s3.packed.d);
-
-					u4.packed.a = residual_gate(inp32x32.v16x32[0].h16x16[1].v8x16[0].h8x8[1], s4.packed.a);
-					u4.packed.b = residual_gate(inp32x32.v16x32[0].h16x16[1].v8x16[1].h8x8[1], s4.packed.b);
-					u4.packed.c = residual_gate(inp32x32.v16x32[1].h16x16[1].v8x16[0].h8x8[1], s4.packed.c);
-					u4.packed.d = residual_gate(inp32x32.v16x32[1].h16x16[1].v8x16[1].h8x8[1], s4.packed.d);
-
-					shuffle_4x4(u1.data, u2.data, u3.data, u4.data);
-
-					v1.packed.a = u1.packed.a;
-					v1.packed.b = u2.packed.a;
-					v1.packed.c = u3.packed.a;
-					v1.packed.d = u4.packed.a;
-
-					v2.packed.a = u1.packed.b;
-					v2.packed.b = u2.packed.b;
-					v2.packed.c = u3.packed.b;
-					v2.packed.d = u4.packed.b;
-
-					v3.packed.a = u1.packed.c;
-					v3.packed.b = u2.packed.c;
-					v3.packed.c = u3.packed.c;
-					v3.packed.d = u4.packed.c;
-
-					v4.packed.a = u1.packed.d;
-					v4.packed.b = u2.packed.d;
-					v4.packed.c = u3.packed.d;
-					v4.packed.d = u4.packed.d;
-
-					t[ni/2].v16x32[0].h16x16[ni%2].v8x16[0].data = v1.data;
-					t[ni/2].v16x32[0].h16x16[ni%2].v8x16[1].data = v2.data;
-					t[ni/2].v16x32[1].h16x16[ni%2].v8x16[0].data = v3.data;
-					t[ni/2].v16x32[1].h16x16[ni%2].v8x16[1].data = v4.data;
+					// Only Y contracts the paired columns back to residual width.
+					shuffle_4x4(outputs[0].data, outputs[1].data, outputs[2].data, outputs[3].data);
+					X17_UNROLL for (usize i = 0; i < 4; ++i) {
+						PackedOut4 v;
+						X17_UNROLL for (usize j = 0; j < 4; ++j) {
+							v.bytes[j] = outputs[j].bytes[i];
+						}
+						t[ni/2].v16x32[i/2].h16x16[ni%2].v8x16[i%2].data = v.data;
+					}
 				}
+				backvec.direct_store(row + 32*mi, col, cache);
 				Store::direct_store(row + 32*mi, col / 2, t);
 			}
 		}
@@ -683,7 +632,7 @@ namespace b8 {
 			smem_alloc.finish();
 			SMemAllocator<SMEM_BYTES> smem_alloc2;
 			C.alloc_smem(smem_alloc2);
-			smem_alloc.finish();
+			smem_alloc2.finish();
 
 			X17_UNROLL for (usize p = 0; p < GMEM_PRELOAD; ++p) {
 				if (p < K_ITERS) {

@@ -128,6 +128,16 @@ def f8_ordered_int(bits: torch.Tensor) -> torch.Tensor:
 	return torch.where(sign == 0, bits_i32 + 0x80, 0x80 - (bits_i32 & 0x7F))
 
 
+def check_f8_steps(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+	steps = (f8_ordered_int(actual.view(torch.uint8)) - f8_ordered_int(expected.view(torch.uint8))).abs()
+	# The two implementations can straddle a rounding boundary. Zero and
+	# the smallest normal are adjacent in the project's flush-to-zero format.
+	a, b = actual.float(), expected.float()
+	ftz = ((a == 0) & (b.abs() == 2**-6)) | ((b == 0) & (a.abs() == 2**-6))
+	if not (torch.isfinite(a) & ((steps <= 1) | ftz)).all():
+		raise ValueError(f"{name} differs from its reference by more than one E4M3 step")
+
+
 def elem_count(shape: tuple[int, ...]) -> int:
 	count = 1
 	for dim in shape:

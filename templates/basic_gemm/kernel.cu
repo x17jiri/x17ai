@@ -12,7 +12,8 @@ void kernel(
 	{{b_cpp_type}} *b, usize b_rows,
 	{{writer.c_type}} *c{% if writer.has_rrms_output %},
 	f32 *rrms{% endif %}{% if writer.has_residual_input %},
-	b8::FixedI8 *residual{% endif %}
+	b8::FixedI8 *residual{% endif %}{% if writer.has_residual_input || writer.use_geglu %},
+	b8::E4m3 *backvec{% endif %}
 ) {
 	{% match b_rows -%}
 	{% when Some with (rows) %}
@@ -24,7 +25,9 @@ void kernel(
 	auto a_loader = InputLoader(a, a_rows);
 	auto b_loader = WeightLoader(b, b_rows);
 	{% if writer.has_residual_input %}
-	auto c_writer = Writer(c, residual, {{writer.c_stride_expr}});
+	auto c_writer = Writer(c, residual, backvec, {{writer.c_stride_expr}});
+	{% else if writer.use_geglu %}
+	auto c_writer = Writer(c, backvec, {{writer.c_stride_expr}});
 	{% else %}
 	auto c_writer = Writer(c, {{writer.c_stride_expr}}{% if writer.has_rrms_output %}, rrms{% endif %});
 	{% endif %}

@@ -40,6 +40,9 @@ pub struct BasicGemmWriterTemplate {
 pub struct BasicGemmCommonTemplate<'a> {
 	pub a_cols: usize,
 	pub b_rows: Option<NonZeroUsize>,
+	pub b_cols: usize,
+	pub weight_grad: bool,
+	pub geglu_backward: bool,
 	pub use_b16_gemm: bool,
 	pub a_loader: &'static str,
 	pub b_loader: &'static str,

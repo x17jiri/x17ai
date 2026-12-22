@@ -134,6 +134,13 @@ def store_cached_safetensors(bin_name: str, safetensors_name: str, rows: int, co
 
 #---------------------------------------------------------------------------------------------------
 
+def ffn_y_projection(f_f8: torch.Tensor, y_weights: torch.Tensor) -> torch.Tensor:
+	return (
+		torch.matmul(f_f8, y_weights.transpose(0, 1))
+		* torch.rsqrt(torch.tensor(float(F_WIDTH), dtype=f_f8.dtype, device=f_f8.device))
+		* GELU_VAR_FIX
+	)
+
 def run_ffn() -> None:
 	x = load_tensor("x_i8.bin", N_INPUTS, MODEL_DIM)
 	f_weights = load_tensor("ffn_f_weights_i8.bin", 2*F_WIDTH, MODEL_DIM)
@@ -150,11 +157,7 @@ def run_ffn() -> None:
 	f = geglu(f_pregate)
 
 	f_f8 = quantize_e4m3(f)
-	y_pregate = (
-		torch.matmul(f_f8, y_weights.transpose(0, 1))
-		* torch.rsqrt(torch.tensor(float(F_WIDTH)))
-		* GELU_VAR_FIX
-	)
+	y_pregate = ffn_y_projection(f_f8, y_weights)
 	y = gated_residual(x, y_pregate)
 
 	store_tensor(f_pregate, "ffn_f_pregate_bf16.bin", expected_variance=1.0)

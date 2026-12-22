@@ -6,6 +6,9 @@ mkdir -p tmp
 echo "" > "$out"
 
 python verify_positional_heads.py
+python verify_residual_backvec.py
+python verify_ffn_dw_y.py
+python verify_ffn_df.py
 python verify_i8_tensor.py tmp/block_torch/q_i8.safetensors tmp/block_rust/q_i8.safetensors >> "$out"
 python verify_i8_tensor.py tmp/block_torch/kv_i8.safetensors tmp/block_rust/kv_i8.safetensors >> "$out"
 python verify_tensor.py tmp/block_torch/k_rrms_f32.safetensors tmp/block_rust/k_rrms_f32.safetensors >> "$out"

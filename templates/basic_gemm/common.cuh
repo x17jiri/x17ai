@@ -7,10 +7,15 @@
 #include "../../../cuda/utils.cuh"
 #include "../../../cuda/gemm_b8.cuh"
 #include "../../../cuda/gemm_b16.cuh"
+{% if weight_grad %}
+#include "../../../cuda/weight_grad_f8.cuh"
+{% else if geglu_backward %}
+#include "../../../cuda/geglu_bwd_f8.cuh"
+{% endif %}
 
 namespace {
 	static constexpr usize A_COLS = {{a_cols}};
-	static constexpr usize B_COLS = A_COLS;
+	static constexpr usize B_COLS = {{b_cols}};
 	{% if use_b16_gemm %}
 	namespace gemm_namespace = b16;
 	static constexpr usize K_STEP = 64;
@@ -19,6 +24,21 @@ namespace {
 	static constexpr usize K_STEP = 128;
 	{% endif %}
 
+	{% if weight_grad %}
+	using InputLoader = b16::MatrixTransLoader<b16::WeightGradLoader<A_COLS, K_STEP, 64>>;
+	using WeightLoader = b16::WeightGradLoader<B_COLS, K_STEP, 128>;
+	using Writer = b16::WeightGradWriter<
+		InputLoader::M, WeightLoader::K,
+		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
+	>;
+	{% else if geglu_backward %}
+	using InputLoader = b16::E4m3MatrixLoader<A_COLS, 64, K_STEP>;
+	using WeightLoader = b16::GeGluWeightLoader<B_COLS, K_STEP, 128>;
+	using Writer = b16::GeGluBackwardWriter<
+		InputLoader, WeightLoader,
+		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
+	>;
+	{% else %}
 	using InputLoader =
 		gemm_namespace::{{a_loader}}<
 			A_COLS,
@@ -77,5 +97,6 @@ namespace {
 	{% endif %}
 	{% endif %}
 
+	{% endif %}
 	using Kernel = gemm_namespace::Gemm<InputLoader, WeightLoader, Writer>;
 }

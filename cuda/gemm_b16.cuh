@@ -495,7 +495,7 @@ namespace b16 {
 			smem_alloc.finish();
 			SMemAllocator<SMEM_BYTES> smem_alloc2;
 			C.alloc_smem(smem_alloc2);
-			smem_alloc.finish();
+			smem_alloc2.finish();
 
 			X17_UNROLL for (usize p = 0; p < GMEM_PRELOAD; ++p) {
 				if (p < K_ITERS) {

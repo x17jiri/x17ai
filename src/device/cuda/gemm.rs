@@ -80,10 +80,10 @@ pub trait EpilogueConfig {
 
 impl EpilogueConfig for ScaleConfig {
 	fn is_c_dtype_allowed(&self, c_dtype: DType) -> bool {
-		c_dtype == DType::Int8
+		matches!(c_dtype, DType::Int8 | DType::F32)
 	}
 
-	fn writer_template(&self, _c_cols: Option<NonZeroUsize>, _c_dtype: DType) -> BasicGemmWriterTemplate {
+	fn writer_template(&self, _c_cols: Option<NonZeroUsize>, c_dtype: DType) -> BasicGemmWriterTemplate {
 		if !self.inp_scale.value.is_finite() || !self.out_scale.value.is_finite() {
 			todo!("error for invalid values");
 		}
@@ -92,9 +92,9 @@ impl EpilogueConfig for ScaleConfig {
 			use_l2_norm: false,
 			use_geglu: false,
 			use_residual: false,
-			c_type: "i8",
+			c_type: if c_dtype == DType::F32 { "f32" } else { "i8" },
 			store_type: "b8::I8Store",
-			c_stride_expr: "b_rows",
+			c_stride_expr: if c_dtype == DType::F32 { "B_COLS" } else { "b_rows" },
 			head_dim: 0,
 			sep_dim: 0,
 			n_heads: 0,
@@ -288,11 +288,12 @@ impl<'a> RMSNormExtraArgs<'a> {
 
 pub struct ResidualExtraArgs<'a> {
 	pub residual: &'a Tensor,
+	pub backvec: &'a Tensor,
 }
 
 impl<'a> ResidualExtraArgs<'a> {
-	pub fn new(residual: &'a Tensor) -> Self {
-		Self { residual }
+	pub fn new(residual: &'a Tensor, backvec: &'a Tensor) -> Self {
+		Self { residual, backvec }
 	}
 }
 
@@ -330,6 +331,11 @@ pub struct RMSNormEpilogue;
 pub struct ResidualEpilogue;
 pub struct GeGluEpilogue;
 
+pub struct GeGluExtraArgs<'a> {
+	/// Interleaved gate and linear factors. Written in forward, read in backward.
+	pub backvec: &'a Tensor,
+}
+
 impl GemmEpilogue for ScaleEpilogue {
 	type Config = ScaleConfig;
 	type Launcher = BasicGemmLauncher;
@@ -351,7 +357,7 @@ impl GemmEpilogue for ResidualEpilogue {
 impl GemmEpilogue for GeGluEpilogue {
 	type Config = GeGluConfig;
 	type Launcher = GeGluGemmLauncher;
-	type ExtraArgs<'a> = NoExtraArgs<'a>;
+	type ExtraArgs<'a> = GeGluExtraArgs<'a>;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -367,6 +373,7 @@ pub struct GemmKernel<Epilogue: GemmEpilogue> {
 	pub meta_exe_path: PathBuf,
 	pub meta_json_path: PathBuf,
 	pub launcher: Epilogue::Launcher,
+	b_trans: bool,
 }
 
 impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
@@ -438,6 +445,7 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			meta_exe_path,
 			meta_json_path,
 			launcher,
+			b_trans: gemm_config.b.trans,
 		})
 	}
 
@@ -448,9 +456,9 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 	}
 
 	pub fn n_ops(&self, a: &Tensor, b: &Tensor) -> f64 {
-		// TODO: This assumes that `b` is transposed and `a` is not
-		#![allow(clippy::cast_precision_loss)]
-		2.0 * (a.size(-2) as f64) * (a.size(-1) as f64) * (b.size(-2) as f64)
+		let n = if self.b_trans { b.size(-2) } else { b.size(-1) };
+		#[allow(clippy::cast_precision_loss)]
+		{ 2.0 * (a.elems() as f64) * (n as f64) }
 	}
 
 	fn generate_sources(
@@ -464,20 +472,30 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		if !epilogue_config.is_c_dtype_allowed(gemm_config.c_dtype) {
 			todo!("support GEMM output dtype incompatible with epilogue");
 		}
-		if gemm_config.a.trans {
-			todo!("support transposed GEMM input A");
-		}
-		if !gemm_config.b.trans {
-			todo!("support non-transposed GEMM input B");
+		let weight_grad = gemm_config.a.trans && !gemm_config.b.trans;
+		let geglu_backward = !gemm_config.a.trans && !gemm_config.b.trans;
+		let b_rows = gemm_config.b.rows;
+		if weight_grad {
+			if gemm_config.a.dtype != DType::E4m3 || gemm_config.b.dtype != DType::E4m3
+				|| gemm_config.c_dtype != DType::F32 {
+				diag.add_error("A^T B requires two E4M3 inputs and FP32 output".to_owned());
+				return Err(KernelGeneratorError);
+			}
+		} else if geglu_backward {
+			if gemm_config.a.dtype != DType::E4m3 || gemm_config.b.dtype != DType::Int8
+				|| gemm_config.c_dtype != DType::E4m3
+				|| b_rows.map(NonZeroUsize::get) != Some(gemm_config.a.cols) {
+				diag.add_error("GeGLU backward requires E4M3 dP and INT8 weights with matching inner dimensions".to_owned());
+				return Err(KernelGeneratorError);
+			}
+		} else if gemm_config.a.trans || b_rows.is_none()
+			|| gemm_config.a.cols != gemm_config.b.cols || gemm_config.c_dtype == DType::F32 {
+			diag.add_error("expected a forward A B^T projection or an A^T B weight gradient".to_owned());
+			return Err(KernelGeneratorError);
 		}
 		if gemm_config.a.cols == 0 || gemm_config.b.cols == 0 {
 			todo!("support empty GEMM dimensions");
 		}
-
-		let Some(b_rows) = gemm_config.b.rows else {
-			todo!("support GEMM outputs with runtime column count");
-		};
-		let b_rows = Some(b_rows);
 
 		let (a_cpp_type, a_loader) = match gemm_config.a.dtype {
 			DType::Int8 => ("i8", "I8MatrixLoader"),
@@ -489,9 +507,19 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			DType::E4m3 => ("b8::E4m3", "E4m3MatrixLoader"),
 			_ => todo!("support this GEMM input B dtype"),
 		};
-		let writer_template = epilogue_config.writer_template(b_rows, gemm_config.c_dtype);
+		let mut writer_template = epilogue_config.writer_template(b_rows, gemm_config.c_dtype);
+		if geglu_backward {
+			if !writer_template.use_geglu {
+				diag.add_error("A B is only supported with the GeGLU backward epilogue".to_owned());
+				return Err(KernelGeneratorError);
+			}
+			writer_template.c_stride_expr = "2 * B_COLS";
+		}
 
 		let common = BasicGemmCommonTemplate {
+			weight_grad,
+			geglu_backward,
+			b_cols: gemm_config.b.cols,
 			a_cols: gemm_config.a.cols,
 			b_rows,
 			use_b16_gemm: gemm_config.a.dtype == DType::E4m3 || gemm_config.b.dtype == DType::E4m3,
@@ -537,11 +565,14 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 pub struct GemmLauncherMetadata {
 	pub THREADS_PER_BLOCK: usize,
 	pub SMEM_BYTES: usize,
+	pub K_STEP: usize,
 	pub M_PER_BLOCK: usize,
 	pub N_PER_BLOCK: usize,
 }
 
 pub struct BasicGemmLauncher {
+	weight_grad: bool,
+	b_cols: usize,
 	pub a_cols: usize,
 	pub b_rows: Option<NonZeroUsize>,
 
@@ -566,6 +597,7 @@ impl BasicGemmLauncher {
 			metadata_path, diag
 		)?;
 		if metadata.THREADS_PER_BLOCK == 0
+			|| metadata.K_STEP == 0
 			|| !metadata.M_PER_BLOCK.is_power_of_two() // Note: this also ensures != 0
 			|| !metadata.N_PER_BLOCK.is_power_of_two()
 		{
@@ -580,6 +612,8 @@ impl BasicGemmLauncher {
 		)?;
 
 		Ok(Self {
+			weight_grad: gemm_config.a.trans,
+			b_cols: gemm_config.b.cols,
 			a_cols: gemm_config.a.cols,
 			b_rows: gemm_config.b.rows,
 
@@ -598,12 +632,23 @@ impl BasicGemmLauncher {
 			"GEMM", "a", a, [None, Some(self.a_cols)],
 			&self.device, self.a_dtype
 		)?;
-		let [b_rows, _b_cols] = tensor_check::matrix_shape(
-			"GEMM", "b", b, [self.b_rows.map(NonZeroUsize::get), Some(self.a_cols)],
+		let [b_rows, b_cols] = tensor_check::matrix_shape(
+			"GEMM", "b", b, [self.b_rows.map(NonZeroUsize::get), Some(self.b_cols)],
 			&self.device, self.b_dtype
 		)?;
+		let shape = if self.weight_grad {
+			if a_rows != b_rows || a_rows % self.metadata.K_STEP != 0 {
+				return Err(ErrPack::new(TensorOpError::Other, format!(
+					"Weight gradient needs equal token counts divisible by {}, got {a_rows} and {b_rows}",
+					self.metadata.K_STEP,
+				)));
+			}
+			[Some(self.a_cols), Some(b_cols)]
+		} else {
+			[Some(a_rows), Some(b_rows)]
+		};
 		let [c_rows, c_cols] = tensor_check::matrix_shape(
-			"GEMM", "c", c, [Some(a_rows), Some(b_rows)],
+			"GEMM", "c", c, shape,
 			&self.device, self.c_dtype
 		)?;
 
@@ -682,7 +727,7 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 
 	fn launch(&self, args: GemmArgs<ResidualEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
 		let basic = &self.basic;
-		let GemmArgs {a, b, c, extra: ResidualExtraArgs { residual }} = args;
+		let GemmArgs {a, b, c, extra: ResidualExtraArgs { residual, backvec }} = args;
 
 		let [a_rows, _a_cols] = tensor_check::matrix_shape(
 			"Residual GEMM", "a", a, [None, Some(basic.a_cols)],
@@ -707,6 +752,10 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 			"Residual GEMM", "residual", residual, [Some(a_rows), Some(output_cols)],
 			&basic.device, DType::Int8
 		)?;
+		tensor_check::matrix_shape(
+			"Residual GEMM", "backvec", backvec, [Some(a_rows), Some(b_rows)],
+			&basic.device, DType::E4m3
+		)?;
 
 		debug_assert!(basic.metadata.M_PER_BLOCK.is_power_of_two());
 		debug_assert!(basic.metadata.N_PER_BLOCK.is_power_of_two());
@@ -729,6 +778,7 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 		let mut b_rows_arg = b_rows;
 		let mut c_ptr = unsafe { c.device_ptr().as_ptr::<c_void>() };
 		let mut residual_ptr = unsafe { residual.device_ptr().as_ptr::<c_void>() };
+		let mut backvec_ptr = unsafe { backvec.device_ptr().as_ptr::<c_void>() };
 
 		// TODO - use struct instead of array of pointers
 		let mut raw_args = [
@@ -738,6 +788,7 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 			(&raw mut b_rows_arg).cast::<c_void>(),
 			(&raw mut c_ptr).cast::<c_void>(),
 			(&raw mut residual_ptr).cast::<c_void>(),
+			(&raw mut backvec_ptr).cast::<c_void>(),
 		];
 		unsafe {
 			basic.kernel.launch(
@@ -753,6 +804,7 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 
 pub struct GeGluGemmLauncher {
 	basic: BasicGemmLauncher,
+	backward: bool,
 }
 
 impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
@@ -765,19 +817,19 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		diag: &mut Diagnostics,
 	) -> Result<Self, KernelGeneratorError> {
 		let basic = BasicGemmLauncher::new(device, gemm_config, cubin_path, config_path, diag)?;
-		Ok(Self { basic })
+		Ok(Self { basic, backward: !gemm_config.b.trans })
 	}
 
 	fn launch(&self, args: GemmArgs<GeGluEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
 		let basic = &self.basic;
-		let GemmArgs {a, b, c, extra: _} = args;
+		let GemmArgs {a, b, c, extra: GeGluExtraArgs { backvec }} = args;
 
 		let [a_rows, _a_cols] = tensor_check::matrix_shape(
 			"GEMM", "a", a, [None, Some(basic.a_cols)],
 			&basic.device, basic.a_dtype
 		)?;
 		let [b_rows, _b_cols] = tensor_check::matrix_shape(
-			"GEMM", "b", b, [basic.b_rows.map(NonZeroUsize::get), Some(basic.a_cols)],
+			"GEMM", "b", b, [basic.b_rows.map(NonZeroUsize::get), Some(basic.b_cols)],
 			&basic.device, basic.b_dtype
 		)?;
 		if b_rows % 2 != 0 {
@@ -786,7 +838,15 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 				"GeGLU GEMM requires an even raw output column count, got {b_rows}"
 			)));
 		}
-		let output_cols = b_rows / 2;
+		// The forward epilogue contracts pairs. Backward expands each dF
+		// accumulator into two preactivation gradients.
+		let raw_c_cols = if self.backward { basic.b_cols } else { b_rows };
+		let pair_cols = if self.backward { 2 * raw_c_cols } else { raw_c_cols };
+		let output_cols = if self.backward { pair_cols } else { raw_c_cols / 2 };
+		tensor_check::matrix_shape(
+			"GeGLU GEMM", "backvec", backvec, [Some(a_rows), Some(pair_cols)],
+			&basic.device, DType::E4m3
+		)?;
 		let [c_rows, _c_cols] = tensor_check::matrix_shape(
 			"GEMM", "c", c, [Some(a_rows), Some(output_cols)],
 			&basic.device, basic.c_dtype
@@ -795,12 +855,11 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		debug_assert!(basic.metadata.M_PER_BLOCK.is_power_of_two());
 		debug_assert!(basic.metadata.N_PER_BLOCK.is_power_of_two());
 		debug_assert!(basic.metadata.N_PER_BLOCK > 1);
-		let raw_c_cols = b_rows;
 		if c_rows & (basic.metadata.M_PER_BLOCK - 1) != 0
 			|| raw_c_cols & (basic.metadata.N_PER_BLOCK - 1) != 0 {
 			cold_path();
 			return Err(ErrPack::new(TensorOpError::Other, format!(
-				"GeGLU GEMM raw output shape [{c_rows}, {b_rows}] must be divisible by tile shape [{}, {}]",
+				"GeGLU GEMM raw output shape [{c_rows}, {raw_c_cols}] must be divisible by tile shape [{}, {}]",
 				basic.metadata.M_PER_BLOCK, basic.metadata.N_PER_BLOCK
 			)));
 		}
@@ -812,6 +871,7 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		let mut b_ptr = unsafe { b.device_ptr().as_ptr::<c_void>() };
 		let mut b_rows_arg = b_rows;
 		let mut c_ptr = unsafe { c.device_ptr().as_ptr::<c_void>() };
+		let mut backvec_ptr = unsafe { backvec.device_ptr().as_ptr::<c_void>() };
 
 		// TODO - use struct instead of array of pointers
 		let mut raw_args = [
@@ -820,6 +880,7 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 			(&raw mut b_ptr).cast::<c_void>(),
 			(&raw mut b_rows_arg).cast::<c_void>(),
 			(&raw mut c_ptr).cast::<c_void>(),
+			(&raw mut backvec_ptr).cast::<c_void>(),
 		];
 		unsafe {
 			basic.kernel.launch(

@@ -31,8 +31,8 @@ namespace Ffn_f_fwd {
 		b8::E4m3Store,
 		InputLoader::M,
 		WeightLoader::K,
-		math::constexpr_inv_sqrt(f64(MODEL_DIM)),
-		math::constexpr_inv_sqrt(f64(MODEL_DIM))
+		math::constexpr_inv_sqrt(f64(MODEL_DIM)) / (b8::FIXED_I8_SCALE * b8::FIXED_I8_SCALE),
+		1.0
 	>;
 
 	static_assert(InputLoader::GMEM_PRELOAD == 2);
@@ -45,11 +45,11 @@ namespace Ffn_f_fwd {
 	void kernel(
 		b8::FixedI8 *w,
 		b8::FixedI8 *inp, usize n_inputs,
-		b8::E4m3 *out
+		b8::E4m3 *out, b8::E4m3 *backvec
 	) {
 		auto a = InputLoader(inp, n_inputs);
 		auto b = WeightLoader(w, F_PROJ_OUTPUTS);
-		auto o = Writer(out, F_WIDTH);
+		auto o = Writer(out, backvec, F_WIDTH);
 		Kernel().run(a, b, o);
 	}
 }
@@ -92,9 +92,11 @@ int main(int argc, char *argv[]) {
 	b8::FixedI8 *d_weights = nullptr;
 	b8::FixedI8 *d_inputs = nullptr;
 	b8::E4m3 *d_out = nullptr;
+	b8::E4m3 *d_backvec = nullptr;
 
 	cudaMalloc(&d_weights, h_weights.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_inputs, h_inputs.size() * sizeof(b8::FixedI8));
+	cudaMalloc(&d_backvec, seq_len * F_PROJ_OUTPUTS * sizeof(b8::E4m3));
 	cudaMalloc(&d_out, h_out.size() * sizeof(b8::E4m3));
 
 	cudaMemcpy(d_weights, h_weights.data(), h_weights.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
@@ -111,7 +113,7 @@ int main(int argc, char *argv[]) {
 			d_weights,
 			d_inputs,
 			seq_len,
-			d_out
+			d_out, d_backvec
 		);
 	}
 
@@ -134,7 +136,7 @@ int main(int argc, char *argv[]) {
 			d_weights,
 			d_inputs,
 			seq_len,
-			d_out
+			d_out, d_backvec
 		);
 		cudaEventRecord(ends[i]);
 	}
@@ -163,11 +165,15 @@ int main(int argc, char *argv[]) {
 	cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(b8::E4m3), cudaMemcpyDeviceToHost);
 	std::filesystem::create_directories("tmp/block_cuda");
 	store_f8_tensor("tmp/block_cuda/ffn_f_f8.bin", h_out, seq_len, F_WIDTH);
+	std::vector<b8::E4m3> h_backvec(seq_len * F_PROJ_OUTPUTS);
+	cudaMemcpy(h_backvec.data(), d_backvec, h_backvec.size() * sizeof(b8::E4m3), cudaMemcpyDeviceToHost);
+	store_f8_tensor("tmp/block_cuda/ffn_f_backvec_f8.bin", h_backvec, seq_len, F_PROJ_OUTPUTS);
 
 	printf("Used SMEM per kernel: %u\n", Kernel::SMEM_BYTES);
 
 	cudaFree(d_weights);
 	cudaFree(d_inputs);
 	cudaFree(d_out);
+	cudaFree(d_backvec);
 	return 0;
 }

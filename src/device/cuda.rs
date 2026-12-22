@@ -17,6 +17,7 @@ pub mod cuda_shim;
 pub mod attn;
 pub mod gemm;
 pub mod gemm_templates;
+pub mod residual;
 mod kernel_build;
 mod tensor_check;
 
