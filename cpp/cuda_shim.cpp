@@ -986,3 +986,61 @@ extern "C" {
 		} X17AI_CATCH_ERRORS("x17ai_cuda_launch_kernel()")
 	}
 }
+
+// Explicit graph construction. CUDA copies the kernel argument values and
+// dependency lists during insertion. Tensor storage must survive every replay.
+template<class F>
+static CUresult with_graph_context(CUcontext context, F call) noexcept {
+	CUresult e = cuCtxPushCurrent(context);
+	if (e != CUDA_SUCCESS) return e;
+	e = call();
+	CUcontext popped;
+	CUresult pop = cuCtxPopCurrent(&popped);
+	return e == CUDA_SUCCESS ? pop : e;
+}
+
+extern "C" {
+	CUresult x17ai_graph_kernel(
+		CUgraphNode *node, CUgraph graph, CUgraphNode const *deps, usize count,
+		CudaKernelHandle *kernel, u32 const *grid, u32 const *block, u32 smem, void **args
+	) noexcept {
+		CUDA_KERNEL_NODE_PARAMS p{};
+		p.func = reinterpret_cast<CUfunction>(kernel);
+		p.gridDimX = grid[0];
+		p.gridDimY = grid[1];
+		p.gridDimZ = grid[2];
+		p.blockDimX = block[0];
+		p.blockDimY = block[1];
+		p.blockDimZ = block[2];
+		p.sharedMemBytes = smem;
+		p.kernelParams = args;
+		return cuGraphAddKernelNode(node, graph, deps, count, &p);
+	}
+
+	CUresult x17ai_graph_copy(
+		CUgraphNode *node, CUgraph graph, CUgraphNode const *deps, usize count,
+		CUcontext context, bool upload, void *host, CudaDeviceData *device, usize bytes
+	) noexcept {
+		CUDA_MEMCPY3D p{};
+		p.WidthInBytes = p.srcPitch = p.dstPitch = bytes;
+		p.Height = p.Depth = 1;
+		p.srcMemoryType = upload ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_DEVICE;
+		p.dstMemoryType = upload ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+		if (upload) {
+			p.srcHost = host;
+			p.dstDevice = to_dev_ptr(device);
+		} else {
+			p.srcDevice = to_dev_ptr(device);
+			p.dstHost = host;
+		}
+		return cuGraphAddMemcpyNode(node, graph, deps, count, &p, context);
+	}
+
+	CUresult x17ai_pinned_alloc(CUcontext context, void **ptr, usize bytes) noexcept {
+		return with_graph_context(context, [&] { return cuMemHostAlloc(ptr, bytes, 0); });
+	}
+
+	CUresult x17ai_graph_instantiate(CUcontext context, CUgraphExec *exec, CUgraph graph) noexcept {
+		return with_graph_context(context, [&] { return cuGraphInstantiate(exec, graph, 0); });
+	}
+}

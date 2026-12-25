@@ -90,6 +90,10 @@ impl Tensor {
 		self.storage.device_is_cpu
 	}
 
+	pub fn is_pinned(&self) -> bool {
+		self.storage.device.is_pinned()
+	}
+
 	#[inline]
 	pub fn is_on_device(&self, device: &dyn Device) -> bool {
 		let device = device as *const dyn Device as *const ();
@@ -131,8 +135,16 @@ impl Tensor {
 
 	/// Upload into an existing device tensor, including a view.
 	pub fn copy_from_cpu(&self, src: &Self) -> Result<(), ErrPack<TensorOpError>> {
-		if self.is_on_cpu() || !src.is_on_cpu() || src.dtype != self.dtype || src.shape != self.shape {
-			return Err(ErrPack::new(TensorOpError::Other, "expected matching CPU source and device destination"));
+		if !src.is_on_cpu() || src.dtype != self.dtype || src.shape != self.shape {
+			return Err(ErrPack::new(TensorOpError::Other, "expected matching CPU source and destination"));
+		}
+		if self.is_on_cpu() {
+			// Pinned staging buffers can be refilled between graph launches.
+			// SAFETY: Both are host ranges of the same size, possibly overlapping views.
+			unsafe {
+				std::ptr::copy(src.device_ptr.as_ptr::<u8>(), self.device_ptr.as_ptr(), self.bytes);
+			}
+			return Ok(());
 		}
 		// SAFETY: Source is host memory and both allocations cover the same byte count.
 		unsafe {

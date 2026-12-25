@@ -1,9 +1,8 @@
 # Transformer design
 
-The [Rust runner](../src/main.rs) tests the two branches of the
-[Full AttnRes stack](#planned-stack-with-full-attention-residuals)
-independently with the same X. Both output projections write ungated
-INT8 vectors ready for history. Wiring the stack together is pending.
+The [stack launcher](../src/stack.rs) runs the [Full AttnRes stack](#stack-with-full-attention-residuals)
+as a CUDA graph with `cargo run -- --model model`. Plain `cargo run` tests
+the two branches independently with the same X.
 
 ## Current forward kernels
 
@@ -112,7 +111,7 @@ output rows corresponds to the gate and linear weights of one feature.
 `verify_ffn_dw_f.py` compares the entire matrix with PyTorch autograd
 using the same decoded X and saved FP8 preactivation gradients.
 
-## Planned stack with Full Attention Residuals
+## Stack with Full Attention Residuals
 
 Use [Full Attention Residuals](https://arxiv.org/pdf/2603.15031#page=4)
 before each attention and FFN layer. Each output projection
@@ -140,6 +139,12 @@ and layer inputs are project choices. Validate their scales across depth.
 
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
 Row `depth - 1` selects the receiving layer's query for forward and replay.
+
+The graph uploads the input into history slot 0. Each output projection
+precedes the next AttnRes node, so the history prefix is complete before
+the next layer reuses X and scratch space. Q and KV share an input and
+write separate buffers. They can overlap, and attention waits for both.
+The graph downloads the final FFN output to a pinned host tensor.
 
 ### Single-query forward
 
@@ -212,7 +217,7 @@ reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. Accumulated gradients for earlier history entries
 must survive that reuse.
 
-The full stack and replay schedule are pending. With the standard test
+The backward recomputation schedule is pending. With the standard test
 inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
 KV, A and F byte for byte with and without the optional writes.
 

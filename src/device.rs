@@ -39,6 +39,11 @@ pub trait Device {
 		false
 	}
 
+	/// True for host allocations page-locked for CUDA transfers.
+	fn is_pinned(&self) -> bool {
+		false
+	}
+
 	/// Address a view within a device allocation. CPU and CUDA use byte addresses.
 	/// Devices with opaque buffer handles must override this operation.
 	unsafe fn offset_ptr(&self, base: DevicePtr, bytes: usize) -> DevicePtr {

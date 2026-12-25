@@ -8,6 +8,7 @@ use crate::dtype::DType;
 use crate::tensor::Tensor;
 use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
+use super::graph::{Direct, GraphKernel, LaunchTarget};
 use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 
 const THREADS: usize = 128;
@@ -37,6 +38,19 @@ pub struct AttnResArgs<'a> {
 	pub saved_m: &'a Tensor,
 	pub depth: usize,
 	pub output: &'a Tensor,
+}
+
+impl<'a> GraphKernel<'a> for AttnResForwardKernel {
+	type Args = (AttnResArgs<'a>, f32);
+
+	fn submit<T: LaunchTarget<'a>>(
+		&'a self, (args, eps): Self::Args, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		if !eps.is_normal() || eps < 0.0 {
+			return Err(ErrPack::new(TensorOpError::Other, format!("Full AttnRes invalid RMSNorm epsilon {eps}")));
+		}
+		self.run(args, Some(eps), target)
+	}
 }
 
 impl AttnResForwardKernel {
@@ -73,19 +87,18 @@ impl AttnResForwardKernel {
 	/// fills row `depth - 1` of both caches and writes INT8 ×8 output [tokens, D].
 	/// At depth one the cache needs no initialization.
 	pub fn launch(&self, args: AttnResArgs<'_>, eps: f32) -> Result<(), ErrPack<TensorOpError>> {
-		if !eps.is_normal() || eps < 0.0 {
-			return Err(ErrPack::new(TensorOpError::Other, format!("Full AttnRes invalid RMSNorm epsilon {eps}")));
-		}
-		self.run(args, Some(eps))
+		self.submit((args, eps), Direct)
 	}
 
 	/// Reconstruct X with the original query, history and both caches from
 	/// `launch`. The folded offset already includes the RMSNorm epsilon.
 	pub fn replay(&self, args: AttnResArgs<'_>) -> Result<(), ErrPack<TensorOpError>> {
-		self.run(args, None)
+		self.run(args, None, Direct)
 	}
 
-	fn run(&self, args: AttnResArgs<'_>, mut eps: Option<f32>) -> Result<(), ErrPack<TensorOpError>> {
+	fn run<'a, T: LaunchTarget<'a>>(
+		&'a self, args: AttnResArgs<'a>, mut eps: Option<f32>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let AttnResArgs { query, history, rrms, saved_m, depth, output } = args;
 		const OP: &str = "Full AttnRes";
 		let [capacity, tokens] = tensor_check::matrix_shape(
@@ -146,7 +159,7 @@ impl AttnResForwardKernel {
 		// SAFETY: Both signatures in templates/attnres/kernel.cu share the
 		// pointer and u32 depth arguments. Only forward takes an f32 epsilon.
 		unsafe {
-			kernel.launch(&self.device.stream, [tokens, 1, 1], [THREADS, 1, 1], 0, params)
+			target.launch(&self.device, kernel, [tokens, 1, 1], [THREADS, 1, 1], 0, params)
 		}
 	}
 }

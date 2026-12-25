@@ -17,6 +17,7 @@ use crate::dtype::DType;
 use crate::tensor::Tensor;
 use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
+use super::graph::{Direct, GraphKernel, LaunchTarget};
 use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 
 //--------------------------------------------------------------------------------------------------
@@ -198,6 +199,16 @@ pub struct AttnKernel {
 	launcher: AttnKernelLauncher,
 }
 
+impl<'a> GraphKernel<'a> for AttnKernel {
+	type Args = AttnKernelArgs<'a>;
+
+	fn submit<T: LaunchTarget<'a>>(
+		&'a self, args: Self::Args, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		self.launcher.submit(args, target)
+	}
+}
+
 impl AttnKernel {
 	pub fn new(
 		device: Rc<CudaDevice>,
@@ -263,7 +274,7 @@ impl AttnKernel {
 	}
 
 	pub fn launch(&self, args: AttnKernelArgs) -> Result<(), ErrPack<TensorOpError>> {
-		self.launcher.launch(args)
+		self.submit(args, Direct)
 	}
 
 	pub fn n_ops(&self, seq_len: usize, window_size: usize) -> f64 {
@@ -384,7 +395,9 @@ impl AttnKernelLauncher {
 		Ok(Self { device, config, metadata, kernel })
 	}
 
-	fn launch(&self, args: AttnKernelArgs) -> Result<(), ErrPack<TensorOpError>> {
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: AttnKernelArgs<'a>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let AttnKernelArgs {
 			q,
 			kv,
@@ -470,8 +483,8 @@ impl AttnKernelLauncher {
 			(&raw mut window_size_arg).cast::<c_void>(),
 		];
 		unsafe {
-			self.kernel.launch(
-				&self.device.stream,
+			target.launch(
+				&self.device, &self.kernel,
 				[seq_len / self.metadata.Q_PER_BLOCK, config.head_group_cnt(), 1],
 				[self.metadata.THREADS_PER_BLOCK, 1, 1],
 				self.metadata.SMEM_BYTES,

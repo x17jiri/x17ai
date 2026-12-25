@@ -932,7 +932,7 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 	let attn = create_attn_kernel(device.clone(), width, kv_width, heads, &mut diag)?;
 	let ffn = create_ffn_f_kernel(device.clone(), d, 2 * F_WIDTH, &mut diag)?;
 
-	let run = |save: bool| -> Result<_, Box<dyn std::error::Error>> {
+	let run = |save: bool, use_graph: bool| -> Result<_, Box<dyn std::error::Error>> {
 		let alloc = |shape: [usize; 2], dtype| Tensor::new_empty(&shape, dtype, device.clone());
 		let kv = alloc([n, kv_width], DType::Int8)?;
 		let a = alloc([n, ATTN_WIDTH], DType::Int8)?;
@@ -940,17 +940,30 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 		let rrms = save.then(|| alloc([n, heads], DType::F32)).transpose()?;
 		let l = save.then(|| alloc([heads, n], DType::F32)).transpose()?;
 		let factors = save.then(|| alloc([n, 2 * F_WIDTH], DType::E4m3)).transpose()?;
-		kv_kernel.launch(gemm::GemmArgs {
+		let kv_args = gemm::GemmArgs {
 			a: &x, b: &wk, c: &kv, extra: gemm::RMSNormExtraArgs { rrms: rrms.as_ref() },
-		})?;
-		attn.launch(attn::AttnKernelArgs {
+		};
+		let attn_args = attn::AttnKernelArgs {
 			q: &q, kv: &kv, sink_k: &sk, sink_v: &sv, attn_temperature: &temp,
 			out: &a, l: l.as_ref(), window_size: WINDOW_SIZE,
-		})?;
-		ffn.launch(gemm::GemmArgs {
+		};
+		let ffn_args = gemm::GemmArgs {
 			a: &x, b: &wf, c: &f, extra: gemm::GeGluExtraArgs { backvec: factors.as_ref() },
-		})?;
-		Ok([kv.to_cpu()?, a.to_cpu()?, f.to_cpu()?])
+		};
+		if use_graph {
+			let mut graph = x17ai::device::cuda::graph::CudaGraph::new(&device)?;
+			let kv_done = graph.add_kernel(&kv_kernel, kv_args, &[])?;
+			graph.add_kernel(&attn, attn_args, &[kv_done])?;
+			graph.add_kernel(&ffn, ffn_args, &[])?;
+			graph.instantiate()?.launch()?;
+		} else {
+			kv_kernel.launch(kv_args)?;
+			attn.launch(attn_args)?;
+			ffn.launch(ffn_args)?;
+		}
+		let outputs = [kv.to_cpu()?, a.to_cpu()?, f.to_cpu()?];
+		device.synchronize()?;
+		Ok(outputs)
 	};
 
 	fn bytes(cpu: &Tensor) -> &[u8] {
@@ -958,10 +971,12 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 		// SAFETY: The CPU copy owns the contiguous bytes for the lifetime of the borrow.
 		unsafe { std::slice::from_raw_parts(cpu.device_ptr().as_ptr::<u8>(), cpu.bytes()) }
 	}
-	let initial = run(false)?;
-	let replay = run(true)?;
+	let initial = run(false, false)?;
+	let replay = run(true, false)?;
+	let graph = run(false, true)?;
 	for (i, name) in ["KV", "attention", "GeGLU"].iter().enumerate() {
 		assert!(bytes(&initial[i]) == bytes(&replay[i]), "{name} changed during replay");
+		assert!(bytes(&initial[i]) == bytes(&graph[i]), "{name} changed in the graph");
 	}
 	Ok(())
 }

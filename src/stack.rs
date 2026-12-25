@@ -3,19 +3,18 @@
 
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use serde::Deserialize;
 use x17ai::Diagnostics;
-use x17ai::device::cpu::CPUDevice;
+use x17ai::device::cuda::CudaDevice;
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResForwardKernel};
-use x17ai::device::cuda::{CudaDevice, CudaTimer};
+use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, PinnedCPUDevice};
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
-use crate::layers::FfnScratch;
-
 use super::layers::{
-	AttnCache, AttnKernels, AttnLayer, AttnScratch, FfnKernels, FfnLayer, load_tensor,
+	AttnCache, AttnKernels, AttnLayer, AttnScratch, FfnKernels, FfnLayer, FfnScratch, load_tensor,
 };
 use super::{
 	ATTN_WIDTH, F_WIDTH, FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS, N_HEADS, invalid_data,
@@ -144,13 +143,13 @@ impl ForwardState {
 
 		let count = config.layers + 1;
 		let history = Tensor::new_empty(&[count, tokens, dim], DType::Int8, device.clone())?;
-		let mut history_slots = Vec::new();
-		for i in (0..count) {
+		let mut history_slots = Vec::with_capacity(count);
+		for i in 0..count {
 			history_slots.push(history.select(i)?);
 		}
-		history_slots[0].copy_from_cpu(input)?;
 
-		let new_matrix = |rows, cols, dtype| Tensor::new_empty(&[rows, cols], dtype, device.clone());
+		let new_matrix =
+			|rows, cols, dtype| Tensor::new_empty(&[rows, cols], dtype, device.clone());
 
 		let mut cache = Vec::new();
 		for _ in 0..config.pairs {
@@ -177,9 +176,17 @@ impl ForwardState {
 		})
 	}
 
-	fn forward(&self, model: &Model, kernels: &Kernels) -> Result<()> {
+	fn build_graph<'a>(
+		&'a self,
+		device: &'a CudaDevice,
+		model: &'a Model,
+		kernels: &'a Kernels,
+		input: &'a Tensor,
+		output: &'a Tensor,
+	) -> Result<CudaGraphExec<'a>> {
+		let mut graph = CudaGraph::new(device)?;
 		let mix = |depth| {
-			kernels.attnres.launch(
+			(
 				AttnResArgs {
 					query: &model.queries,
 					history: &self.history,
@@ -191,36 +198,58 @@ impl ForwardState {
 				L2_NORM_EPS as f32,
 			)
 		};
+
+		// Completing the newest history slot also releases the shared scratch
+		// and X buffers for reuse by the next layer.
+		let mut ready = graph.add_upload(input, &self.history_slots[0], &[])?;
 		for (i, (attn, ffn)) in model.pairs.iter().enumerate() {
 			let depth = 2 * i + 1;
-			mix(depth)?;
-			attn.forward(&kernels.attn, &self.x, &self.attn_scratch, &self.cache[i], &self.history_slots[depth])?;
-			mix(depth + 1)?;
-			ffn.forward(&kernels.ffn, &self.x, &self.ffn_scratch, &self.history_slots[depth + 1], None)?;
+			let x_attn = graph.add_kernel(&kernels.attnres, mix(depth), &[ready])?;
+			let attn_y = attn.add_forward(
+				&mut graph,
+				&kernels.attn,
+				&self.x,
+				&self.attn_scratch,
+				&self.cache[i],
+				&self.history_slots[depth],
+				&[x_attn],
+			)?;
+			let x_ffn = graph.add_kernel(&kernels.attnres, mix(depth + 1), &[attn_y])?;
+			ready = ffn.add_forward(
+				&mut graph,
+				&kernels.ffn,
+				&self.x,
+				&self.ffn_scratch,
+				&self.history_slots[depth + 1],
+				None,
+				&[x_ffn],
+			)?;
 		}
-		Ok(())
+		graph.add_download(&self.history_slots[model.config.layers], output, &[ready])?;
+		Ok(graph.instantiate()?)
 	}
 }
 
 pub fn run(dir: &Path, input_path: &Path) -> Result<()> {
 	let device = CudaDevice::new(0)?;
-	let input = Tensor::from_safetensors_file(input_path, CPUDevice::new())?;
+	let host = PinnedCPUDevice::new(device.clone());
+	let input = Tensor::from_safetensors_file(input_path, host.clone())?;
 	let model = Model::load(dir, &device)?;
-	let mut state = ForwardState::new(&device, &model.config, &input)?;
+	let state = ForwardState::new(&device, &model.config, &input)?;
+	let output = Tensor::new_empty(input.shape(), input.dtype(), host)?;
 	println!("Loaded {} layers, input {:?}", model.config.layers, input.shape());
 	let mut diag = Diagnostics::new();
 	let kernels = Kernels::new(&device, &model.config, &mut diag);
 	print_diagnostics(&diag);
 	let kernels = kernels?;
-	let timer = CudaTimer::new(&device)?;
-	timer.start()?;
-	state.forward(&model, &kernels)?;
-	timer.stop()?;
-	let path = output_path("stack_y_i8.safetensors");
-	let last = state.history_slots.pop().ok_or("missing final history slot")?.to_cpu()?;
+	let exec = state.build_graph(&device, &model, &kernels, &input, &output)?;
 	device.synchronize()?;
-	last.save_safetensors_file(&path)?;
-	println!("Forward {:.3} ms, saved {}", timer.elapsed_seconds()? * 1000.0, path.display());
+	let start = Instant::now();
+	exec.launch()?;
+	let ms = start.elapsed().as_secs_f64() * 1000.0;
+	let path = output_path("stack_y_i8.safetensors");
+	output.save_safetensors_file(&path)?;
+	println!("Forward graph {ms:.3} ms including transfers, saved {}", path.display());
 	Ok(())
 }
 
@@ -231,20 +260,50 @@ fn stack_forward() -> Result<()> {
 	let model = Model::load(Path::new("model"), &device)?;
 	let dim = model.config.model_dim;
 	let tokens = 64;
-	let bytes = vec![8_u8; tokens * dim];
-	let view =
-		safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![tokens, dim], &bytes)?;
-	let input = Tensor::from_safetensors_view(&view, CPUDevice::new())?;
+	let host = PinnedCPUDevice::new(device.clone());
+	let input = Tensor::new_empty(&[tokens, dim], DType::Int8, host.clone())?;
+	let output = Tensor::new_empty(input.shape(), input.dtype(), host)?;
 	let state = ForwardState::new(&device, &model.config, &input)?;
 	assert!(state.history.select(state.history_slots.len()).is_err());
 	let kernels = Kernels::new(&device, &model.config, &mut Diagnostics::new())?;
-	state.forward(&model, &kernels)?;
+	{
+		let exec = state.build_graph(&device, &model, &kernels, &input, &output)?;
+		let run = |value: i8| -> Result<()> {
+			let bytes = vec![value.cast_unsigned(); input.elems()];
+			let view = safetensors::tensor::TensorView::new(
+				safetensors::Dtype::I8,
+				input.shape().to_vec(),
+				&bytes,
+			)?;
+			let cpu = Tensor::from_safetensors_view(&view, x17ai::device::cpu::CPUDevice::new())?;
+			input.copy_from_cpu(&cpu)?;
+			Ok(exec.launch()?)
+		};
+
+		// Changing the embeddings must replace the history and caches on every launch.
+		run(8)?;
+		let first = codes(&output).to_vec();
+		run(-8)?;
+		assert!(codes(&output) != first, "graph reused the previous input or output");
+		run(8)?;
+		assert!(codes(&output) == first, "replay depended on stale history");
+	}
 
 	// Recompute the final projection with the GeGLU factors enabled.
 	let factors = Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?;
 	let y = Tensor::new_empty(input.shape(), DType::Int8, device.clone())?;
 	let (_, ffn) = model.pairs.last().unwrap();
-	ffn.forward(&kernels.ffn, &state.x, &state.ffn_scratch, &y, Some(&factors))?;
+	let mut graph = CudaGraph::new(&device)?;
+	ffn.add_forward(
+		&mut graph,
+		&kernels.ffn,
+		&state.x,
+		&state.ffn_scratch,
+		&y,
+		Some(&factors),
+		&[],
+	)?;
+	graph.instantiate()?.launch()?;
 
 	let history = state.history.to_cpu()?;
 	let offsets = state.saved_m.to_cpu()?;
@@ -262,6 +321,7 @@ fn stack_forward() -> Result<()> {
 	};
 	let (prefix, last) = codes(&history).split_at(model.config.layers * tokens * dim);
 	assert!(prefix[..tokens * dim].iter().all(|&x| x == 8));
+	assert!(last == codes(&output));
 	assert!(last == codes(&y));
 
 	// With zero queries, each input is the normalized sum of all earlier

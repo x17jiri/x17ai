@@ -21,6 +21,7 @@ use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 use crate::dtype::DType;
 use crate::tensor::Tensor;
 
+use super::graph::{Direct, GraphKernel, LaunchTarget};
 use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 
 //--------------------------------------------------------------------------------------------------
@@ -318,7 +319,13 @@ pub trait GemmLauncher<Epilogue: GemmEpilogue>: Sized {
 		diag: &mut Diagnostics,
 	) -> Result<Self, KernelGeneratorError>;
 
-	fn launch(&self, args: GemmArgs<Epilogue>) -> Result<(), ErrPack<TensorOpError>>;
+	fn launch<'a>(&'a self, args: GemmArgs<'a, Epilogue>) -> Result<(), ErrPack<TensorOpError>> {
+		self.submit(args, Direct)
+	}
+
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, Epilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>>;
 }
 
 pub trait GemmEpilogue: Sized {
@@ -375,6 +382,16 @@ pub struct GemmKernel<Epilogue: GemmEpilogue> {
 	pub meta_json_path: PathBuf,
 	pub launcher: Epilogue::Launcher,
 	b_trans: bool,
+}
+
+impl<'a, E: GemmEpilogue> GraphKernel<'a> for GemmKernel<E> {
+	type Args = GemmArgs<'a, E>;
+
+	fn submit<T: LaunchTarget<'a>>(
+		&'a self, args: Self::Args, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		self.launcher.submit(args, target)
+	}
 }
 
 impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
@@ -628,7 +645,9 @@ impl BasicGemmLauncher {
 		})
 	}
 
-	fn launch_gemm(&self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), ErrPack<TensorOpError>> {
+	fn launch_gemm<'a, T: LaunchTarget<'a>>(
+		&'a self, a: &'a Tensor, b: &'a Tensor, c: &'a Tensor, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let [a_rows, _a_cols] = tensor_check::matrix_shape(
 			"GEMM", "a", a, [None, Some(self.a_cols)],
 			&self.device, self.a_dtype
@@ -681,8 +700,8 @@ impl BasicGemmLauncher {
 			(&raw mut c_ptr).cast::<c_void>(),
 		];
 		unsafe {
-			self.kernel.launch(
-				&self.device.stream,
+			target.launch(
+				&self.device, &self.kernel,
 				[grid_x, grid_y, 1],
 				[self.metadata.THREADS_PER_BLOCK, 1, 1],
 				self.metadata.SMEM_BYTES,
@@ -704,8 +723,10 @@ impl GemmLauncher<ScaleEpilogue> for BasicGemmLauncher {
 		Self::new(device, gemm_config, cubin_path, config_path, diag)
 	}
 
-	fn launch(&self, args: GemmArgs<ScaleEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
-		self.launch_gemm(args.a, args.b, args.c)
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, ScaleEpilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		self.launch_gemm(args.a, args.b, args.c, target)
 	}
 }
 
@@ -726,7 +747,9 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 		Ok(Self { basic })
 	}
 
-	fn launch(&self, args: GemmArgs<ResidualEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, ResidualEpilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let basic = &self.basic;
 		let GemmArgs {a, b, c, extra: ResidualExtraArgs { residual, backvec }} = args;
 
@@ -792,8 +815,8 @@ impl GemmLauncher<ResidualEpilogue> for ResidualGemmLauncher {
 			(&raw mut backvec_ptr).cast::<c_void>(),
 		];
 		unsafe {
-			basic.kernel.launch(
-				&basic.device.stream,
+			target.launch(
+				&basic.device, &basic.kernel,
 				[grid_x, grid_y, 1],
 				[basic.metadata.THREADS_PER_BLOCK, 1, 1],
 				basic.metadata.SMEM_BYTES,
@@ -821,7 +844,9 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		Ok(Self { basic, backward: !gemm_config.b.trans })
 	}
 
-	fn launch(&self, args: GemmArgs<GeGluEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, GeGluEpilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let basic = &self.basic;
 		let GemmArgs {a, b, c, extra: GeGluExtraArgs { backvec }} = args;
 
@@ -891,8 +916,8 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 			(&raw mut backvec_ptr).cast::<c_void>(),
 		];
 		unsafe {
-			basic.kernel.launch(
-				&basic.device.stream,
+			target.launch(
+				&basic.device, &basic.kernel,
 				[grid_x, grid_y, 1],
 				[basic.metadata.THREADS_PER_BLOCK, 1, 1],
 				basic.metadata.SMEM_BYTES,
@@ -927,7 +952,9 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 		})
 	}
 
-	fn launch(&self, args: GemmArgs<RMSNormEpilogue>) -> Result<(), ErrPack<TensorOpError>> {
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, RMSNormEpilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let Self {ref basic, head_dim, sep_dim, n_heads} = *self;
 		let GemmArgs {a, b, c, extra: RMSNormExtraArgs { rrms }} = args;
 
@@ -989,8 +1016,8 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 			(&raw mut rrms_ptr).cast::<c_void>(),
 		];
 		unsafe {
-			basic.kernel.launch(
-				&basic.device.stream,
+			target.launch(
+				&basic.device, &basic.kernel,
 				[grid_x, grid_y, 1],
 				[basic.metadata.THREADS_PER_BLOCK, 1, 1],
 				basic.metadata.SMEM_BYTES,

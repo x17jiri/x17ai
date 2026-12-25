@@ -42,21 +42,50 @@ positive multiple of 64 tokens forming one sequence.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and compiles one set of kernels. It runs AttnRes before each attention
-and FFN layer. History slot 0 holds the input. The output projections
-write directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
+and builds one CUDA graph. The default stack has 256 kernel nodes plus
+an input upload and an output download using pinned CPU buffers.
+The upload fills history slot 0. Each AttnRes node waits for the newest
+history slot. Q and KV can run concurrently once their input is ready.
+Attention waits for both. The attention and FFN output projections write
+directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
 
 The forward pass reuses scratch buffers and retains history, AttnRes
 score multipliers and offsets, K reciprocal RMS and attention L on the GPU.
-GeGLU skips the backward factors. The reported CUDA time covers the
-forward kernels. The last FFN output goes to
+GeGLU skips the backward factors. The timer measures one synchronized
+graph launch including both transfers. Kernel compilation, graph setup,
+weight loading and file I/O are outside the timer. The last FFN output goes to
 `tmp/block_rust/stack_y_i8.safetensors` as INT8 ×8.
 
 With the initial zero queries, run
-`cargo test --bin x17ai stack_forward -- --ignored` to check history,
-the first token's AttnRes offsets at every depth and the last FFN
-projection with and without saved GeGLU factors.
+`cargo test --bin x17ai stack_forward -- --ignored` to replay the same graph
+with changed and restored inputs. It also checks history, the first token's
+AttnRes offsets at every depth and the last FFN projection with and without
+saved GeGLU factors.
 Plain `cargo run` still runs the single-pair benchmark below.
+
+## Explicit CUDA graphs
+
+The [graph builder](src/device/cuda/graph.rs) accepts GEMM and attention
+arguments as in direct launches. For AttnRes forward, pass `(args, eps)`.
+Allocate the host transfer tensors on `PinnedCPUDevice::new(device.clone())`.
+Each copy uses two tensors of matching shape and dtype.
+
+```rust
+use x17ai::device::cuda::graph::CudaGraph;
+
+let mut graph = CudaGraph::new(&device)?;
+let input = graph.add_upload(&host_x, &x, &[])?;
+let q = graph.add_kernel(&q_kernel, q_args, &[input])?;
+let kv = graph.add_kernel(&kv_kernel, kv_args, &[input])?;
+let attention = graph.add_kernel(&attn_kernel, attn_args, &[q, kv])?;
+graph.add_download(&out, &host_out, &[attention])?;
+let exec = graph.instantiate()?;
+exec.launch()?;
+```
+
+Independent nodes may overlap. Add dependencies for scratch buffer reuse
+as well as for inputs. Each launch waits once at the end. Refill the same
+host tensors with `copy_from_cpu` before the next launch.
 
 # Full AttnRes forward
 

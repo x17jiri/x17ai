@@ -4,6 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use x17ai::Diagnostics;
+use x17ai::device::cuda::graph::{CudaGraph, Node};
 use x17ai::device::cuda::{CudaDevice, attn, gemm};
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
@@ -121,43 +122,58 @@ impl AttnLayer {
 		})
 	}
 
-	pub fn forward(
-		&self,
-		kernels: &AttnKernels,
-		x: &Tensor,
-		scratch: &AttnScratch,
-		cache: &AttnCache,
-		y: &Tensor,
-	) -> Result<()> {
-		kernels.q.launch(gemm::GemmArgs {
-			a: x,
-			b: &self.q,
-			c: &scratch.q,
-			extra: gemm::NoExtraArgs::new(),
-		})?;
-		kernels.kv.launch(gemm::GemmArgs {
-			a: x,
-			b: &self.kv,
-			c: &scratch.kv,
-			extra: gemm::RMSNormExtraArgs::new(&cache.k_rrms),
-		})?;
-		kernels.attention.launch(attn::AttnKernelArgs {
-			q: &scratch.q,
-			kv: &scratch.kv,
-			sink_k: &self.sinks_k,
-			sink_v: &self.sinks_v,
-			attn_temperature: &self.temperature,
-			out: &scratch.out,
-			l: Some(&cache.l),
-			window_size: WINDOW_SIZE,
-		})?;
-		kernels.y.launch(gemm::GemmArgs {
+	/// Q and KV read the same input and write disjoint buffers.
+	pub fn add_forward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a AttnKernels,
+		x: &'a Tensor,
+		scratch: &'a AttnScratch,
+		cache: &'a AttnCache,
+		y: &'a Tensor,
+		deps: &[Node],
+	) -> Result<Node> {
+		let q = graph.add_kernel(
+			&kernels.q,
+			gemm::GemmArgs {
+				a: x,
+				b: &self.q,
+				c: &scratch.q,
+				extra: gemm::NoExtraArgs::new(),
+			},
+			deps,
+		)?;
+		let kv = graph.add_kernel(
+			&kernels.kv,
+			gemm::GemmArgs {
+				a: x,
+				b: &self.kv,
+				c: &scratch.kv,
+				extra: gemm::RMSNormExtraArgs::new(&cache.k_rrms),
+			},
+			deps,
+		)?;
+		let attention = graph.add_kernel(
+			&kernels.attention,
+			attn::AttnKernelArgs {
+				q: &scratch.q,
+				kv: &scratch.kv,
+				sink_k: &self.sinks_k,
+				sink_v: &self.sinks_v,
+				attn_temperature: &self.temperature,
+				out: &scratch.out,
+				l: Some(&cache.l),
+				window_size: WINDOW_SIZE,
+			},
+			&[q, kv],
+		)?;
+		let y_args = gemm::GemmArgs {
 			a: &scratch.out,
 			b: &self.y,
 			c: y,
 			extra: gemm::NoExtraArgs::new(),
-		})?;
-		Ok(())
+		};
+		Ok(graph.add_kernel(&kernels.y, y_args, &[attention])?)
 	}
 }
 
@@ -171,26 +187,32 @@ impl FfnLayer {
 	}
 
 	/// Pass a backvec only when recomputing GeGLU for backward.
-	pub fn forward(
-		&self,
-		kernels: &FfnKernels,
-		x: &Tensor,
-		scratch: &FfnScratch,
-		y: &Tensor,
-		backvec: Option<&Tensor>,
-	) -> Result<()> {
-		kernels.f.launch(gemm::GemmArgs {
-			a: x,
-			b: &self.f,
-			c: &scratch.f,
-			extra: gemm::GeGluExtraArgs { backvec },
-		})?;
-		kernels.y.launch(gemm::GemmArgs {
+	pub fn add_forward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a FfnKernels,
+		x: &'a Tensor,
+		scratch: &'a FfnScratch,
+		y: &'a Tensor,
+		backvec: Option<&'a Tensor>,
+		deps: &[Node],
+	) -> Result<Node> {
+		let f = graph.add_kernel(
+			&kernels.f,
+			gemm::GemmArgs {
+				a: x,
+				b: &self.f,
+				c: &scratch.f,
+				extra: gemm::GeGluExtraArgs { backvec },
+			},
+			deps,
+		)?;
+		let y_args = gemm::GemmArgs {
 			a: &scratch.f,
 			b: &self.y,
 			c: y,
 			extra: gemm::NoExtraArgs::new(),
-		})?;
-		Ok(())
+		};
+		Ok(graph.add_kernel(&kernels.y, y_args, &[f])?)
 	}
 }
