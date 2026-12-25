@@ -39,6 +39,12 @@ pub trait Device {
 		false
 	}
 
+	/// Address a view within a device allocation. CPU and CUDA use byte addresses.
+	/// Devices with opaque buffer handles must override this operation.
+	unsafe fn offset_ptr(&self, base: DevicePtr, bytes: usize) -> DevicePtr {
+		DevicePtr::new(unsafe { base.ptr.byte_add(bytes) })
+	}
+
 	/// # Safety
 	/// - The returned buffer can only be used by this device.
 	unsafe fn new_buffer(&self, bytes: usize) -> Result<DevicePtr, DeviceAllocError>;

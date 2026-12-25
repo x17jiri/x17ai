@@ -3,44 +3,6 @@
 #include "gemm_b16.cuh"
 
 namespace b16 {
-	// W_y is stored [gate/update, feature]. MMA needs its transpose, with
-	// the reduction rows in the same order as the packed FP8 dP loader.
-	template<usize COLS, usize ROWS, usize WIDTH>
-	struct GeGluWeightLoader: I8MatrixLoader<COLS, ROWS, WIDTH> {
-		using Base = I8MatrixLoader<COLS, ROWS, WIDTH>;
-		using Base::Base;
-
-		X17_DEVICE void load_fragment_trans(
-			usize step, usize m, usize k, Fragment_32x32<bf16> &frag
-		) {
-			// Within each group of 16, dP's two MMA halves contain
-			// [0,1,4,5,8,9,12,13] and [2,3,6,7,10,11,14,15].
-			usize lane = threadIdx.x % WARP_SIZE;
-			usize row = 32*m + (lane & 17) + ((lane & 6) << 1) + ((lane & 8) >> 2);
-			usize col = WIDTH * (step % Base::GMEM_PRELOAD) + 32*k;
-			u32 addr = this->sPreload._ptr + row * Base::SPreload::ROW_BYTES
-				+ (col ^ ((row & 7) << 4));
-
-			// ldmatrix.trans keeps adjacent INT8 features together. The
-			// epilogue merges the even and odd halves after accumulation.
-			X17_UNROLL for (usize j = 0; j < 2; ++j) {
-				u32 words[4];
-				sm80::ldmatrix_t_8x8xu16_x4(
-					addr ^ (16*j), words[0], words[1], words[2], words[3]
-				);
-				X17_UNROLL for (usize i = 0; i < 4; ++i) {
-					auto &tile = frag.v16x32[j].h16x16[i/2];
-					X17_UNROLL for (usize p = 0; p < 2; ++p) {
-						tile.sub[p][i%2].set(
-							bf16(f32(i8(words[i] >> (8*p)))),
-							bf16(f32(i8(words[i] >> (8*p + 16))))
-						);
-					}
-				}
-			}
-		}
-	};
-
 	template<typename ALoader, typename BLoader, f64 SCALE>
 	struct GeGluBackwardWriter {
 		static constexpr usize M_PER_BLOCK = ALoader::M;
@@ -69,6 +31,7 @@ namespace b16 {
 			return sBackvec + row * ROW_BYTES + (byte_col ^ ((row & 3) << 5));
 		}
 
+		// preload cached factors
 		template<usize THREADS_PER_BLOCK>
 		X17_DEVICE void async_load(usize row, usize col) {
 			constexpr usize COPIES_PER_ROW = ROW_BYTES / 16;

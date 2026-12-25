@@ -1,15 +1,14 @@
-# Rationale
+# Transformer design
 
-- I decided to split qk_norm_scales into separate q_norm_scales and k_norm_scales.
-If we scale both sides, it is less likely that one of them will overflow with i8.
+The [Rust runner](../src/main.rs) tests the two branches of the
+[Full AttnRes stack](#planned-stack-with-full-attention-residuals)
+independently with the same X. Both output projections write ungated
+INT8 vectors ready for history. Wiring the stack together is pending.
 
-- For residual connection I use base-4 sigmoid and softplus.
-In base 4, they both equal 0.5 when gate == 0.
+## Current forward kernels
 
-## Forward pass
-
-The six CUDA kernels below use INT8 projection weights at ×8. The diagram
-shows the activations stored between kernels. FP8 uses the E4M3 format.
+The six kernels use INT8 projection weights at ×8. Q and K use different
+scales to limit INT8 overflow. FP8 uses the E4M3 format.
 
 ```text
 X (INT8 ×8)
@@ -21,66 +20,55 @@ X (INT8 ×8)
 │   attn_fwd_i8   Attention (60 learned + 4 fixed heads) ◄────┘
 │                 └── A (INT8 ×8)
 │                     │
-├── attn_y_fwd    Gated residual (X, A) ── Attention output (FP8)
+│   attn_y_fwd        └── Output projection → Y_attn (INT8 ×8)
 │
-├── ffn_f_fwd     FFN projection + GeGLU
-│                 └── F (FP8)
-│                     │
-└── ffn_y_fwd_f8  Gated residual (X, F) ── FFN output (FP8)
+└── ffn_f_fwd     FFN projection + GeGLU
+                  └── F (FP8)
+                      │
+    ffn_y_fwd_f8      └── Output projection → Y_ffn (INT8 ×8)
 ```
 
-Both branches read the same X. Each gated residual kernel projects its
-branch activation (A or F) into a gate and an update, then combines them
-with X. The gate and update stay in registers. Each kernel also writes
-an FP8 E4M3 tensor of shape `[tokens, 2 * MODEL_DIM]` for backward.
-Its interleaved pairs `[c, b]` follow the gate and update column order.
-
-For gate `g`, update `u` and `a = sigmoid₄(-g)`, the forward output is
-`Y = aX + bu`. The kernel computes both factors before rounding Y.
-
-- `c = (1 - a) * (u - ln(4) * aX)` gives `dg = dY * c`.
-- `b = softplus₄(g)` gives `du = dY * b`.
-
-For the learned heads, `attn_kv_fwd` also writes the K normalization
-multipliers and `attn_fwd_i8` writes the softmax log-sums, both in FP32.
-
-## Gated residual backward
-
-The standalone `residual_bwd_f8` kernel runs once per residual. It reads
-`dY` and the cached pairs, reconstructs `a = 2^(-2b)` from the rounded b,
-and writes `dX_skip = dY * a` and interleaved `dP = [dg, du]`. All four
-tensors use FP8 E4M3. The projection input and weight gradients can both
-use dP. Projection scaling belongs in those matmuls.
-
-Each block has 128 threads, each processing four contiguous dY elements
-in registers. The flattened dY size must be a multiple of 512.
-Until there is an upstream gradient source, the Rust runner tests each
-residual with the independent loss `sum(Y²) / 2`, giving `dY = Y`.
-
-## FFN output weight gradient
-
-`ffn_d_y_weights` computes the gradient of the decoded output projection
-weights from the residual gradient `dP` and the GeGLU output `F`.
+Both output weight matrices have `MODEL_DIM` rows. The attention projection uses
+the same scaled INT8 GEMM as Q. The FFN projection expands F and the
+weight codes to BF16 and accumulates in FP32. Its weight decoding and
+output encoding factors cancel. With integer codes and decoded F, the
+two projections compute
 
 ```text
-dW_y = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dPᵀ F
+Y_attn = round_clamp(A @ W_attnᵀ / (8 × sqrt(ATTN_WIDTH)))
+Y_ffn  = round_clamp(F @ W_ffnᵀ × GELU_VAR_FIX / sqrt(F_WIDTH))
+```
 
-dP    [tokens, 2 * MODEL_DIM]    FP8 E4M3
-F     [tokens, F_WIDTH]          FP8 E4M3
-dW_y  [2 * MODEL_DIM, F_WIDTH]   FP32
+For the learned heads, `attn_kv_fwd` writes the K normalization
+multipliers and `attn_fwd_i8` writes the softmax log-sums, both in FP32.
+The runner also saves the GeGLU factors for the
+[FFN backward checks](backward.md). It supplies a deterministic FP8
+`dY` fixture until AttnRes backward can provide the accumulated gradient.
+
+### FFN output weight gradient
+
+`ffn_d_y_weights` computes the gradient of the decoded output projection
+weights from the incoming gradient `dY` and the GeGLU output `F`.
+
+```text
+dW_y = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dYᵀ F
+
+dY    [tokens, MODEL_DIM]    FP8 E4M3
+F     [tokens, F_WIDTH]      FP8 E4M3
+dW_y  [MODEL_DIM, F_WIDTH]   FP32
 ```
 
 The forward projection divides by eight to decode INT8 weights. Neither
 input to this backward GEMM needs that conversion. Both loaders transpose
 FP8 tiles as they read shared memory and expand them to BF16 for the tensor
 cores. The writer applies the projection scale after FP32 accumulation and
-restores the interleaved gate and update rows.
+restores the original weight layout.
 
 `verify_ffn_dw_y.py` differentiates the PyTorch projection with the same
-saved F and incoming dP. This isolates the GEMM from earlier quantization
+saved F and incoming dY. This isolates the GEMM from earlier quantization
 errors. The check compares all entries and the relative RMS error.
 
-## FFN activation gradient and GeGLU backward
+### FFN activation gradient and GeGLU backward
 
 For each pair of scaled inputs `[g, u]`, `ffn_f_fwd` computes
 `F = GELU(g) * u` and saves the two local derivatives in FP8 E4M3.
@@ -89,7 +77,7 @@ these derivatives in the epilogue of the output projection backward.
 
 ```text
 ffn_f_backvec    = [u * GELU′(g), GELU(g)]
-dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dP @ (W_y_i8 / 8)
+dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dY @ (W_y_i8 / 8)
 ffn_d_f_pregate  = [dF * u * GELU′(g), dF * GELU(g)]
 ```
 
@@ -101,23 +89,161 @@ ffn_d_f_pregate  = [dF * u * GELU′(g), dF * GELU(g)]
 
 `verify_ffn_df.py` checks the saved factors against PyTorch autograd,
 then checks the gradient using the stored factors. It also measures the
-combined error of both FP8 roundings against autograd with the same `dP`.
+combined error of both FP8 roundings against autograd with the same `dY`.
+
+### FFN input weight gradient
+
+`ffn_d_f_weights` uses the interleaved GeGLU gradients and the original
+quantized input to differentiate the first projection.
+
+```text
+dW_f = ffn_d_f_pregateᵀ @ X_i8 / (8 * sqrt(MODEL_DIM))
+
+ffn_d_f_pregate  [tokens, 2 * F_WIDTH]     FP8 E4M3
+X_i8             [tokens, MODEL_DIM]       INT8 ×8
+dW_f             [2 * F_WIDTH, MODEL_DIM]  FP32
+```
+
+Both weight gradients use the same tiled transpose and FP32 writer.
+For `dW_f`, the second loader expands signed INT8 bytes to BF16. The
+writer applies the input scale once after accumulation. Each pair of
+output rows corresponds to the gate and linear weights of one feature.
+
+`verify_ffn_dw_f.py` compares the entire matrix with PyTorch autograd
+using the same decoded X and saved FP8 preactivation gradients.
 
 ## Planned stack with Full Attention Residuals
 
-Keep both gated residuals and use [Full Attention
-Residuals (AttnRes)](https://arxiv.org/abs/2603.15031) before each
-attention and FFN layer. Each layer has its own learned query and input.
+Use [Full Attention Residuals](https://arxiv.org/pdf/2603.15031#page=4)
+before each attention and FFN layer. Each output projection
+produces `MODEL_DIM` channels. Append each result to the history
+before computing the next layer's input.
 
-At each token position, the query for the receiving layer scores
-the RMS-normalized representations from the original embedding and all
-earlier layers. A softmax over depth weights the corresponding unnormalized
-values. Keep the full history available without grouping blocks into summaries.
+```text
+History starts with the embedding
+  │
+  ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
+  │    → Q/KV projections → attention → output projection
+  │    → append Y_attn (INT8) to history
+  │
+  └─ AttnRes(q_ffn)  → RMSNorm → X_ffn (INT8)
+       → input projection + GeGLU (FP8) → output projection
+       → append Y_ffn (INT8) to history
+```
 
-The attention output enters the history before the FFN receives its input.
-During backward, the FFN and its AttnRes must therefore contribute to
-`dY_attn` before the attention residual backward kernel runs. Scaling and
-quantization of each layer's INT8 input remain open.
+For each token, score every earlier output and the embedding with the
+receiving layer's learned query. Apply RMSNorm to the keys and use the
+original vectors as values. A second RMSNorm acts on the weighted sum
+before quantization. Initialize the queries to zero for uniform weights
+as in [Section 5](https://arxiv.org/pdf/2603.15031#page=8). INT8 history
+and layer inputs are project choices. Validate their scales across depth.
+
+Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
+Row `depth - 1` selects the receiving layer's query for forward and replay.
+
+### Single-query forward
+
+Use [variant A](../cuda/attnres_fwd_i8.cuh) with one 128-thread block
+per token and an FP32 query. At width 2,048 each thread holds 16 query
+elements and 16 FP32 accumulators. The block scans the active history
+once, tracks the running score maximum and weighted sum, and fuses the
+final RMSNorm and INT8 ×8 store.
+The [Rust launcher](../src/device/cuda/attnres.rs) accepts a history depth
+so layers can reuse the same allocation. Append one history entry before
+each call. Starting at depth one, the kernel fills the FP32 `rrms` cache
+incrementally. Earlier rows must use the same epsilon.
+
+At depth `h`, each token reads cached values for entries 0 through
+`h - 2`. For entry `h - 1` it uses signed DP4A on the packed INT8 codes
+already loaded for the score and value. The history scale cancels between
+the dot product and RMS. Fold the base-2 conversion into the cached
+multiplier so each FP32 query uses `score = dot(query, code) × rrms`,
+where `rrms = rsqrt(mean(code²) / log2(e)² + eps)`. At depth one this
+initializes the embedding row without reading the cache. An output
+appended after the final AttnRes call has no cached multiplier until
+another call consumes it.
+
+### Folded offset for replay
+
+Forward stores one FP32 offset per receiving layer and token in
+`saved_m[depth - 1, token]`. With base-2 scores, running maximum `m`
+and INT8 history codes `C_i` at ×8, compute
+
+```text
+A       = sum(exp2(score_i - m) × C_i)
+scale   = rsqrt(mean(A²) / 8² + eps)
+saved_m = m - log2(scale)
+w_i     = exp2(score_i - saved_m)
+X_code  = round_clamp(sum(w_i × C_i))
+```
+
+RMS normalization cancels the common softmax denominator. The kernel
+folds the output scale into the reciprocal square root and adds epsilon
+there to guard against a zero sum.
+
+Replay reads all source RRMS values and the saved offset, skips the running
+maximum and final RMS reduction, and rounds X to INT8. The different FP32
+operation order can change rounding near a quantization boundary.
+Backward can recover softmax probabilities by dividing the folded weights
+by their sum when needed.
+
+### Training with history and cached statistics
+
+Keep the embedding and layer outputs in INT8 history, plus their per-token
+FP32 score multipliers. At 16,384 tokens and width 2,048, 64 layers plus the
+embedding take 2,080 MiB of codes and about 4 MiB of source statistics.
+The 64 receiving layers use another 4 MiB for their folded offsets. Reuse
+one workspace across layers for the normalized input and branch tensors.
+
+| Forward kernel | Initial pass | Recompute before backward |
+|---|---|---|
+| AttnRes | Cache newest history RRMS and save the folded offset | Replay X from both caches |
+| KV projection | Write KV and keep K normalization multipliers | Reconstruct KV |
+| Attention | Write A and keep softmax log-sums | Reconstruct A |
+| FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
+| Ungated output projection | Append Y to history | Skip this projection |
+
+Pass `None` for the GeGLU factors on the initial pass.
+
+During backward, replay AttnRes on the original history prefix and rerun
+just the active branch up to A or F. The linear output projection backward
+needs its input, original weights and incoming gradient. It can skip
+reconstructing Y. Finish the branch and its AttnRes backward before
+reusing the workspace. Accumulated gradients for earlier history entries
+must survive that reuse.
+
+The full stack and replay schedule are pending. With the standard test
+inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
+KV, A and F byte for byte with and without the optional writes.
+
+### Optional two-phase scheduling
+
+[Appendix B](https://arxiv.org/pdf/2603.15031#page=21) groups consecutive
+layers for inference. Every layer output remains individually addressable.
+For a group of `S` layers, all `S` query vectors are known in advance.
+
+1. Read the history preceding the group once per token and evaluate all
+   `S` queries together. Save one partial softmax result per query.
+2. Run the layers in order. For each query, merge its partial result with
+   contributions from earlier layers in the same group using online softmax.
+
+For `L` layers, the paper estimates amortized traffic of
+`(S + L/S) × MODEL_DIM` elements per token per layer. Start near
+`S = sqrt(L)` and benchmark the workspace and register cost on our GPU.
+This schedule preserves the full set of scores and quadratic arithmetic.
+
+Both schedules can reuse the same INT8 vector for key and value with
+one cached score multiplier per token and history entry. Keep partial
+sums in FP32. For base-2 scores `s_i` and history codes `C_i`, track
+
+```text
+m = max(s_i)
+A = sum(exp2(s_i - m) * C_i)
+```
+
+When merging, rescale each partial `A` to the new maximum before adding.
+Apply the same RMS normalization and INT8 rounding as in the single-query
+kernel after the final merge.
 
 ## INT8 attention
 
@@ -133,13 +259,14 @@ The last four heads provide local context without RoPE. Head 60 copies its
 own V at the current position. Heads 61–63 copy their respective V vectors
 from one, two and three tokens back. When a token has insufficient history,
 the head copies its own sink V. These copies preserve the INT8 codes and
-skip the 1.5 correction used after weighted averaging. The residual gate
+skip the 1.5 correction used after weighted averaging. The output projection
 therefore sees 32 features directly from the current token even at position zero.
 
 Each token has one contiguous KV row. The first 3,840 bytes hold 60
 interleaved K/V pairs and the last 128 bytes hold four V vectors. The
 final projection tile only scales V. Only learned heads need Q, K, sink K,
-temperature, K reciprocal RMS and softmax statistics. The last group of
+K reciprocal RMS and softmax statistics. The temperature tensor has one FP32
+value per head, with zeros in the unused positional slots. The last group of
 four heads takes a separate path in the attention kernel, so the output
 projection still consumes 2,048 features.
 
@@ -160,7 +287,7 @@ grows logarithmically with the number of keys.
 
 ### Exclusive Self Attention (XSA)
 
-The residual path already carries the current token's representation.
+The AttnRes history carries the current token's representation.
 The idea of [Exclusive Self Attention](https://arxiv.org/abs/2603.09078)
 is to encourage the attention branch to gather information from context.
 

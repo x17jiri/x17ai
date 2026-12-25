@@ -277,12 +277,13 @@ impl<'a> NoExtraArgs<'a> {
 }
 
 pub struct RMSNormExtraArgs<'a> {
-	pub rrms: &'a Tensor,
+	/// Omit the backward multipliers on the initial forward pass.
+	pub rrms: Option<&'a Tensor>,
 }
 
 impl<'a> RMSNormExtraArgs<'a> {
 	pub fn new(rrms: &'a Tensor) -> Self {
-		Self { rrms }
+		Self { rrms: Some(rrms) }
 	}
 }
 
@@ -332,8 +333,8 @@ pub struct ResidualEpilogue;
 pub struct GeGluEpilogue;
 
 pub struct GeGluExtraArgs<'a> {
-	/// Interleaved gate and linear factors. Written in forward, read in backward.
-	pub backvec: &'a Tensor,
+	/// Optional forward output, required backward input. Interleaved gate and linear factors.
+	pub backvec: Option<&'a Tensor>,
 }
 
 impl GemmEpilogue for ScaleEpilogue {
@@ -476,16 +477,16 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		let geglu_backward = !gemm_config.a.trans && !gemm_config.b.trans;
 		let b_rows = gemm_config.b.rows;
 		if weight_grad {
-			if gemm_config.a.dtype != DType::E4m3 || gemm_config.b.dtype != DType::E4m3
+			if gemm_config.a.dtype != DType::E4m3 || !matches!(gemm_config.b.dtype, DType::E4m3 | DType::Int8)
 				|| gemm_config.c_dtype != DType::F32 {
-				diag.add_error("A^T B requires two E4M3 inputs and FP32 output".to_owned());
+				diag.add_error("A^T B requires E4M3 gradients, E4M3 or INT8 inputs, and FP32 output".to_owned());
 				return Err(KernelGeneratorError);
 			}
 		} else if geglu_backward {
 			if gemm_config.a.dtype != DType::E4m3 || gemm_config.b.dtype != DType::Int8
 				|| gemm_config.c_dtype != DType::E4m3
 				|| b_rows.map(NonZeroUsize::get) != Some(gemm_config.a.cols) {
-				diag.add_error("GeGLU backward requires E4M3 dP and INT8 weights with matching inner dimensions".to_owned());
+				diag.add_error("GeGLU backward requires E4M3 dY and INT8 weights with matching inner dimensions".to_owned());
 				return Err(KernelGeneratorError);
 			}
 		} else if gemm_config.a.trans || b_rows.is_none()
@@ -843,10 +844,15 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		let raw_c_cols = if self.backward { basic.b_cols } else { b_rows };
 		let pair_cols = if self.backward { 2 * raw_c_cols } else { raw_c_cols };
 		let output_cols = if self.backward { pair_cols } else { raw_c_cols / 2 };
-		tensor_check::matrix_shape(
-			"GeGLU GEMM", "backvec", backvec, [Some(a_rows), Some(pair_cols)],
-			&basic.device, DType::E4m3
-		)?;
+		if let Some(backvec) = backvec {
+			tensor_check::matrix_shape(
+				"GeGLU GEMM", "backvec", backvec, [Some(a_rows), Some(pair_cols)],
+				&basic.device, DType::E4m3
+			)?;
+		} else if self.backward {
+			cold_path();
+			return Err(ErrPack::new(TensorOpError::Other, "GeGLU backward requires saved factors".to_owned()));
+		}
 		let [c_rows, _c_cols] = tensor_check::matrix_shape(
 			"GEMM", "c", c, [Some(a_rows), Some(output_cols)],
 			&basic.device, basic.c_dtype
@@ -871,7 +877,9 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		let mut b_ptr = unsafe { b.device_ptr().as_ptr::<c_void>() };
 		let mut b_rows_arg = b_rows;
 		let mut c_ptr = unsafe { c.device_ptr().as_ptr::<c_void>() };
-		let mut backvec_ptr = unsafe { backvec.device_ptr().as_ptr::<c_void>() };
+		let mut backvec_ptr = backvec.map_or(std::ptr::null_mut(), |t| unsafe {
+			t.device_ptr().as_ptr::<c_void>()
+		});
 
 		// TODO - use struct instead of array of pointers
 		let mut raw_args = [
@@ -953,10 +961,12 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 				"RMSNorm requires {n_heads} groups of {chunk} columns to fit in {b_rows} outputs and end on a tile boundary"
 			)));
 		}
-		tensor_check::matrix_shape(
-			"GEMM", "rrms", rrms, [Some(a_rows), Some(n_heads)],
-			&basic.device, DType::F32
-		)?;
+		if let Some(rrms) = rrms {
+			tensor_check::matrix_shape(
+				"GEMM", "rrms", rrms, [Some(a_rows), Some(n_heads)],
+				&basic.device, DType::F32
+			)?;
+		}
 
 		let grid_x = c_rows >> basic.metadata.M_PER_BLOCK.trailing_zeros();
 		let grid_y = c_cols >> basic.metadata.N_PER_BLOCK.trailing_zeros();
@@ -965,7 +975,9 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 		let mut b_ptr = unsafe { b.device_ptr().as_ptr::<c_void>() };
 		let mut b_rows_arg = b_rows;
 		let mut c_ptr = unsafe { c.device_ptr().as_ptr::<c_void>() };
-		let mut rrms_ptr = unsafe { rrms.device_ptr().as_ptr::<c_void>() };
+		let mut rrms_ptr = rrms.map_or(std::ptr::null_mut(), |t| unsafe {
+			t.device_ptr().as_ptr::<c_void>()
+		});
 
 		// TODO - use struct instead of array of pointers
 		let mut raw_args = [

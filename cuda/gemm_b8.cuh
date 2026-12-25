@@ -385,6 +385,17 @@ namespace b8 {
 			usize row, usize col,
 			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
 		) {
+			// Branch once per epilogue so the history-only path can drop
+			// the unused GELU derivative and FP8 factor conversions.
+			if (backvec.gC) write_impl<true>(row, col, acc);
+			else write_impl<false>(row, col, acc);
+		}
+
+		template<bool SAVE_FACTORS, usize M_TILES, usize N_TILES>
+		X17_DEVICE void write_impl(
+			usize row, usize col,
+			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
+		) {
 			static_assert(N_TILES % 2 == 0);
 
 			union PackedOut4 {
@@ -405,7 +416,7 @@ namespace b8 {
 							outputs[j].bytes[i] = geglu(pair, grad);
 						}
 					}
-					backvec.conv(factors, cache[ni]);
+					if constexpr (SAVE_FACTORS) backvec.conv(factors, cache[ni]);
 
 					shuffle_4x4(outputs[0].data, outputs[1].data, outputs[2].data, outputs[3].data);
 					X17_UNROLL for (usize i = 0; i < 4; ++i) {
@@ -416,7 +427,7 @@ namespace b8 {
 						t[ni/2].v16x32[i/2].h16x16[ni%2].v8x16[i%2].data = v.data;
 					}
 				}
-				backvec.direct_store(row + 32*mi, col, cache);
+				if constexpr (SAVE_FACTORS) backvec.direct_store(row + 32*mi, col, cache);
 				Store::direct_store(row + 32*mi, col / 2, t);
 			}
 		}
@@ -896,7 +907,7 @@ namespace b8 {
 			}
 
 			usize tid = threadIdx.x % WARP_SIZE;
-			if ((tid % 4) == 0) {
+			if (g_rrms_ptr != nullptr && (tid % 4) == 0) {
 				usize head0 = col / (HEAD_DIM + SEP_DIM);
 				X17_UNROLL for (usize ri = 0; ri < 4 * M_TILES; ++ri) {
 					usize rrms_row = row + 8 * ri + tid / 4;

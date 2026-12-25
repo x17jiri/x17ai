@@ -62,7 +62,7 @@ int main(int argc, char *argv[]) {
 	);
 	std::vector<f32> h_attn_temperature = load_f32_tensor(
 		torch_tensor_path("attn_temperature_f32.bin"),
-		N_LEARNED_HEADS,
+		N_HEADS,
 		1
 	);
 	std::vector<i32> h_maxes;

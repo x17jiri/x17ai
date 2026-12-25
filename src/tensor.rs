@@ -20,15 +20,22 @@ use crate::{DeviceAllocError, ErrPack, ShapeOverflowError, TensorOpError};
 
 pub mod dim_index;
 
+// Tensor views keep the allocation alive and only the base pointer is freed.
+struct Storage {
+	device_is_cpu: bool,
+	device: Rc<dyn Device>,
+	device_ptr: DevicePtr,
+	bytes: usize,
+}
+
 pub struct Tensor {
 	dtype: DType,
-	device_is_cpu: bool,
 
 	device_ptr: DevicePtr,
 	elems: usize,
 	bytes: usize,
 
-	device: Rc<dyn Device>,
+	storage: Rc<Storage>,
 
 	shape: Box<[usize]>,
 }
@@ -80,13 +87,13 @@ impl Tensor {
 	}
 
 	pub fn is_on_cpu(&self) -> bool {
-		self.device_is_cpu
+		self.storage.device_is_cpu
 	}
 
 	#[inline]
 	pub fn is_on_device(&self, device: &dyn Device) -> bool {
 		let device = device as *const dyn Device as *const ();
-		let my_device = self.device.as_ref() as *const dyn Device as *const ();
+		let my_device = self.storage.device.as_ref() as *const dyn Device as *const ();
 		my_device == device
 	}
 
@@ -94,15 +101,56 @@ impl Tensor {
 		self.device_ptr
 	}
 
+	/// Select one entry along the first axis, sharing storage with the parent.
+	/// Shape [n, ...] becomes [...]. Negative indices count from the end.
+	pub fn select<I: DimIndex>(&self, index: I) -> Result<Self, ErrPack<TensorOpError>> {
+		let Some((&count, shape)) = self.shape().split_first() else {
+			return Err(ErrPack::new(TensorOpError::Other, "cannot select from a scalar"));
+		};
+		let index = match index.resolve_index(count) {
+			Ok(i) if i < count => i,
+			_ => return Err(ErrPack::new(TensorOpError::Other, format!(
+				"selection index out of bounds for first dimension of size {count}",
+			))),
+		};
+
+		// All supported dtypes occupy whole bytes. Use this view's pointer
+		// so repeated selections compose even after a reshape.
+		let bytes = self.bytes / count;
+		Ok(Self {
+			dtype: self.dtype,
+			device_ptr: unsafe {
+				self.storage.device.offset_ptr(self.device_ptr, index * bytes)
+			},
+			elems: self.elems / count,
+			bytes,
+			storage: self.storage.clone(),
+			shape: shape.into(),
+		})
+	}
+
+	/// Upload into an existing device tensor, including a view.
+	pub fn copy_from_cpu(&self, src: &Self) -> Result<(), ErrPack<TensorOpError>> {
+		if self.is_on_cpu() || !src.is_on_cpu() || src.dtype != self.dtype || src.shape != self.shape {
+			return Err(ErrPack::new(TensorOpError::Other, "expected matching CPU source and device destination"));
+		}
+		// SAFETY: Source is host memory and both allocations cover the same byte count.
+		unsafe {
+			self.storage.device.upload_data(
+				NonNull::new_unchecked(src.device_ptr.as_ptr::<u8>()), self.device_ptr, self.bytes,
+			)
+		}
+	}
+
 	#[inline(never)]
 	pub fn to_cpu(self) -> Result<Self, ErrPack<TensorOpError>> {
-		if self.device_is_cpu {
+		if self.storage.device_is_cpu {
 			return Ok(self);
 		}
 
 		let result = Self::new_empty(self.shape(), self.dtype, CPUDevice::new())?;
 		unsafe {
-			self.device.download_data(
+			self.storage.device.download_data(
 				self.device_ptr,
 				NonNull::new_unchecked(result.device_ptr.as_ptr::<u8>()),
 				self.bytes(),
@@ -118,7 +166,7 @@ impl Tensor {
 	) -> Result<Self, ErrPack<TensorOpError>> {
 		let result = Self::new_empty(literal.shape(), literal.dtype(), device)?;
 		unsafe {
-			result.device.upload_data(
+			result.storage.device.upload_data(
 				NonNull::from_ref(literal.data()).cast(),
 				result.device_ptr,
 				literal.data().len(),
@@ -142,7 +190,7 @@ impl Tensor {
 		debug_assert_eq!(data.len(), result.bytes());
 
 		unsafe {
-			result.device.upload_data(
+			result.storage.device.upload_data(
 				NonNull::from_ref(data.as_ref()).cast(),
 				result.device_ptr,
 				result.bytes(),
@@ -193,18 +241,19 @@ impl Tensor {
 		let bytes = shape_helper.bytes();
 		let device_is_cpu = device.is_cpu();
 
-		let Ok(device_ptr) = (unsafe { device.new_buffer(bytes) }) else {
+		// Empty tensors still need a valid allocation on CPU and CUDA.
+		let allocation_bytes = bytes.max(1);
+		let Ok(device_ptr) = (unsafe { device.new_buffer(allocation_bytes) }) else {
 			cold_path();
 			return Err(DeviceAllocError.into());
 		};
 
 		Ok(Self {
 			dtype,
-			device_is_cpu,
 			device_ptr,
 			elems,
 			bytes,
-			device,
+			storage: Rc::new(Storage { device_is_cpu, device, device_ptr, bytes: allocation_bytes }),
 			shape: shape.into(),
 		})
 	}
@@ -227,7 +276,7 @@ impl Tensor {
 			}
 		}
 
-		if !self.device_is_cpu {
+		if !self.storage.device_is_cpu {
 			return Err(ErrPack::new(
 				TensorOpError::Device,
 				"save_safetensors_file requires a CPU tensor; call to_cpu() first",
@@ -249,8 +298,68 @@ impl Tensor {
 	}
 }
 
-impl Drop for Tensor {
+impl Drop for Storage {
 	fn drop(&mut self) {
 		unsafe { self.device.drop_buffer(self.device_ptr, self.bytes) };
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::literal::TensorLiteral2D;
+
+	#[test]
+	fn select_nested_views() -> Result<(), ErrPack<TensorOpError>> {
+		let matrix = Tensor::new(
+			&TensorLiteral2D::new(&[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), CPUDevice::new(),
+		)?;
+		let row = matrix.select(-1)?;
+		assert_eq!(row.shape(), &[3]);
+		assert_eq!(row.bytes(), 12);
+		assert_eq!(row.dtype(), DType::F32);
+		// SAFETY: The second row starts three floats into this CPU allocation.
+		unsafe {
+			assert_eq!(row.device_ptr().as_ptr::<f32>(), matrix.device_ptr().as_ptr::<f32>().add(3));
+		}
+		drop(matrix);
+		let scalar = row.reshape(&[1, 1, 1, 3])?.select(0)?.select(0)?.select(0)?.select(1)?;
+		assert_eq!(scalar.ndim(), 0);
+		assert_eq!(scalar.elems(), 1);
+		assert_eq!(scalar.bytes(), 4);
+		assert!(scalar.select(0).is_err());
+		// SAFETY: The scalar retains the original CPU storage.
+		assert_eq!(unsafe { *scalar.device_ptr().as_ptr::<f32>() }, 5.0);
+		Ok(())
+	}
+
+	#[test]
+	fn select_bounds_and_empty_dimensions() -> Result<(), ErrPack<TensorOpError>> {
+		let tensor = Tensor::new_empty(&[2, 0, 3], DType::Int8, CPUDevice::new())?;
+		assert!(tensor.select(2_usize).is_err());
+		assert!(tensor.select(-3).is_err());
+		let empty = tensor.select(-2)?;
+		assert_eq!(empty.shape(), &[0, 3]);
+		assert_eq!(empty.bytes(), 0);
+		assert_eq!(empty.elems(), 0);
+		assert!(empty.select(0).is_err());
+		Ok(())
+	}
+
+	#[test]
+	#[ignore = "requires CUDA"]
+	fn select_cuda_row() -> Result<(), ErrPack<TensorOpError>> {
+		let device = crate::device::cuda::CudaDevice::new(0)?;
+		let matrix = Tensor::new(
+			&TensorLiteral2D::new(&[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), device.clone(),
+		)?;
+		let value = matrix.select(1)?.select(-1)?;
+		assert!(value.is_on_device(device.as_ref()));
+		drop(matrix);
+		let cpu = value.to_cpu()?;
+		device.synchronize()?;
+		// SAFETY: The completed download contains one FP32 value.
+		assert_eq!(unsafe { *cpu.device_ptr().as_ptr::<f32>() }, 6.0);
+		Ok(())
 	}
 }

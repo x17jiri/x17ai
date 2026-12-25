@@ -15,6 +15,7 @@ use super::{Device, DevicePtr};
 
 pub mod cuda_shim;
 pub mod attn;
+pub mod attnres;
 pub mod gemm;
 pub mod gemm_templates;
 pub mod residual;

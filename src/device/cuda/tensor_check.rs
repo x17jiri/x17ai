@@ -75,7 +75,7 @@ pub(super) fn vector_shape(
 	tensor_dtype_and_device(op_name, tensor_name, tensor, expected_device, expected_dtype)
 }
 
-fn tensor_dtype_and_device(
+pub(super) fn tensor_dtype_and_device(
 	op_name: &'static str,
 	tensor_name: &'static str,
 	tensor: &Tensor,

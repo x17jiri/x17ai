@@ -1,6 +1,7 @@
 #pragma once
 
 #include "utils.cuh"
+#include <type_traits>
 
 #pragma nv_diag_suppress 186
 
@@ -69,13 +70,34 @@ namespace b16 {
 		}
 	};
 
+	// Lane ownership of the 16 positions in the first row of a BF16 fragment.
+	enum class KOrder {
+		// Column: 0 1 2 3 4 5 6 7 8 9 A B C D E F
+		// Thread: 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3
+		Natural,
+
+		// Column: 0 1 2 3 4 5 6 7 8 9 A B C D E F
+		// Thread: 0 0 1 1 2 2 3 3 0 0 1 1 2 2 3 3
+		Interleaved,
+	};
+
 	template<
+		typename T,
 		const usize _GN,
 		const usize _M, const usize _K,
-		const usize _GMEM_PRELOAD = 2
+		const usize _GMEM_PRELOAD, KOrder TRANS_K_ORDER
 	>
-	struct E4m3MatrixLoader {
+	struct ByteMatrixLoader {
 		using Elem = bf16;
+		static_assert(std::is_same_v<T, b8::E4m3> || std::is_same_v<T, i8>);
+
+		X17_DEVICE static bf16 decode_byte(u8 value) {
+			if constexpr (std::is_same_v<T, b8::E4m3>) {
+				return b8::e4m3_to_bf16(value);
+			} else {
+				return bf16(f32(i8(value)));
+			}
+		}
 
 		static constexpr usize GN = _GN;
 		static constexpr usize M = _M;
@@ -84,12 +106,12 @@ namespace b16 {
 
 		static_assert(GN % K == 0);
 		static_assert(M % 32 == 0);
-		static_assert(K * GMEM_PRELOAD * sizeof(b8::E4m3) % 128 == 0);
+		static_assert(K * GMEM_PRELOAD * sizeof(T) % 128 == 0);
 
-		static constexpr usize SMEM_BYTES = M * K * GMEM_PRELOAD * sizeof(b8::E4m3);
+		static constexpr usize SMEM_BYTES = M * K * GMEM_PRELOAD * sizeof(T);
 
-		using GInput = GMatrixDynSize<b8::E4m3, GN>;
-		using SPreload = b8::SMatrix<b8::E4m3, M, K * GMEM_PRELOAD>;
+		using GInput = GMatrixDynSize<T, GN>;
+		using SPreload = b8::SMatrix<T, M, K * GMEM_PRELOAD>;
 
 		usize _m_rows;
 		GInput gInput;
@@ -98,7 +120,7 @@ namespace b16 {
 		X17_DEVICE usize m_rows() const { return _m_rows; }
 		X17_DEVICE usize n_cols() const { return GN; }
 
-		X17_DEVICE E4m3MatrixLoader(b8::E4m3 *gmem_addr, usize m_rows):
+		X17_DEVICE ByteMatrixLoader(T *gmem_addr, usize m_rows):
 			_m_rows(m_rows),
 			gInput(gmem_addr),
 			sPreload()
@@ -120,69 +142,52 @@ namespace b16 {
 
 		X17_DEVICE void load_fragment(usize step, usize m, usize k, Fragment_32x32<bf16> &frag) {
 			usize first_col = K * (step % GMEM_PRELOAD);
-			b8::Fragment_32x32<b8::E4m3> e4m3_frag;
-			b8::load_fragment(sPreload, 32*m, first_col + 32*k, e4m3_frag);
-			cast<false>(e4m3_frag, frag);
+			b8::Fragment_32x32<T> bytes;
+			b8::load_fragment(sPreload, 32*m, first_col + 32*k, bytes);
+			// Each lane keeps its four adjacent bytes. Within 16 columns the
+			// two MMA halves see [0,1,4,5,8,9,12,13] and [2,3,6,7,10,11,14,15].
+			cast<false>(bytes, frag);
 		}
 
-	};
+		X17_DEVICE void load_fragment_trans(
+			usize step, usize m, usize k, Fragment_32x32<bf16> &frag
+		) {
+			// Two transposed loads use Interleaved. Match Natural when the
+			// other operand uses load_fragment() followed by cast<false>().
+			usize lane = threadIdx.x % WARP_SIZE;
+			if constexpr (TRANS_K_ORDER == KOrder::Natural) {
+				lane = (lane & 17) + ((lane & 6) << 1) + ((lane & 8) >> 2);
+			}
+			usize row = 32*m + lane;
+			usize col = K * (step % GMEM_PRELOAD) + 32*k;
+			u32 addr = sPreload._ptr + row * SPreload::ROW_BYTES
+				+ (col ^ ((row & 7) << 4));
 
-	template<
-		const usize _GN,
-		const usize _M, const usize _K,
-		const usize _GMEM_PRELOAD = 2
-	>
-	struct I8MatrixLoader {
-		using Elem = bf16;
-
-		static constexpr usize GN = _GN;
-		static constexpr usize M = _M;
-		static constexpr usize K = _K;
-		static constexpr usize GMEM_PRELOAD = _GMEM_PRELOAD;
-
-		static_assert(GN % K == 0);
-		static_assert(M % 32 == 0);
-		static_assert(K * GMEM_PRELOAD * sizeof(i8) % 128 == 0);
-
-		static constexpr usize SMEM_BYTES = M * K * GMEM_PRELOAD * sizeof(i8);
-
-		using GInput = GMatrixDynSize<i8, GN>;
-		using SPreload = b8::SMatrix<i8, M, K * GMEM_PRELOAD>;
-
-		usize _m_rows;
-		GInput gInput;
-		SPreload sPreload;
-
-		X17_DEVICE usize m_rows() const { return _m_rows; }
-		X17_DEVICE usize n_cols() const { return GN; }
-
-		X17_DEVICE I8MatrixLoader(i8 *gmem_addr, usize m_rows):
-			_m_rows(m_rows),
-			gInput(gmem_addr),
-			sPreload()
-		{}
-
-		template<const u32 CAP>
-		X17_DEVICE void alloc_smem(SMemAllocator<CAP> &smem_alloc) {
-			sPreload._ptr = smem_alloc.alloc(SMEM_BYTES);
-		}
-
-		template<const usize THREADS_PER_BLOCK>
-		X17_DEVICE void async_load(usize step, usize m, usize k) {
-			b8::async_load<THREADS_PER_BLOCK, M, K>(
-				threadIdx.x,
-				gInput, m, k,
-				sPreload, 0, K * (step % GMEM_PRELOAD)
-			);
-		}
-
-		X17_DEVICE void load_fragment(usize step, usize m, usize k, Fragment_32x32<bf16> &frag) {
-			usize first_col = K * (step % GMEM_PRELOAD);
-			b8::Fragment_32x32<i8> fixed_i8_frag;
-			b8::load_fragment(sPreload, 32*m, first_col + 32*k, fixed_i8_frag);
-			cast<false>(fixed_i8_frag, frag);
+			// ldmatrix.trans moves pairs of adjacent bytes together.
+			// Keep even/odd features in separate 8-row subtiles until the store.
+			X17_UNROLL for (usize j = 0; j < 2; ++j) {
+				u32 words[4];
+				sm80::ldmatrix_t_8x8xu16_x4(
+					addr ^ (16*j), words[0], words[1], words[2], words[3]
+				);
+				X17_UNROLL for (usize i = 0; i < 4; ++i) {
+					auto &tile = frag.v16x32[j].h16x16[i/2];
+					X17_UNROLL for (usize p = 0; p < 2; ++p) {
+						tile.sub[p][i%2].set(
+							decode_byte(u8(words[i] >> (8*p))),
+							decode_byte(u8(words[i] >> (8*p + 16)))
+						);
+					}
+				}
+			}
 		}
 	};
+
+	template<usize GN, usize M, usize K, usize GMEM_PRELOAD = 2, KOrder ORDER = KOrder::Interleaved>
+	using E4m3MatrixLoader = ByteMatrixLoader<b8::E4m3, GN, M, K, GMEM_PRELOAD, ORDER>;
+
+	template<usize GN, usize M, usize K, usize GMEM_PRELOAD = 2, KOrder ORDER = KOrder::Interleaved>
+	using I8MatrixLoader = ByteMatrixLoader<i8, GN, M, K, GMEM_PRELOAD, ORDER>;
 
 	template<typename Loader>
 	struct MatrixTransLoader {

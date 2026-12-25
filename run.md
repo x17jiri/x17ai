@@ -1,4 +1,118 @@
+# Initialize the transformer stack
+
+Run `python init_model.py` from the repository root to create `model/`
+with seed 42. For another initialization, use a fresh destination such as
+`python init_model.py --layers 64 --seed 43 --output tmp/model_43`.
+The generator leaves existing directories untouched. The default generated
+weights are excluded from Git.
+
+Attention and FFN count as separate AttnRes layers. Each directory holds
+one pair, so the 64-layer stack uses `layer_0` through `layer_31`.
+`model/config.json` records the dimensions, counts, scales and seed.
+Each file contains one tensor named after the file stem. The default
+layout follows the dimensions in `block.config.json`.
+
+`model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
+FP32 tensor of shape `[64, 2048]`. For `layer_N`, row `2*N` feeds attention
+and row `2*N + 1` feeds the FFN.
+
+| File under `layer_N/` | Shape | Storage |
+|---|---|---|
+| `attn/q.safetensors` | [1920, 2048] | INT8 ×8 |
+| `attn/kv.safetensors` | [3968, 2048] | INT8 ×8 |
+| `attn/y.safetensors` | [2048, 2048] | INT8 ×8 |
+| `attn/sinks_k.safetensors` | [60, 32] | INT8 ×16, normalized per head |
+| `attn/sinks_v.safetensors` | [64, 32] | INT8 ×8 |
+| `attn/temperature.safetensors` | [64, 1] | FP32, 1.0 for learned heads and 0.0 for positional heads |
+| `ffn/f.safetensors` | [4096, 2048] | INT8 ×8 |
+| `ffn/y.safetensors` | [2048, 2048] | INT8 ×8 |
+
+KV uses 60 learned K/V pairs followed by four V-only heads. FFN input
+weights interleave gate and linear rows. The stack weights are independent
+of the single-pair fixtures used by `cargo run` below. Embeddings and the
+language model head are outside this generator.
+
+# Run the stack
+
+Run `cargo run -- --model model` to feed `tmp/block_torch/x_i8.safetensors`
+through the full stack. To supply a different embedding matrix, use
+`cargo run -- --model model path/to/input.safetensors`. The input file
+must contain one INT8 ×8 matrix of shape `[tokens, MODEL_DIM]`, with a
+positive multiple of 64 tokens forming one sequence.
+
+[AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
+each pair. The [stack launcher](src/stack.rs) loads the query matrix once
+and compiles one set of kernels. It runs AttnRes before each attention
+and FFN layer. History slot 0 holds the input. The output projections
+write directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
+
+The forward pass reuses scratch buffers and retains history, AttnRes
+score multipliers and offsets, K reciprocal RMS and attention L on the GPU.
+GeGLU skips the backward factors. The reported CUDA time covers the
+forward kernels. The last FFN output goes to
+`tmp/block_rust/stack_y_i8.safetensors` as INT8 ×8.
+
+With the initial zero queries, run
+`cargo test --bin x17ai stack_forward -- --ignored` to check history,
+the first token's AttnRes offsets at every depth and the last FFN
+projection with and without saved GeGLU factors.
+Plain `cargo run` still runs the single-pair benchmark below.
+
+# Full AttnRes forward
+
+The [Rust launcher](src/device/cuda/attnres.rs) uses variant A with an
+FP32 query and one 128-thread block per token. Run its GPU test with
+`cargo test --lib attnres_history_prefix -- --ignored`. It checks sequential
+depths from empty caches, reverse-order replay, a zero mixture, and bounds.
+Pass `AttnResArgs` with distinct FP32 `rrms[capacity, tokens]` and
+`saved_m[layers, tokens]` tensors. Both forward and replay read row
+`depth - 1` of the query matrix or accept a single query vector.
+Call `launch(args, eps)` to populate row
+`depth - 1` of both caches. Call `replay(args)` with the original query and
+history prefix to reconstruct the normalized input.
+
+## Benchmark
+
+Run the standalone [benchmark](bench_attnres.cu) from the repository root.
+The default 64-entry history takes 2 GiB of GPU memory. The benchmark
+generates its own inputs and leaves the Rust runner's tensors untouched.
+
+```sh
+mkdir -p tmp
+python block_cpp_config.py
+/usr/local/cuda-12.6/bin/nvcc -arch=sm_86 -std=c++20 -O3 --use_fast_math \
+  --expt-relaxed-constexpr -DX17_PRECISE_MATH=0 -Xptxas=-v -lineinfo \
+  bench_attnres.cu -o tmp/bench_attnres
+tmp/bench_attnres
+```
+
+Both forward variants use 128 threads per block. A assigns a block to
+each token and D assigns a warp. They share an FP32 query and INT8 history.
+The timed query has Gaussian entries with standard deviation
+`1 / sqrt(MODEL_DIM)`. History entries are independent standard normal
+samples quantized to INT8 at ×8.
+
+The reported time is the median of 21 shuffled CUDA event timings after
+three warmups. Forward includes the depth scan, final RMSNorm and INT8
+store. It computes the newest history score multiplier and stores it in
+`rrms` with the base-2 conversion folded in. Older rows are precomputed.
+The [kernel](cuda/attnres_fwd_i8.cuh) also saves the folded offset.
+The Replay column times reconstruction using A's offset and cached RRMS.
+
+Before timing, the benchmark fills the newest RRMS row with NaNs and
+checks each forward variant's writes for every token against the initialization
+kernel. It checks sampled offsets and outputs against FP64, including a zero
+query at depth 7. A/D and A/Replay mismatch counts cover all tokens and
+allow one code of rounding difference.
+
 # Attn i8
+
+Regenerate fixtures with the old gated projections or 60-entry temperatures.
+The test uses random temperatures for learned heads and zeros for positional heads.
+Both output matrices now have MODEL_DIM rows, and FFN backward reads
+`ffn_d_y_f8.safetensors`. If the attention inputs and configuration are
+unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
+the saved attention activation and recompute its output projection.
 
 The default test uses 60 learned heads and 4 positional heads. After changing
 `N_POSITIONAL_HEADS`, regenerate the weights and attention references together.
@@ -41,7 +155,9 @@ python tensor_stats.py tmp/block_torch/attn_out_i8.bin tmp/block_torch/attn_out.
 ./nvcc.sh attn_y_fwd_i8.cu && tmp/attn_y_fwd_i8
 python verify_i8_tensor.py tmp/block_torch/attn_y_i8.bin tmp/block_cuda/attn_y_i8.bin
 
-python tensor_stats.py tmp/block_torch/ffn_y.bin
+python tensor_stats.py tmp/block_torch/attn_y_i8.bin
+
+### Older attention projection experiment
 
 ./nvcc.sh attn_y_fwd_fp8.cu && tmp/attn_y_fwd_fp8
 python verify_tensor.py tmp/block_torch/o_attn.bin tmp/block_cuda/o_attn.bin
@@ -60,7 +176,7 @@ python tensor_stats.py tmp/block_torch/ffn_f.bin tmp/block_torch/ffn_f.bin.var
 ./nvcc.sh ffn_y_fwd_f8.cu && tmp/ffn_y_fwd_f8
 python verify_i8_tensor.py tmp/block_torch/ffn_y_i8.bin tmp/block_cuda/ffn_y_i8.bin
 
-python tensor_stats.py tmp/block_torch/ffn_y.bin
+python tensor_stats.py tmp/block_torch/ffn_y_i8.bin
 
 
 

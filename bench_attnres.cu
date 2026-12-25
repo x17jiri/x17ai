@@ -1,0 +1,237 @@
+// Standalone single-query Full AttnRes benchmark. See run.md.
+#include "block.config.hpp"
+#include "cuda/attnres_fwd_i8.cuh"
+#include <curand_kernel.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+namespace {
+	constexpr usize D = config::MODEL_DIM, N = config::seq_len;
+	constexpr f64 EPS = config::L2_NORM_EPS;
+	constexpr usize depths[] = {1, 4, 7, 16, 31, 32, 64};
+	constexpr usize MAX_H = depths[std::size(depths)-1];
+	constexpr int ROUNDS = 21;
+	constexpr usize BLOCK = attnres::BLOCK;
+
+	void check(cudaError_t result) {
+		if (result != cudaSuccess) {
+			fprintf(stderr, "%s\n", cudaGetErrorString(result));
+			std::exit(1);
+		}
+	}
+
+	template<typename T>
+	T *allocate(size_t count) {
+		T *p;
+		check(cudaMalloc(&p, sizeof(T)*count));
+		return p;
+	}
+
+	// Generate once, outside timing. One warp per history row.
+	__global__ void init(i8 *history, f32 *rrms) {
+		usize tid = blockIdx.x * blockDim.x + threadIdx.x;
+		usize row = tid / WARP_SIZE;
+		if (row >= MAX_H*N) return;
+		curandStatePhilox4_32_10_t rng;
+		curand_init(42, tid, 0, &rng);
+		i32 sq = 0;
+		constexpr f32 SCALE = b8::FIXED_I8_SCALE;
+		for (usize col = tid % WARP_SIZE; col < D/4; col += WARP_SIZE) {
+			float4 v = curand_normal4(&rng);
+			char4 bytes = make_char4(b8::f32_to_fixedi8(v.x*SCALE), b8::f32_to_fixedi8(v.y*SCALE),
+				b8::f32_to_fixedi8(v.z*SCALE), b8::f32_to_fixedi8(v.w*SCALE));
+			reinterpret_cast<char4 *>(history)[size_t(row)*D/4 + col] = bytes;
+			sq += bytes.x*bytes.x + bytes.y*bytes.y + bytes.z*bytes.z + bytes.w*bytes.w;
+		}
+		f32 norm = attnres::sum_token<32>(f32(sq));
+		if (tid % WARP_SIZE == 0) rrms[row] = rsqrtf(norm / f32(D*math::fast::logb_e*math::fast::logb_e) + f32(EPS));
+	}
+
+	// FP64 reference with natural logits and a global score maximum.
+	void verify(const std::vector<i8> &rows, usize h, const f32 *q, const i8 *output, const f32 *saved_m) {
+		constexpr double SCALE = b8::FIXED_I8_SCALE;
+		std::vector<double> scores(h), y(D);
+		for (usize l = 0; l < h; ++l) {
+			double dot = 0, sq = 0;
+			for (usize i = 0; i < D; ++i) {
+				double v = rows[l*D+i];
+				dot += v * q[i];
+				sq += v*v;
+			}
+			scores[l] = dot / sqrt(sq/D + EPS*math::fast::logb_e*math::fast::logb_e);
+		}
+		double m = *std::max_element(scores.begin(), scores.end());
+		for (double &s : scores) s = exp(s - m);
+		double sq = 0;
+		for (usize i = 0; i < D; ++i) {
+			for (usize l = 0; l < h; ++l) y[i] += scores[l] * rows[l*D+i];
+			sq += y[i]*y[i];
+		}
+		double scale = 1.0 / sqrt(sq/(D*SCALE*SCALE) + EPS);
+		double offset = (m - log(scale)) * math::fast::logb_e;
+		f32 saved;
+		check(cudaMemcpy(&saved, saved_m, sizeof(saved), cudaMemcpyDeviceToHost));
+		if (!(std::abs(saved - offset) < 1e-5)) {
+			fprintf(stderr, "H=%u expected offset %.9g got %.9g\n", h, offset, saved);
+			std::exit(1);
+		}
+		std::vector<i8> actual(D);
+		check(cudaMemcpy(actual.data(), output, D, cudaMemcpyDeviceToHost));
+		for (usize i = 0; i < D; ++i) {
+			double code = std::clamp(scale*y[i], -127., 127.);
+			if (std::abs(code - actual[i]) > 0.501) {
+				fprintf(stderr, "H=%u col=%u expected %.7f got %d\n", h, i, code, int(actual[i]));
+				std::exit(1);
+			}
+		}
+	}
+
+	template<usize THREADS, bool REPLAY = false>
+	__global__ void trial_kernel(
+		const f32 *query, const i8 *history, f32 *rrms, f32 *saved_m,
+		usize tokens, usize depth, f32 eps, i8 *output
+	) {
+		if constexpr (REPLAY) {
+			attnres::replay<D>(query, history, rrms, saved_m, depth, output);
+		} else if constexpr (THREADS == BLOCK) {
+			attnres::forward<D>(query, history, rrms, saved_m, depth, eps, output);
+		} else {
+			attnres::forward_impl<D, THREADS>(query, history, rrms, saved_m, tokens, depth, eps, output);
+		}
+	}
+
+	struct Trial {
+		const char *name;
+		usize threads;
+		const void *kernel;
+		i8 *output;
+		f32 *saved_m;
+		f32 times[ROUNDS];
+	};
+}
+
+int main() {
+	cudaDeviceProp prop;
+	check(cudaGetDeviceProperties(&prop, 0));
+	printf("%s, N=%u D=%u, median of %d rounds\n", prop.name, N, D, ROUNDS);
+	Trial trials[] = {
+		{"A", BLOCK, (const void *)trial_kernel<BLOCK>},
+		{"D", 32, (const void *)trial_kernel<32>},
+		{"Replay", BLOCK, (const void *)trial_kernel<BLOCK,true>},
+	};
+	auto &[block, warp, replay] = trials;
+	for (auto &t : trials) {
+		t.saved_m = &t == &replay ? block.saved_m : allocate<f32>(MAX_H*N);
+		t.output = allocate<i8>(N*D);
+		cudaFuncAttributes attr;
+		check(cudaFuncGetAttributes(&attr, t.kernel));
+		int blocks;
+		check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, t.kernel, BLOCK, 0));
+		printf("%s %3u threads/token, FP32 query, %d regs, %zu local bytes, %d active warps/SM max\n",
+			t.name, t.threads, attr.numRegs, attr.localSizeBytes, blocks*4);
+	}
+	auto history = allocate<i8>(size_t(MAX_H)*N*D);
+	auto rrms = allocate<f32>(MAX_H*N);
+	init<<<(MAX_H*N+3)/4, BLOCK>>>(history, rrms);
+	check(cudaGetLastError());
+
+	std::mt19937 gen(123);
+	std::normal_distribution<f32> dist(0, 1/sqrtf(D));
+	std::vector<f32> q(D);
+	auto dq = allocate<f32>(D);
+	auto run = [&](Trial &t, usize h) {
+		usize tokens = N;
+		f32 eps = EPS;
+		void *args[] = {&dq, &history, &rrms, &t.saved_m, &tokens, &h, &eps, &t.output};
+		check(cudaLaunchKernel(t.kernel, (N*t.threads+BLOCK-1)/BLOCK, BLOCK, args));
+	};
+
+	// Check the uniform initialization and a nonzero query before timing.
+	for (bool zero : {true, false}) {
+		for (auto &v : q) v = zero ? 0.0f : dist(gen);
+		check(cudaMemcpy(dq, q.data(), D*sizeof(f32), cudaMemcpyHostToDevice));
+		for (usize h : depths) {
+			if (zero && h != 7) continue;
+			// Each trial must produce the newest RRMS without a valid cache entry.
+			auto last = rrms + (h-1)*N;
+			std::vector<f32> expected(N), actual(N);
+			check(cudaMemcpy(expected.data(), last, N*sizeof(f32), cudaMemcpyDeviceToHost));
+			for (auto &t : trials) {
+				if (&t != &replay) {
+					check(cudaMemset(last, 0xff, N*sizeof(f32)));
+					check(cudaMemset(t.saved_m + (h-1)*N, 0xff, N*sizeof(f32)));
+				}
+				run(t,h);
+				check(cudaMemcpy(actual.data(), last, N*sizeof(f32), cudaMemcpyDeviceToHost));
+				for (usize i = 0; i < N; ++i) {
+					if (!(std::abs(actual[i] - expected[i]) <= 1e-6f * expected[i])) {
+						fprintf(stderr, "%s H=%u token=%u RRMS expected %g got %g\n",
+							t.name, h, i, expected[i], actual[i]);
+						return 1;
+					}
+				}
+			}
+			for (usize token : {0u, 1u, 2u, 3u, N/2, N-1}) {
+				if (token >= N) continue;
+				std::vector<i8> rows(size_t(h)*D);
+				check(cudaMemcpy2D(rows.data(), D, history + token*D, N*D, D, h, cudaMemcpyDeviceToHost));
+				for (auto &t : trials) {
+					verify(rows, h, q.data(), t.output + token*D, t.saved_m + (h-1)*N + token);
+				}
+			}
+		}
+	}
+	printf("FP64 sample checks passed. Times in ms.\n");
+	cudaEvent_t start,stop;
+	check(cudaEventCreate(&start));
+	check(cudaEventCreate(&stop));
+	printf(" H        A        D   Replay    mismatches A/D  A/Replay\n");
+	std::vector<i8> a(N*D), d(N*D), r(N*D);
+	for (usize h : depths) {
+		for (int i = 0; i < 3; ++i) for (auto &t : trials) run(t,h);
+		int order[] = {0,1,2};
+		for (int i = 0; i < ROUNDS; ++i) {
+			std::shuffle(std::begin(order), std::end(order), gen);
+			for (int j : order) {
+				auto &t = trials[j];
+				check(cudaEventRecord(start));
+				run(t,h);
+				check(cudaEventRecord(stop));
+				check(cudaEventSynchronize(stop));
+				check(cudaEventElapsedTime(&t.times[i],start,stop));
+			}
+		}
+		printf("%2u", h);
+		for (auto &t : trials) {
+			std::sort(std::begin(t.times),std::end(t.times));
+			printf(" %8.4f", t.times[ROUNDS/2]);
+		}
+		check(cudaMemcpy(a.data(), block.output, N*D, cudaMemcpyDeviceToHost));
+		check(cudaMemcpy(d.data(), warp.output, N*D, cudaMemcpyDeviceToHost));
+		check(cudaMemcpy(r.data(), replay.output, N*D, cudaMemcpyDeviceToHost));
+		usize ad = 0, ar = 0;
+		for (usize i = 0; i < N*D; ++i) {
+			// Different reduction orders can cross a rounding midpoint.
+			if (std::abs(a[i]-d[i]) > 1 || std::abs(a[i]-r[i]) > 1) {
+				fprintf(stderr, "H=%u output %u differs by more than one code\n", h, i);
+				return 1;
+			}
+			ar += a[i] != r[i];
+			ad += a[i] != d[i];
+		}
+		printf("  %14u  %8u\n", ad, ar);
+		fflush(stdout);
+	}
+	check(cudaEventDestroy(start));
+	check(cudaEventDestroy(stop));
+	for (auto &t : trials) {
+		check(cudaFree(t.output));
+		if (&t != &replay) check(cudaFree(t.saved_m));
+	}
+	check(cudaFree(history));
+	check(cudaFree(rrms));
+	check(cudaFree(dq));
+}

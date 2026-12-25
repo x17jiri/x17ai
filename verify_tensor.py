@@ -128,6 +128,27 @@ def f8_ordered_int(bits: torch.Tensor) -> torch.Tensor:
 	return torch.where(sign == 0, bits_i32 + 0x80, 0x80 - (bits_i32 & 0x7F))
 
 
+def check_weight_gradient(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+	if actual.shape != expected.shape or actual.dtype != torch.float32:
+		raise ValueError(f"unexpected {name} shape or dtype")
+	actual = actual.double()
+	expected = expected.double()
+	diff = actual - expected
+	scale = expected.norm()
+	relative_error = diff.norm() / scale
+	ratio = actual.norm() / scale
+	cosine = (actual * expected).sum() / (actual.norm() * scale)
+	print(
+		f"{name}: relative RMS error={relative_error:.6g}, cosine={cosine:.10f}, "
+		f"RMS ratio={ratio:.9f}, max abs error={diff.abs().max():.6g}"
+	)
+	# The tensor cores and CPU reduce the token dimension in different orders.
+	# Check the full tensor as well as individual entries, including near zero.
+	if not relative_error < 1e-5:
+		raise ValueError(f"{name} relative RMS error exceeds the FP32 reduction tolerance")
+	torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-4)
+
+
 def check_f8_steps(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
 	steps = (f8_ordered_int(actual.view(torch.uint8)) - f8_ordered_int(expected.view(torch.uint8))).abs()
 	# The two implementations can straddle a rounding boundary. Zero and

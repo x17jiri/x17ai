@@ -414,7 +414,7 @@ impl AttnKernelLauncher {
 			&self.device, config.dtype
 		)?;
 		tensor_check::vector_shape(
-			"attention", "attn_temperature", attn_temperature, config.learned_heads,
+			"attention", "attn_temperature", attn_temperature, config.n_heads,
 			&self.device, DType::F32
 		)?;
 		tensor_check::matrix_shape(

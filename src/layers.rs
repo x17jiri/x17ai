@@ -1,0 +1,196 @@
+//! Per-layer parameters and forward launches. Kernels and workspace are shared across depth.
+
+use std::path::Path;
+use std::rc::Rc;
+
+use x17ai::Diagnostics;
+use x17ai::device::cuda::{CudaDevice, attn, gemm};
+use x17ai::dtype::DType;
+use x17ai::tensor::Tensor;
+
+use super::{
+	ATTN_WIDTH, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE, create_attn_kernel, create_attn_kv_kernel,
+	create_ffn_f_kernel, create_ffn_y_kernel, create_i8_projection_kernel, invalid_data,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub struct AttnLayer {
+	q: Tensor,
+	kv: Tensor,
+	y: Tensor,
+	sinks_k: Tensor,
+	sinks_v: Tensor,
+	temperature: Tensor,
+}
+
+pub struct FfnLayer {
+	f: Tensor,
+	y: Tensor,
+}
+
+pub struct AttnKernels {
+	pub q: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	pub kv: gemm::GemmKernel<gemm::RMSNormEpilogue>,
+	pub attention: attn::AttnKernel,
+	pub y: gemm::GemmKernel<gemm::ScaleEpilogue>,
+}
+
+pub struct FfnKernels {
+	pub f: gemm::GemmKernel<gemm::GeGluEpilogue>,
+	pub y: gemm::GemmKernel<gemm::ScaleEpilogue>,
+}
+
+pub struct AttnScratch {
+	pub q: Tensor,
+	pub kv: Tensor,
+	pub out: Tensor, // attn output before final projection
+}
+
+pub struct FfnScratch {
+	pub f: Tensor,
+}
+
+/// Retained per attention layer for the backward pass.
+pub struct AttnCache {
+	pub k_rrms: Tensor,
+	pub l: Tensor,
+}
+
+pub fn load_tensor(
+	dir: &Path,
+	name: &str,
+	device: &Rc<CudaDevice>,
+	shape: [usize; 2],
+	dtype: DType,
+) -> Result<Tensor> {
+	let path = dir.join(format!("{name}.safetensors"));
+	let tensor = Tensor::from_safetensors_file(&path, device.clone())
+		.map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
+	if tensor.shape() != shape || tensor.dtype() != dtype {
+		return Err(invalid_data(format!(
+			"{}: expected {shape:?} {dtype}, got {:?} {}",
+			path.display(),
+			tensor.shape(),
+			tensor.dtype(),
+		))
+		.into());
+	}
+	Ok(tensor)
+}
+
+impl AttnKernels {
+	pub fn new(
+		device: &Rc<CudaDevice>,
+		dim: usize,
+		heads: usize,
+		diag: &mut Diagnostics,
+	) -> Result<Self> {
+		let q = heads * HEAD_DIM;
+		let kv = q + ATTN_WIDTH;
+		Ok(Self {
+			q: create_i8_projection_kernel(device.clone(), "attn_q_fwd", dim, q, diag)?,
+			kv: create_attn_kv_kernel(device.clone(), dim, kv, heads, diag)?,
+			attention: create_attn_kernel(device.clone(), q, kv, heads, diag)?,
+			y: create_i8_projection_kernel(device.clone(), "attn_y_fwd", ATTN_WIDTH, dim, diag)?,
+		})
+	}
+}
+
+impl FfnKernels {
+	pub fn new(device: &Rc<CudaDevice>, dim: usize, diag: &mut Diagnostics) -> Result<Self> {
+		Ok(Self {
+			f: create_ffn_f_kernel(device.clone(), dim, 2 * F_WIDTH, diag)?,
+			y: create_ffn_y_kernel(device.clone(), dim, F_WIDTH, diag)?,
+		})
+	}
+}
+
+impl AttnLayer {
+	/// Load the six files in layer_N/attn. Only learned heads have Q and K.
+	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize) -> Result<Self> {
+		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
+		let q_width = heads * HEAD_DIM;
+		Ok(Self {
+			q: i8("q", [q_width, dim])?,
+			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
+			y: i8("y", [dim, ATTN_WIDTH])?,
+			sinks_k: i8("sinks_k", [heads, HEAD_DIM])?,
+			sinks_v: i8("sinks_v", [N_HEADS, HEAD_DIM])?,
+			temperature: load_tensor(dir, "temperature", device, [N_HEADS, 1], DType::F32)?,
+		})
+	}
+
+	pub fn forward(
+		&self,
+		kernels: &AttnKernels,
+		x: &Tensor,
+		scratch: &AttnScratch,
+		cache: &AttnCache,
+		y: &Tensor,
+	) -> Result<()> {
+		kernels.q.launch(gemm::GemmArgs {
+			a: x,
+			b: &self.q,
+			c: &scratch.q,
+			extra: gemm::NoExtraArgs::new(),
+		})?;
+		kernels.kv.launch(gemm::GemmArgs {
+			a: x,
+			b: &self.kv,
+			c: &scratch.kv,
+			extra: gemm::RMSNormExtraArgs::new(&cache.k_rrms),
+		})?;
+		kernels.attention.launch(attn::AttnKernelArgs {
+			q: &scratch.q,
+			kv: &scratch.kv,
+			sink_k: &self.sinks_k,
+			sink_v: &self.sinks_v,
+			attn_temperature: &self.temperature,
+			out: &scratch.out,
+			l: Some(&cache.l),
+			window_size: WINDOW_SIZE,
+		})?;
+		kernels.y.launch(gemm::GemmArgs {
+			a: &scratch.out,
+			b: &self.y,
+			c: y,
+			extra: gemm::NoExtraArgs::new(),
+		})?;
+		Ok(())
+	}
+}
+
+impl FfnLayer {
+	/// Load the two files in layer_N/ffn.
+	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize) -> Result<Self> {
+		Ok(Self {
+			f: load_tensor(dir, "f", device, [2 * F_WIDTH, dim], DType::Int8)?,
+			y: load_tensor(dir, "y", device, [dim, F_WIDTH], DType::Int8)?,
+		})
+	}
+
+	/// Pass a backvec only when recomputing GeGLU for backward.
+	pub fn forward(
+		&self,
+		kernels: &FfnKernels,
+		x: &Tensor,
+		scratch: &FfnScratch,
+		y: &Tensor,
+		backvec: Option<&Tensor>,
+	) -> Result<()> {
+		kernels.f.launch(gemm::GemmArgs {
+			a: x,
+			b: &self.f,
+			c: &scratch.f,
+			extra: gemm::GeGluExtraArgs { backvec },
+		})?;
+		kernels.y.launch(gemm::GemmArgs {
+			a: &scratch.f,
+			b: &self.y,
+			c: y,
+			extra: gemm::NoExtraArgs::new(),
+		})?;
+		Ok(())
+	}
+}

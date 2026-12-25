@@ -11,8 +11,8 @@ from new_block import ffn_y_projection, geglu
 from verify_tensor import check_f8_steps, load_safetensor
 
 
-def load_fp8(name: str, width: int) -> torch.Tensor:
-	t = load_safetensor(Path("tmp/block_rust") / f"{name}_f8.safetensors")
+def load_fp8(name: str, width: int, root: str = "tmp/block_rust") -> torch.Tensor:
+	t = load_safetensor(Path(root) / f"{name}_f8.safetensors")
 	if t.dtype != F8_DTYPE or t.shape != (N_INPUTS, width):
 		raise ValueError(f"{name} has unexpected dtype or shape: {t.dtype} {t.shape}")
 	return t
@@ -21,19 +21,19 @@ def load_fp8(name: str, width: int) -> torch.Tensor:
 def verify() -> None:
 	x = load_tensor("x_i8.safetensors", N_INPUTS, MODEL_DIM).float()
 	wf = load_tensor("ffn_f_weights_i8.safetensors", 2*F_WIDTH, MODEL_DIM).float()
-	wy = load_tensor("ffn_y_weights_i8.safetensors", 2*MODEL_DIM, F_WIDTH).float()
-	dp = load_fp8("ffn_d_p", 2*MODEL_DIM)
+	wy = load_tensor("ffn_y_weights_i8.safetensors", MODEL_DIM, F_WIDTH).float()
+	dy = load_fp8("ffn_d_y", MODEL_DIM, "tmp/block_torch")
 	cache = load_fp8("ffn_f_backvec", 2*F_WIDTH)
 	output = load_fp8("ffn_d_f_pregate", 2*F_WIDTH)
 
 	matches = [0, 0]
 	stats = torch.zeros((2, 4), dtype=torch.float64)
-	for inp, grad, factors, actual in zip(x.split(512), dp.split(512), cache.split(512), output.split(512)):
+	for inp, grad, factors, actual in zip(x.split(512), dy.split(512), cache.split(512), output.split(512)):
 		z = ((inp @ wf.T) / math.sqrt(MODEL_DIM)).requires_grad_()
 		f = geglu(z)
-		# The projection is linear in F, so its input gradient depends only on dP and W_y.
-		pairs = ffn_y_projection(f, wy)
-		df, dz = torch.autograd.grad(pairs, (f, z), grad_outputs=grad.float(), retain_graph=True)
+		# The projection is linear in F, so its input gradient depends only on dY and W_y.
+		y = ffn_y_projection(f, wy)
+		df, dz = torch.autograd.grad(y, (f, z), grad_outputs=grad.float(), retain_graph=True)
 		derivatives, = torch.autograd.grad(f.sum(), z)
 		cached_grad = df.unsqueeze(-1) * factors.float().unflatten(-1, (F_WIDTH, 2))
 		for i, (name, stored, reference) in enumerate((

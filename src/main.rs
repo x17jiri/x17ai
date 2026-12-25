@@ -21,11 +21,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use x17ai::device::cuda::{CudaDevice, CudaTimer, attn, gemm};
-use x17ai::device::cuda::residual::ResidualBackwardKernel;
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 use x17ai::Diagnostics;
 use x17ai::util::InvSqrt;
+
+mod layers;
+mod stack;
 
 const HEAD_DIM: usize = 32;
 const N_HEADS: usize = 64;
@@ -38,6 +40,16 @@ const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let mut args = std::env::args_os().skip(1);
+	if let Some(mode) = args.next() {
+		let usage = "usage: x17ai [--model DIR [INPUT.safetensors]]";
+		let dir = args.next().ok_or(usage)?;
+		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_i8.safetensors"));
+		if mode != "--model" || args.next().is_some() {
+			return Err(usage.into());
+		}
+		return stack::run(Path::new(&dir), &input);
+	}
 	let device = CudaDevice::new(0)?;
 
 	let x = Tensor::from_safetensors_file(tensor_path("x_i8.safetensors"), device.clone())?;
@@ -79,8 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let positional_heads = N_HEADS - learned_heads;
 	let kv_proj_outputs = validate_attn_kv_inputs(&x, &kv_weights, model_dim, q_proj_outputs)?;
 	let ffn_f_proj_outputs = validate_ffn_f_inputs(&x, &ffn_f_weights, model_dim)?;
-	let ffn_y_proj_outputs = validate_ffn_y_inputs(&ffn_y_weights, model_dim, F_WIDTH)?;
-	let attn_y_proj_outputs = validate_attn_y_inputs(&attn_y_weights, model_dim, ATTN_WIDTH)?;
+	validate_y_weights("ffn", &ffn_y_weights, model_dim, F_WIDTH)?;
+	validate_y_weights("attn", &attn_y_weights, model_dim, ATTN_WIDTH)?;
+	let ffn_dy = Tensor::from_safetensors_file(tensor_path("ffn_d_y_f8.safetensors"), device.clone())?;
 	let kv_weights = kv_weights.reshape(&[kv_proj_outputs, model_dim])?;
 
 	let q = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
@@ -88,133 +101,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let k_rrms = Tensor::new_empty(&[n_inputs, learned_heads], DType::F32, device.clone())?;
 	let attn_out = Tensor::new_empty(&[n_inputs, ATTN_WIDTH], DType::Int8, device.clone())?;
 	let attn_l = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
-	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
-	let attn_y_backvec = Tensor::new_empty(&[n_inputs, attn_y_proj_outputs], DType::E4m3, device.clone())?;
+	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::Int8, device.clone())?;
 	let ffn_f = Tensor::new_empty(&[n_inputs, F_WIDTH], DType::E4m3, device.clone())?;
 	let ffn_f_backvec = Tensor::new_empty(&[n_inputs, ffn_f_proj_outputs], DType::E4m3, device.clone())?;
 	let ffn_d_f_pregate = Tensor::new_empty(ffn_f_backvec.shape(), DType::E4m3, device.clone())?;
-	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
-	let ffn_y_backvec = Tensor::new_empty(&[n_inputs, ffn_y_proj_outputs], DType::E4m3, device.clone())?;
-
-	let mut q_diagnostics = Diagnostics::new();
-	let attn_q_kernel = match create_attn_q_kernel(
-		device.clone(),
-		model_dim,
-		q_proj_outputs,
-		&mut q_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&q_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&q_diagnostics);
-			return Err(err);
-		},
-	};
-
-	let mut kv_diagnostics = Diagnostics::new();
-	let attn_kv_kernel = match create_attn_kv_kernel(
-		device.clone(),
-		model_dim,
-		kv_proj_outputs,
-		learned_heads,
-		&mut kv_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&kv_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&kv_diagnostics);
-			return Err(err);
-		},
-	};
-
-	let mut ffn_f_diagnostics = Diagnostics::new();
-	let mut attn_diagnostics = Diagnostics::new();
-	let attn_kernel = match create_attn_kernel(
-		device.clone(),
-		q_proj_outputs,
-		kv_proj_outputs,
-		learned_heads,
-		&mut attn_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&attn_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&attn_diagnostics);
-			return Err(err);
-		},
-	};
-
-	let ffn_f_kernel = match create_ffn_f_kernel(
-		device.clone(),
-		model_dim,
-		ffn_f_proj_outputs,
-		&mut ffn_f_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&ffn_f_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&ffn_f_diagnostics);
-			return Err(err);
-		},
-	};
-
-	let mut ffn_y_diagnostics = Diagnostics::new();
-	let ffn_y_kernel = match create_ffn_y_kernel(
-		device.clone(),
-		model_dim,
-		F_WIDTH,
-		&mut ffn_y_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&ffn_y_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&ffn_y_diagnostics);
-			return Err(err);
-		},
-	};
-
-	let mut attn_y_diagnostics = Diagnostics::new();
-	let attn_y_kernel = match create_attn_y_kernel(
-		device.clone(),
-		model_dim,
-		ATTN_WIDTH,
-		&mut attn_y_diagnostics,
-	) {
-		Ok(kernel) => {
-			print_diagnostics(&attn_y_diagnostics);
-			kernel
-		},
-		Err(err) => {
-			print_diagnostics(&attn_y_diagnostics);
-			return Err(err);
-		},
-	};
+	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::Int8, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
-	let residual_bwd = ResidualBackwardKernel::new(device.clone(), &mut diagnostics);
+	let attn_kernels = layers::AttnKernels::new(&device, model_dim, learned_heads, &mut diagnostics);
 	print_diagnostics(&diagnostics);
-	let residual_bwd = residual_bwd.map_err(|_| other_error("failed to build residual_bwd_f8".to_owned()))?;
+	let layers::AttnKernels {
+		q: attn_q_kernel, kv: attn_kv_kernel, attention: attn_kernel, y: attn_y_kernel,
+	} = attn_kernels?;
 
 	let mut diagnostics = Diagnostics::new();
-	let ffn_dw_y_kernel = create_ffn_dw_y_kernel(device.clone(), ffn_y_proj_outputs, F_WIDTH, &mut diagnostics);
+	let ffn_kernels = layers::FfnKernels::new(&device, model_dim, &mut diagnostics);
+	print_diagnostics(&diagnostics);
+	let layers::FfnKernels { f: ffn_f_kernel, y: ffn_y_kernel } = ffn_kernels?;
+
+	let mut diagnostics = Diagnostics::new();
+	let ffn_dw_y_kernel = create_ffn_dw_y_kernel(device.clone(), model_dim, F_WIDTH, &mut diagnostics);
 	print_diagnostics(&diagnostics);
 	let ffn_dw_y_kernel = ffn_dw_y_kernel?;
 	let ffn_dw_y = Tensor::new_empty(ffn_y_weights.shape(), DType::F32, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
-	let ffn_df_kernel = create_ffn_df_kernel(device.clone(), ffn_y_proj_outputs, F_WIDTH, &mut diagnostics);
+	let ffn_df_kernel = create_ffn_df_kernel(device.clone(), model_dim, F_WIDTH, &mut diagnostics);
 	print_diagnostics(&diagnostics);
 	let ffn_df_kernel = ffn_df_kernel?;
+
+	let mut diagnostics = Diagnostics::new();
+	let ffn_dw_f_kernel = create_ffn_dw_f_kernel(device.clone(), ffn_f_proj_outputs, model_dim, &mut diagnostics);
+	print_diagnostics(&diagnostics);
+	let ffn_dw_f_kernel = ffn_dw_f_kernel?;
+	let ffn_dw_f = Tensor::new_empty(ffn_f_weights.shape(), DType::F32, device.clone())?;
 
 	let q_timer = CudaTimer::new(device.as_ref())?;
 	q_timer.start()?;
@@ -256,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &attn_out,
 		b: &attn_y_weights,
 		c: &attn_y,
-		extra: gemm::ResidualExtraArgs::new(&x, &attn_y_backvec),
+		extra: gemm::NoExtraArgs::new(),
 	})?;
 	attn_y_timer.stop()?;
 
@@ -266,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &x,
 		b: &ffn_f_weights,
 		c: &ffn_f,
-		extra: gemm::GeGluExtraArgs { backvec: &ffn_f_backvec },
+		extra: gemm::GeGluExtraArgs { backvec: Some(&ffn_f_backvec) },
 	})?;
 	ffn_f_timer.stop()?;
 
@@ -276,48 +196,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &ffn_f,
 		b: &ffn_y_weights,
 		c: &ffn_y,
-		extra: gemm::ResidualExtraArgs::new(&x, &ffn_y_backvec),
+		extra: gemm::NoExtraArgs::new(),
 	})?;
 	ffn_y_timer.stop()?;
 
-	// Exercise each residual independently with the test loss sum(Y²)/2, so dY = Y.
-	let run_residual = |dy: &Tensor, backvec: &Tensor| -> Result<_, Box<dyn std::error::Error>> {
-		let dx_skip = Tensor::new_empty(dy.shape(), DType::E4m3, device.clone())?;
-		let dp = Tensor::new_empty(backvec.shape(), DType::E4m3, device.clone())?;
-		let timer = CudaTimer::new(&device)?;
-		timer.start()?;
-		residual_bwd.launch(dy, backvec, &dx_skip, &dp)?;
-		timer.stop()?;
-		Ok((dx_skip, dp, timer))
-	};
-	let (ffn_dx_skip, ffn_dp, ffn_timer) = run_residual(&ffn_y, &ffn_y_backvec)?;
+	// The ungated projection takes dY directly. This harness uses an FP8 fixture.
 	let ffn_dw_y_timer = CudaTimer::new(&device)?;
 	ffn_dw_y_timer.start()?;
 	ffn_dw_y_kernel.launch(gemm::GemmArgs {
-		a: &ffn_dp,
+		a: &ffn_dy,
 		b: &ffn_f,
 		c: &ffn_dw_y,
 		extra: gemm::NoExtraArgs::new(),
 	})?;
 	ffn_dw_y_timer.stop()?;
-	let ffn_dw_y_ops = ffn_dw_y_kernel.n_ops(&ffn_dp, &ffn_f);
+	let ffn_dw_y_ops = ffn_dw_y_kernel.n_ops(&ffn_dy, &ffn_f);
 	let ffn_df_timer = CudaTimer::new(&device)?;
 	ffn_df_timer.start()?;
 	ffn_df_kernel.launch(gemm::GemmArgs {
-		a: &ffn_dp,
+		a: &ffn_dy,
 		b: &ffn_y_weights,
 		c: &ffn_d_f_pregate,
-		extra: gemm::GeGluExtraArgs { backvec: &ffn_f_backvec },
+		extra: gemm::GeGluExtraArgs { backvec: Some(&ffn_f_backvec) },
 	})?;
 	ffn_df_timer.stop()?;
-	let ffn_df_ops = ffn_df_kernel.n_ops(&ffn_dp, &ffn_y_weights);
-	let (attn_dx_skip, attn_dp, attn_timer_bwd) = run_residual(&attn_y, &attn_y_backvec)?;
+	let ffn_df_ops = ffn_df_kernel.n_ops(&ffn_dy, &ffn_y_weights);
 
-	let residual_grads = [
-		("ffn", ffn_dx_skip.to_cpu()?, ffn_dp.to_cpu()?, ffn_timer),
-		("attn", attn_dx_skip.to_cpu()?, attn_dp.to_cpu()?, attn_timer_bwd),
-	];
+	let ffn_dw_f_timer = CudaTimer::new(&device)?;
+	ffn_dw_f_timer.start()?;
+	ffn_dw_f_kernel.launch(gemm::GemmArgs {
+		a: &ffn_d_f_pregate,
+		b: &x,
+		c: &ffn_dw_f,
+		extra: gemm::NoExtraArgs::new(),
+	})?;
+	ffn_dw_f_timer.stop()?;
+	let ffn_dw_f_ops = ffn_dw_f_kernel.n_ops(&ffn_d_f_pregate, &x);
+
+
 	let ffn_dw_y = ffn_dw_y.to_cpu()?;
+	let ffn_dw_f = ffn_dw_f.to_cpu()?;
 	let ffn_f_backvec = ffn_f_backvec.to_cpu()?;
 	let ffn_d_f_pregate = ffn_d_f_pregate.to_cpu()?;
 	let q = q.to_cpu()?;
@@ -326,10 +244,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_out = attn_out.to_cpu()?;
 	let attn_l = attn_l.to_cpu()?;
 	let attn_y = attn_y.to_cpu()?;
-	let attn_y_backvec = attn_y_backvec.to_cpu()?;
 	let ffn_f = ffn_f.to_cpu()?;
 	let ffn_y = ffn_y.to_cpu()?;
-	let ffn_y_backvec = ffn_y_backvec.to_cpu()?;
 	device.synchronize()?;
 	let q_kernel_seconds = q_timer.elapsed_seconds()?;
 	let kv_kernel_seconds = kv_timer.elapsed_seconds()?;
@@ -343,18 +259,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	k_rrms.save_safetensors_file(output_path("k_rrms_f32.safetensors"))?;
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
 	attn_l.save_safetensors_file(output_path("attn_l_f32.safetensors"))?;
-	attn_y.save_safetensors_file(output_path("attn_y_f8.safetensors"))?;
-	attn_y_backvec.save_safetensors_file(output_path("attn_y_backvec_f8.safetensors"))?;
+	attn_y.save_safetensors_file(output_path("attn_y_i8.safetensors"))?;
 	ffn_f.save_safetensors_file(output_path("ffn_f_f8.safetensors"))?;
-	ffn_y.save_safetensors_file(output_path("ffn_y_f8.safetensors"))?;
-	ffn_y_backvec.save_safetensors_file(output_path("ffn_y_backvec_f8.safetensors"))?;
+	ffn_y.save_safetensors_file(output_path("ffn_y_i8.safetensors"))?;
 	ffn_f_backvec.save_safetensors_file(output_path("ffn_f_backvec_f8.safetensors"))?;
 	ffn_d_f_pregate.save_safetensors_file(output_path("ffn_d_f_pregate_f8.safetensors"))?;
 	ffn_dw_y.save_safetensors_file(output_path("ffn_d_y_weights_f32.safetensors"))?;
-	for (branch, dx_skip, dp, _) in &residual_grads {
-		dx_skip.save_safetensors_file(output_path(&format!("{branch}_d_x_skip_f8.safetensors")))?;
-		dp.save_safetensors_file(output_path(&format!("{branch}_d_p_f8.safetensors")))?;
-	}
+	ffn_dw_f.save_safetensors_file(output_path("ffn_d_f_weights_f32.safetensors"))?;
 
 	println!("loaded:");
 	println!("\tx: {:?} {:?}, {} bytes", x.shape(), x.dtype(), x.bytes());
@@ -418,10 +329,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		"\tffn_f: n_inputs={n_inputs}, model_dim={model_dim}, ffn_f_proj_outputs={ffn_f_proj_outputs}"
 	);
 	println!(
-		"\tffn_y: n_inputs={n_inputs}, f_width={F_WIDTH}, model_dim={model_dim}, ffn_y_proj_outputs={ffn_y_proj_outputs}"
+		"\tffn_y: n_inputs={n_inputs}, f_width={F_WIDTH}, model_dim={model_dim}"
 	);
 	println!(
-		"\tattn_y: n_inputs={n_inputs}, attn_width={ATTN_WIDTH}, model_dim={model_dim}, attn_y_proj_outputs={attn_y_proj_outputs}"
+		"\tattn_y: n_inputs={n_inputs}, attn_width={ATTN_WIDTH}, model_dim={model_dim}"
 	);
 	println!("generated:");
 	println!("\tGEMM kernel files in {}", attn_q_kernel.dir_path.display());
@@ -432,6 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\tattention kernel files in {}", attn_kernel.dir_path.display());
 	println!("\tFFN dW_y kernel files in {}", ffn_dw_y_kernel.dir_path.display());
 	println!("\tFFN dF kernel files in {}", ffn_df_kernel.dir_path.display());
+	println!("\tFFN dW_f kernel files in {}", ffn_dw_f_kernel.dir_path.display());
 	println!("launched:");
 	let q_kernel_ms = q_kernel_seconds * 1000.0;
 	let q_kernel_tflops = attn_q_kernel.n_ops(&x, &q_weights) / q_kernel_seconds / 1.0e12;
@@ -451,14 +363,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_y_kernel_ms = ffn_y_kernel_seconds * 1000.0;
 	let ffn_y_kernel_tflops = ffn_y_kernel.n_ops(&ffn_f, &ffn_y_weights) / ffn_y_kernel_seconds / 1.0e12;
 	println!("\tffn_y_fwd_f8 in {ffn_y_kernel_ms:.4} ms, {ffn_y_kernel_tflops:.3} TFLOPS");
-	for (branch, _, _, timer) in &residual_grads {
-		println!("\t{branch} residual_bwd_f8 in {:.4} ms", timer.elapsed_seconds()? * 1000.0);
-	}
 	let seconds = ffn_dw_y_timer.elapsed_seconds()?;
 	println!("\tffn_d_y_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ffn_dw_y_ops / seconds / 1e12);
 	let seconds = ffn_df_timer.elapsed_seconds()?;
 	println!("\tffn_d_f in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ffn_df_ops / seconds / 1e12);
+	let seconds = ffn_dw_f_timer.elapsed_seconds()?;
+	println!("\tffn_d_f_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ffn_dw_f_ops / seconds / 1e12);
 	println!("stored:");
+	println!("\t{}", output_path("ffn_d_f_weights_f32.safetensors").display());
 	println!("\t{}", output_path("ffn_f_backvec_f8.safetensors").display());
 	println!("\t{}", output_path("ffn_d_f_pregate_f8.safetensors").display());
 	println!("\t{}", output_path("ffn_d_y_weights_f32.safetensors").display());
@@ -467,48 +379,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("k_rrms_f32.safetensors").display());
 	println!("\t{}", output_path("attn_out_i8.safetensors").display());
 	println!("\t{}", output_path("attn_l_f32.safetensors").display());
-	println!("\t{}", output_path("attn_y_f8.safetensors").display());
-	println!("\t{}", output_path("attn_y_backvec_f8.safetensors").display());
+	println!("\t{}", output_path("attn_y_i8.safetensors").display());
 	println!("\t{}", output_path("ffn_f_f8.safetensors").display());
-	println!("\t{}", output_path("ffn_y_f8.safetensors").display());
-	println!("\t{}", output_path("ffn_y_backvec_f8.safetensors").display());
-	for (branch, _, _, _) in &residual_grads {
-		println!("\t{}", output_path(&format!("{branch}_d_x_skip_f8.safetensors")).display());
-		println!("\t{}", output_path(&format!("{branch}_d_p_f8.safetensors")).display());
-	}
+	println!("\t{}", output_path("ffn_y_i8.safetensors").display());
 
 	Ok(())
 }
 
-fn create_attn_q_kernel(
+fn create_i8_projection_kernel(
 	device: Rc<CudaDevice>,
-	model_dim: usize,
-	q_proj_outputs: usize,
+	name: &str,
+	input_width: usize,
+	output_width: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
-	let Some(q_proj_outputs) = NonZeroUsize::new(q_proj_outputs) else {
-		return Err(invalid_data("expected non-zero q projection output count".to_owned()).into());
+	let Some(output_width) = NonZeroUsize::new(output_width) else {
+		return Err(invalid_data("expected non-zero projection output count".to_owned()).into());
 	};
 
 	let gemm_config = gemm::GemmConfig {
 		a: gemm::GemmInputConfig {
 			dtype: DType::Int8,
-			cols: model_dim,
+			cols: input_width,
 			rows: None,
 			trans: false,
 		},
 		b: gemm::GemmInputConfig {
 			dtype: DType::Int8,
-			cols: model_dim,
-			rows: Some(q_proj_outputs),
+			cols: input_width,
+			rows: Some(output_width),
 			trans: true,
 		},
 		c_dtype: DType::Int8,
 	};
 	let scale_config = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
-			value: f64::inv_sqrt(model_dim as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
-			description: format!("inv_sqrt({model_dim}) / FIXED_I8_SCALE**2").into(),
+			value: f64::inv_sqrt(input_width as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
+			description: format!("inv_sqrt({input_width}) / FIXED_I8_SCALE**2").into(),
 		},
 		out_scale: gemm::Scale {
 			value: FIXED_I8_SCALE,
@@ -518,14 +425,14 @@ fn create_attn_q_kernel(
 
 	match gemm::GemmKernel::<gemm::ScaleEpilogue>::new(
 		device,
-		"attn_q_fwd",
+		name,
 		&gemm_config,
 		&scale_config,
 		diagnostics,
 	) {
 		Ok(kernel) => Ok(kernel),
 		Err(_) => Err(other_error(format!(
-			"failed to generate attn_q_fwd kernel; {} error(s)",
+			"failed to generate {name} kernel; {} error(s)",
 			diagnostics.err_count
 		)).into()),
 	}
@@ -624,57 +531,6 @@ fn create_attn_kernel(
 	}
 }
 
-fn create_attn_y_kernel(
-	device: Rc<CudaDevice>,
-	model_dim: usize,
-	attn_width: usize,
-	diagnostics: &mut Diagnostics,
-) -> Result<gemm::GemmKernel<gemm::ResidualEpilogue>, Box<dyn std::error::Error>> {
-	let Some(y_proj_outputs) = NonZeroUsize::new(2 * model_dim) else {
-		return Err(invalid_data("expected non-zero attention Y raw projection output count".to_owned()).into());
-	};
-
-	let gemm_config = gemm::GemmConfig {
-		a: gemm::GemmInputConfig {
-			dtype: DType::Int8,
-			cols: attn_width,
-			rows: None,
-			trans: false,
-		},
-		b: gemm::GemmInputConfig {
-			dtype: DType::Int8,
-			cols: attn_width,
-			rows: Some(y_proj_outputs),
-			trans: true,
-		},
-		c_dtype: DType::E4m3,
-	};
-	let residual_config = gemm::ResidualConfig {
-		inp_scale: gemm::Scale {
-			value: f64::inv_sqrt(attn_width as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
-			description: format!("inv_sqrt({attn_width}) / {FIXED_I8_SCALE}**2").into(),
-		},
-		out_scale: gemm::Scale {
-			value: 1.0,
-			description: "1.0".into(),
-		},
-	};
-
-	match gemm::GemmKernel::<gemm::ResidualEpilogue>::new(
-		device,
-		"attn_y_fwd",
-		&gemm_config,
-		&residual_config,
-		diagnostics,
-	) {
-		Ok(kernel) => Ok(kernel),
-		Err(_) => Err(other_error(format!(
-			"failed to generate attn_y_fwd kernel; {} error(s)",
-			diagnostics.err_count
-		)).into()),
-	}
-}
-
 fn create_ffn_f_kernel(
 	device: Rc<CudaDevice>,
 	model_dim: usize,
@@ -742,7 +598,7 @@ fn create_ffn_dw_y_kernel(
 		b: gemm::GemmInputConfig { dtype: DType::E4m3, cols: f_width, rows: None, trans: false },
 		c_dtype: DType::F32,
 	};
-	// Differentiate with respect to the decoded weights. Both dP and F are E4M3.
+	// Differentiate with respect to the decoded weights. Both dY and F are E4M3.
 	let scale = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: ffn_y_scale(f_width),
@@ -778,14 +634,37 @@ fn create_ffn_df_kernel(
 		.map_err(|_| other_error("failed to generate ffn_d_f".to_owned()).into())
 }
 
+fn create_ffn_dw_f_kernel(
+	device: Rc<CudaDevice>,
+	proj_outputs: usize,
+	model_dim: usize,
+	diagnostics: &mut Diagnostics,
+) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
+	let config = gemm::GemmConfig {
+		a: gemm::GemmInputConfig { dtype: DType::E4m3, cols: proj_outputs, rows: None, trans: true },
+		b: gemm::GemmInputConfig { dtype: DType::Int8, cols: model_dim, rows: None, trans: false },
+		c_dtype: DType::F32,
+	};
+	// dW_f is with respect to decoded weights, so only X needs INT8 decoding.
+	let scale = gemm::ScaleConfig {
+		inp_scale: gemm::Scale {
+			value: f64::inv_sqrt(model_dim as f64) / FIXED_I8_SCALE,
+			description: format!("inv_sqrt({model_dim}) / FIXED_I8_SCALE").into(),
+		},
+		out_scale: gemm::Scale { value: 1.0, description: "1.0".into() },
+	};
+	gemm::GemmKernel::new(device, "ffn_d_f_weights", &config, &scale, diagnostics)
+		.map_err(|_| other_error("failed to generate ffn_d_f_weights".to_owned()).into())
+}
+
 fn create_ffn_y_kernel(
 	device: Rc<CudaDevice>,
 	model_dim: usize,
 	f_width: usize,
 	diagnostics: &mut Diagnostics,
-) -> Result<gemm::GemmKernel<gemm::ResidualEpilogue>, Box<dyn std::error::Error>> {
-	let Some(y_proj_outputs) = NonZeroUsize::new(2 * model_dim) else {
-		return Err(invalid_data("expected non-zero FFN Y raw projection output count".to_owned()).into());
+) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
+	let Some(y_proj_outputs) = NonZeroUsize::new(model_dim) else {
+		return Err(invalid_data("expected non-zero FFN Y projection output count".to_owned()).into());
 	};
 
 	let gemm_config = gemm::GemmConfig {
@@ -801,24 +680,24 @@ fn create_ffn_y_kernel(
 			rows: Some(y_proj_outputs),
 			trans: true,
 		},
-		c_dtype: DType::E4m3,
+		c_dtype: DType::Int8,
 	};
-	let residual_config = gemm::ResidualConfig {
+	let scale_config = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: ffn_y_scale(f_width) / FIXED_I8_SCALE,
 			description: format!("sqrt(GELU_VAR_FIX_2 / {f_width}) / {FIXED_I8_SCALE}").into(),
 		},
 		out_scale: gemm::Scale {
-			value: 1.0,
-			description: "1.0".into(),
+			value: FIXED_I8_SCALE,
+			description: "FIXED_I8_SCALE".into(),
 		},
 	};
 
-	match gemm::GemmKernel::<gemm::ResidualEpilogue>::new(
+	match gemm::GemmKernel::<gemm::ScaleEpilogue>::new(
 		device,
 		"ffn_y_fwd_f8",
 		&gemm_config,
-		&residual_config,
+		&scale_config,
 		diagnostics,
 	) {
 		Ok(kernel) => Ok(kernel),
@@ -959,44 +838,22 @@ fn validate_attn_kv_inputs(
 	Ok(kv_proj_outputs)
 }
 
-fn validate_attn_y_inputs(
-	attn_y_weights: &Tensor,
+fn validate_y_weights(
+	branch: &str,
+	weights: &Tensor,
 	model_dim: usize,
-	attn_width: usize,
-) -> Result<usize, Box<dyn std::error::Error>> {
-	if attn_y_weights.dtype() != DType::Int8 {
+	width: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+	if weights.dtype() != DType::Int8 || weights.shape() != [model_dim, width] {
 		return Err(invalid_data(format!(
-			"expected attn_y_weights dtype i8, got {}",
-			attn_y_weights.dtype()
+			"expected {branch}_y_weights INT8 [{model_dim}, {width}], got {} {:?}. Regenerate with python new_block.py --create-inputs",
+			weights.dtype(), weights.shape()
 		)).into());
 	}
-	if attn_y_weights.shape().len() != 2 {
-		return Err(invalid_data(format!(
-			"expected attn_y_weights to be rank 2, got shape {:?}",
-			attn_y_weights.shape()
-		)).into());
+	if model_dim % 128 != 0 {
+		return Err(invalid_data(format!("expected {branch}_y output width divisible by 128, got {model_dim}")).into());
 	}
-
-	let attn_y_proj_outputs = attn_y_weights.shape()[0];
-	let weights_cols = attn_y_weights.shape()[1];
-	if weights_cols != attn_width {
-		return Err(invalid_data(format!(
-			"expected attn_y_weights second dimension to match attention width; got {weights_cols} vs {attn_width}"
-		)).into());
-	}
-
-	let expected_outputs = 2 * model_dim;
-	if attn_y_proj_outputs != expected_outputs {
-		return Err(invalid_data(format!(
-			"expected attn_y_weights first dimension to be {expected_outputs}, got {attn_y_proj_outputs}"
-		)).into());
-	}
-	if attn_y_proj_outputs % 128 != 0 {
-		return Err(invalid_data(format!(
-			"expected attn_y raw output columns to be a multiple of 128 for this kernel, got {attn_y_proj_outputs}"
-		)).into());
-	}
-	Ok(attn_y_proj_outputs)
+	Ok(())
 }
 
 fn validate_ffn_f_inputs(
@@ -1044,50 +901,67 @@ fn validate_ffn_f_inputs(
 	Ok(ffn_f_proj_outputs)
 }
 
-fn validate_ffn_y_inputs(
-	ffn_y_weights: &Tensor,
-	model_dim: usize,
-	f_width: usize,
-) -> Result<usize, Box<dyn std::error::Error>> {
-	if ffn_y_weights.dtype() != DType::Int8 {
-		return Err(invalid_data(format!(
-			"expected ffn_y_weights dtype i8, got {}",
-			ffn_y_weights.dtype()
-		)).into());
-	}
-	if ffn_y_weights.shape().len() != 2 {
-		return Err(invalid_data(format!(
-			"expected ffn_y_weights to be rank 2, got shape {:?}",
-			ffn_y_weights.shape()
-		)).into());
-	}
-
-	let ffn_y_proj_outputs = ffn_y_weights.shape()[0];
-	let weights_cols = ffn_y_weights.shape()[1];
-	if weights_cols != f_width {
-		return Err(invalid_data(format!(
-			"expected ffn_y_weights second dimension to match FFN width; got {weights_cols} vs {f_width}"
-		)).into());
-	}
-
-	let expected_outputs = 2 * model_dim;
-	if ffn_y_proj_outputs != expected_outputs {
-		return Err(invalid_data(format!(
-			"expected ffn_y_weights first dimension to be {expected_outputs}, got {ffn_y_proj_outputs}"
-		)).into());
-	}
-	if ffn_y_proj_outputs % 128 != 0 {
-		return Err(invalid_data(format!(
-			"expected ffn_y raw output columns to be a multiple of 128 for this kernel, got {ffn_y_proj_outputs}"
-		)).into());
-	}
-	Ok(ffn_y_proj_outputs)
-}
-
 fn invalid_data(message: String) -> Error {
 	Error::new(ErrorKind::InvalidData, message)
 }
 
 fn other_error(message: String) -> Error {
 	Error::new(ErrorKind::Other, message)
+}
+
+#[test]
+#[ignore = "requires CUDA, nvcc and new_block.py --create-inputs"]
+fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
+	let device = CudaDevice::new(0)?;
+	let load = |name| Tensor::from_safetensors_file(tensor_path(name), device.clone());
+	let x = load("x_i8.safetensors")?;
+	let q = load("q_i8.safetensors")?;
+	let sk = load("sinks_k_i8.safetensors")?;
+	let sv = load("sinks_v_i8.safetensors")?;
+	let temp = load("attn_temperature_f32.safetensors")?;
+	let wk = load("attn_kv_weights_i8.safetensors")?;
+	let wf = load("ffn_f_weights_i8.safetensors")?;
+	let (n, d) = (x.shape()[0], x.shape()[1]);
+	let heads = sk.elems() / HEAD_DIM;
+	let width = heads * HEAD_DIM;
+	let q = q.reshape(&[n, width])?;
+	let kv_width = width + ATTN_WIDTH;
+	let wk = wk.reshape(&[kv_width, d])?;
+	let mut diag = Diagnostics::new();
+	let kv_kernel = create_attn_kv_kernel(device.clone(), d, kv_width, heads, &mut diag)?;
+	let attn = create_attn_kernel(device.clone(), width, kv_width, heads, &mut diag)?;
+	let ffn = create_ffn_f_kernel(device.clone(), d, 2 * F_WIDTH, &mut diag)?;
+
+	let run = |save: bool| -> Result<_, Box<dyn std::error::Error>> {
+		let alloc = |shape: [usize; 2], dtype| Tensor::new_empty(&shape, dtype, device.clone());
+		let kv = alloc([n, kv_width], DType::Int8)?;
+		let a = alloc([n, ATTN_WIDTH], DType::Int8)?;
+		let f = alloc([n, F_WIDTH], DType::E4m3)?;
+		let rrms = save.then(|| alloc([n, heads], DType::F32)).transpose()?;
+		let l = save.then(|| alloc([heads, n], DType::F32)).transpose()?;
+		let factors = save.then(|| alloc([n, 2 * F_WIDTH], DType::E4m3)).transpose()?;
+		kv_kernel.launch(gemm::GemmArgs {
+			a: &x, b: &wk, c: &kv, extra: gemm::RMSNormExtraArgs { rrms: rrms.as_ref() },
+		})?;
+		attn.launch(attn::AttnKernelArgs {
+			q: &q, kv: &kv, sink_k: &sk, sink_v: &sv, attn_temperature: &temp,
+			out: &a, l: l.as_ref(), window_size: WINDOW_SIZE,
+		})?;
+		ffn.launch(gemm::GemmArgs {
+			a: &x, b: &wf, c: &f, extra: gemm::GeGluExtraArgs { backvec: factors.as_ref() },
+		})?;
+		Ok([kv.to_cpu()?, a.to_cpu()?, f.to_cpu()?])
+	};
+
+	fn bytes(cpu: &Tensor) -> &[u8] {
+		assert!(cpu.is_on_cpu());
+		// SAFETY: The CPU copy owns the contiguous bytes for the lifetime of the borrow.
+		unsafe { std::slice::from_raw_parts(cpu.device_ptr().as_ptr::<u8>(), cpu.bytes()) }
+	}
+	let initial = run(false)?;
+	let replay = run(true)?;
+	for (i, name) in ["KV", "attention", "GeGLU"].iter().enumerate() {
+		assert!(bytes(&initial[i]) == bytes(&replay[i]), "{name} changed during replay");
+	}
+	Ok(())
 }

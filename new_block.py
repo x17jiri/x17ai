@@ -47,11 +47,11 @@ def create_inputs() -> None:
 
 	attn_q_weights = new_randn(N_HEADS*HEAD_DIM, MODEL_DIM, generator=generator)
 	attn_kv_weights = new_randn(N_HEADS, 2, HEAD_DIM, MODEL_DIM, generator=generator)
-	attn_y_weights = new_randn(2*MODEL_DIM, ATTN_WIDTH, generator=generator)
+	attn_y_weights = new_randn(MODEL_DIM, ATTN_WIDTH, generator=generator)
 
 	# Draw all heads before slicing to keep the same seed-42 weights across layouts.
 	sinks_k = sinks_k[:N_LEARNED_HEADS]
-	attn_temperature = attn_temperature[:N_LEARNED_HEADS]
+	attn_temperature[N_LEARNED_HEADS:] = 0.0
 	attn_q_weights = attn_q_weights[:Q_WIDTH]
 	attn_k_weights = attn_kv_weights[:N_LEARNED_HEADS, 0]
 	attn_v_weights = attn_kv_weights[:, 1]
@@ -61,7 +61,7 @@ def create_inputs() -> None:
 	))
 
 	ffn_f_weights = new_randn(2*F_WIDTH, MODEL_DIM, generator=generator)
-	ffn_y_weights = new_randn(2*MODEL_DIM, F_WIDTH, generator=generator)
+	ffn_y_weights = new_randn(MODEL_DIM, F_WIDTH, generator=generator)
 
 	store_tensor(x, "x_f32.bin", expected_variance=1.0)
 	store_tensor(x, "x_i8.bin")
@@ -91,6 +91,8 @@ def create_inputs() -> None:
 	store_tensor(ffn_y_weights, "ffn_y_weights_f32.bin", expected_variance=1.0)
 	store_tensor(ffn_y_weights, "ffn_y_weights_i8.bin")
 	store_tensor(ffn_y_weights, "ffn_y_weights_i8.safetensors")
+	# Stand in for the gradient accumulated by later AttnRes layers.
+	store_tensor(new_randn(N_INPUTS, MODEL_DIM, generator=generator), "ffn_d_y_f8.safetensors")
 
 def rms_norm(tensor: torch.Tensor, eps: float = L2_NORM_EPS) -> tuple[torch.Tensor, torch.Tensor]:
 	rrms = torch.rsqrt(torch.mean(tensor * tensor, dim=-1, keepdim=True) + eps)
@@ -134,6 +136,12 @@ def store_cached_safetensors(bin_name: str, safetensors_name: str, rows: int, co
 
 #---------------------------------------------------------------------------------------------------
 
+def ffn_f_projection(x: torch.Tensor, f_weights: torch.Tensor) -> torch.Tensor:
+	return (
+		torch.matmul(x, f_weights.transpose(0, 1))
+		* torch.rsqrt(torch.tensor(float(MODEL_DIM), dtype=x.dtype, device=x.device))
+	)
+
 def ffn_y_projection(f_f8: torch.Tensor, y_weights: torch.Tensor) -> torch.Tensor:
 	return (
 		torch.matmul(f_f8, y_weights.transpose(0, 1))
@@ -144,33 +152,22 @@ def ffn_y_projection(f_f8: torch.Tensor, y_weights: torch.Tensor) -> torch.Tenso
 def run_ffn() -> None:
 	x = load_tensor("x_i8.bin", N_INPUTS, MODEL_DIM)
 	f_weights = load_tensor("ffn_f_weights_i8.bin", 2*F_WIDTH, MODEL_DIM)
-	y_weights = load_tensor("ffn_y_weights_i8.bin", 2*MODEL_DIM, F_WIDTH)
+	y_weights = load_tensor("ffn_y_weights_i8.bin", MODEL_DIM, F_WIDTH)
 
-	x.requires_grad_(True)
-	f_weights.requires_grad_(True)
-	y_weights.requires_grad_(True)
-
-	f_pregate = (
-		torch.matmul(x, f_weights.transpose(0, 1))
-		* torch.rsqrt(torch.tensor(float(MODEL_DIM)))
-	)
+	f_pregate = ffn_f_projection(x, f_weights)
 	f = geglu(f_pregate)
 
 	f_f8 = quantize_e4m3(f)
-	y_pregate = ffn_y_projection(f_f8, y_weights)
-	y = gated_residual(x, y_pregate)
+	y = ffn_y_projection(f_f8, y_weights)
 
 	store_tensor(f_pregate, "ffn_f_pregate_bf16.bin", expected_variance=1.0)
 	store_tensor(f_pregate, "ffn_f_pregate_i8.bin")
-	store_tensor(y_pregate, "ffn_y_pregate_bf16.bin", expected_variance=1.0)
-	store_tensor(y_pregate, "ffn_y_pregate_i8.bin")
 	store_tensor(f, "ffn_f_bf16.bin", expected_variance=1.0 / GELU_VAR_FIX_2)
 	store_tensor(f_f8, "ffn_f_f8.bin")
 	store_tensor(f_f8, "ffn_f_f8.safetensors")
 	store_tensor(y, "ffn_y_bf16.bin")
 	store_tensor(y, "ffn_y_i8.bin")
 	store_tensor(y, "ffn_y_i8.safetensors")
-	store_tensor(y, "ffn_y_f8.safetensors")
 
 #---------------------------------------------------------------------------------------------------
 
@@ -286,14 +283,17 @@ def pack_kv(k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 	pairs = torch.stack((k, v[:, :k.shape[1]]), dim=2)
 	return torch.cat((pairs.flatten(1), v[:, k.shape[1]:].flatten(1)), dim=1)
 
+def attn_y_projection(a: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+	return (a @ weights.T) / math.sqrt(ATTN_WIDTH)
+
 def run_attn(run_full_attention: bool) -> None:
 	x = load_tensor("x_i8.bin", N_INPUTS, MODEL_DIM)
 	sinks_k = load_tensor("sinks_k_i8.bin", N_LEARNED_HEADS, HEAD_DIM)
 	sinks_v = load_tensor("sinks_v_i8.bin", N_HEADS, HEAD_DIM)
-	attn_temperature = load_tensor("attn_temperature_f32.bin", N_LEARNED_HEADS, 1)
+	attn_temperature = load_tensor("attn_temperature_f32.bin", N_HEADS, 1)
 	q_weights = load_tensor("attn_q_weights_i8.bin", Q_WIDTH, MODEL_DIM)
 	kv_weights = load_tensor("attn_kv_weights_i8.bin", KV_WIDTH, MODEL_DIM)
-	y_weights = load_tensor("attn_y_weights_i8.bin", 2*MODEL_DIM, ATTN_WIDTH)
+	y_weights = load_tensor("attn_y_weights_i8.bin", MODEL_DIM, ATTN_WIDTH)
 
 	scale = torch.rsqrt(torch.tensor(float(MODEL_DIM)))
 	q = torch.matmul(x, q_weights.transpose(0, 1)) * scale
@@ -317,11 +317,6 @@ def run_attn(run_full_attention: bool) -> None:
 		attn_out, attn_l, attn_maxes, attn_maxes_i32 = attn(q_i8, k_i8, v_i8, sinks_k, sinks_v, attn_temperature)
 		attn_out_flat = attn_out.reshape(N_INPUTS, ATTN_WIDTH)
 		attn_out_i8 = quantize(attn_out_flat)
-		attn_y_pregate = (
-			torch.matmul(attn_out_i8, y_weights.transpose(0, 1))
-			* torch.rsqrt(torch.tensor(float(ATTN_WIDTH)))
-		)
-		attn_y = gated_residual(x, attn_y_pregate)
 
 	store_tensor(q, "q_f32.bin", expected_variance=1.0)
 	store_tensor(q_i8, "q_i8.bin")
@@ -344,16 +339,17 @@ def run_attn(run_full_attention: bool) -> None:
 		store_tensor(attn_out, "attn_out_f32.bin", expected_variance=1.0)
 		store_tensor(attn_out_i8, "attn_out_i8.bin")
 		store_tensor(attn_out_i8, "attn_out_i8.safetensors")
-		store_tensor(attn_y_pregate, "attn_y_pregate_f32.bin", expected_variance=1.0)
-		store_tensor(attn_y_pregate, "attn_y_pregate_i8.bin")
-		store_tensor(attn_y, "attn_y_f32.bin")
-		store_tensor(attn_y, "attn_y_i8.bin")
-		store_tensor(attn_y, "attn_y_i8.safetensors")
-		store_tensor(attn_y, "attn_y_f8.safetensors")
 	else:
 		store_cached_safetensors("attn_out_i8.bin", "attn_out_i8.safetensors", N_INPUTS, ATTN_WIDTH)
 		store_cached_safetensors("attn_l_f32.bin", "attn_l_f32.safetensors", N_LEARNED_HEADS, N_INPUTS)
-		store_cached_safetensors("attn_y_i8.bin", "attn_y_i8.safetensors", N_INPUTS, MODEL_DIM)
+		if not tensor_path("attn_out_i8.bin").exists():
+			return
+		attn_out_i8 = load_tensor("attn_out_i8.bin", N_INPUTS, ATTN_WIDTH)
+
+	attn_y = attn_y_projection(attn_out_i8, y_weights)
+	store_tensor(attn_y, "attn_y_f32.bin")
+	store_tensor(attn_y, "attn_y_i8.bin")
+	store_tensor(attn_y, "attn_y_i8.safetensors")
 
 #---------------------------------------------------------------------------------------------------
 
