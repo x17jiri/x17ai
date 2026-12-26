@@ -42,7 +42,7 @@ const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 102
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(mode) = args.next() {
-		let usage = "usage: x17ai [--model DIR [INPUT.safetensors]]";
+		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin]]";
 		let dir = args.next().ok_or(usage)?;
 		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_i8.safetensors"));
 		if mode != "--model" || args.next().is_some() {

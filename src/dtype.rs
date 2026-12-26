@@ -4,6 +4,7 @@ pub enum DType {
 	E4m3 = 0x30,
 	Int8 = 0x31,
 	Bf16 = 0x40,
+	UInt16 = 0x41,
 	F32 = 0x50,
 }
 
@@ -20,6 +21,10 @@ pub trait HasDType {
 #[derive(Clone, Copy, Debug)]
 pub struct UnsupportedDTypeError;
 
+impl HasDType for u16 {
+	const dtype: DType = DType::UInt16;
+}
+
 impl HasDType for f32 {
 	const dtype: DType = DType::F32;
 }
@@ -30,6 +35,7 @@ impl From<DType> for safetensors::tensor::Dtype {
 			DType::E4m3 => safetensors::tensor::Dtype::F8_E4M3,
 			DType::Int8 => safetensors::tensor::Dtype::I8,
 			DType::Bf16 => safetensors::tensor::Dtype::BF16,
+			DType::UInt16 => safetensors::tensor::Dtype::U16,
 			DType::F32 => safetensors::tensor::Dtype::F32,
 		}
 	}
@@ -43,6 +49,7 @@ impl TryFrom<safetensors::tensor::Dtype> for DType {
 			safetensors::tensor::Dtype::F8_E4M3 => Ok(Self::E4m3),
 			safetensors::tensor::Dtype::I8 => Ok(Self::Int8),
 			safetensors::tensor::Dtype::BF16 => Ok(Self::Bf16),
+			safetensors::tensor::Dtype::U16 => Ok(Self::UInt16),
 			safetensors::tensor::Dtype::F32 => Ok(Self::F32),
 			_ => Err(UnsupportedDTypeError),
 		}
@@ -55,6 +62,7 @@ impl std::fmt::Display for DType {
 			Self::E4m3 => write!(f, "e4m3"),
 			Self::Int8 => write!(f, "i8"),
 			Self::Bf16 => write!(f, "bf16"),
+			Self::UInt16 => write!(f, "u16"),
 			Self::F32 => write!(f, "f32"),
 		}
 	}

@@ -1,6 +1,7 @@
 //! Full AttnRes forward. Embeddings occupy history slot zero. Each projection
 //! writes the next slot, which becomes visible to the following AttnRes call.
 
+use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
@@ -9,7 +10,8 @@ use serde::Deserialize;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResForwardKernel};
-use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, PinnedCPUDevice};
+use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingKernel};
+use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
@@ -31,6 +33,8 @@ struct Config {
 	#[serde(rename = "pairs")]
 	pairs: usize,
 	model_dim: usize,
+	#[serde(default)] // Older models accept precomputed embeddings only.
+	vocab_size: usize,
 	f_width: usize,
 	head_dim: usize,
 	n_heads: usize,
@@ -111,6 +115,74 @@ impl Kernels {
 	}
 }
 
+enum StackInput {
+	Embedded(Tensor),
+	Tokens { host: Tensor, ids: Tensor, weights: Tensor, kernel: EmbeddingKernel },
+}
+
+impl StackInput {
+	fn load(
+		path: &Path,
+		dir: &Path,
+		config: &Config,
+		device: &Rc<CudaDevice>,
+		diag: &mut Diagnostics,
+	) -> Result<Self> {
+		let pinned = PinnedCPUDevice::new(device.clone());
+		if path.extension().is_none_or(|ext| ext != "bin") {
+			return Ok(Self::Embedded(Tensor::from_safetensors_file(path, pinned)?));
+		}
+		if !(1..=65536).contains(&config.vocab_size) {
+			return Err(invalid_data("token input requires VOCAB_SIZE in 1..=65536".into()).into());
+		}
+		// Read one sequence from the start of the little-endian u16 corpus.
+		const TOKENS: usize = 16384;
+		let mut bytes = vec![0; 2 * TOKENS];
+		std::fs::File::open(path)?.read_exact(&mut bytes)?;
+		for (i, pair) in bytes.chunks_exact(2).enumerate() {
+			let id = u16::from_le_bytes([pair[0], pair[1]]);
+			if usize::from(id) >= config.vocab_size {
+				return Err(invalid_data(format!(
+					"token ID {id} at position {i} is outside the vocabulary"
+				))
+				.into());
+			}
+		}
+		let view =
+			safetensors::tensor::TensorView::new(safetensors::Dtype::U16, vec![TOKENS], &bytes)?;
+		Ok(Self::Tokens {
+			host: Tensor::from_safetensors_view(&view, pinned)?,
+			ids: Tensor::new_empty(&[TOKENS], DType::UInt16, device.clone())?,
+			weights: load_tensor(
+				dir,
+				"embedding",
+				device,
+				[config.vocab_size, config.model_dim],
+				DType::Int8,
+			)?,
+			kernel: EmbeddingKernel::new(device.clone(), diag)
+				.map_err(|_| "failed to generate embedding kernel")?,
+		})
+	}
+
+	fn host(&self) -> &Tensor {
+		match self {
+			Self::Embedded(x) => x,
+			Self::Tokens { host, .. } => host,
+		}
+	}
+
+	fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, output: &'a Tensor) -> Result<Node> {
+		Ok(match self {
+			Self::Embedded(x) => graph.add_upload(x, output, &[])?,
+			Self::Tokens { host, ids, weights, kernel } => {
+				let upload = graph.add_upload(host, ids, &[])?;
+				graph.add_kernel(kernel, EmbeddingArgs { ids, weights, output }, &[upload])?
+			},
+		})
+	}
+}
+
 struct ForwardState {
 	history: Tensor,
 	history_slots: Vec<Tensor>,
@@ -124,19 +196,23 @@ struct ForwardState {
 }
 
 impl ForwardState {
-	fn new(device: &Rc<CudaDevice>, config: &Config, input: &Tensor) -> Result<Self> {
+	fn new(device: &Rc<CudaDevice>, config: &Config, input: &StackInput) -> Result<Self> {
 		let dim = config.model_dim;
 		let heads = config.learned_heads();
-		let tokens = input.size(0);
-		if input.dtype() != DType::Int8
-			|| input.shape() != [tokens, dim]
-			|| tokens == 0
-			|| !tokens.is_multiple_of(64)
+		let tokens = input.host().size(0);
+		if tokens == 0 || !tokens.is_multiple_of(64) {
+			return Err(invalid_data(format!(
+				"expected a positive multiple of 64 tokens, got {tokens}"
+			))
+			.into());
+		}
+		if let StackInput::Embedded(x) = input
+			&& (x.dtype() != DType::Int8 || x.shape() != [tokens, dim])
 		{
 			return Err(invalid_data(format!(
-				"expected INT8 input [tokens, {dim}] with tokens divisible by 64, got {:?} {}",
-				input.shape(),
-				input.dtype(),
+				"expected INT8 input [tokens, {dim}], got {:?} {}",
+				x.shape(),
+				x.dtype()
 			))
 			.into());
 		}
@@ -151,9 +227,15 @@ impl ForwardState {
 		let new_matrix =
 			|rows, cols, dtype| Tensor::new_empty(&[rows, cols], dtype, device.clone());
 
-		let mut cache = Vec::new();
-		for _ in 0..config.pairs {
+		let host_out = Tensor::new_empty(
+			&[config.pairs, tokens, ATTN_WIDTH],
+			DType::Int8,
+			PinnedCPUDevice::new(device.clone()),
+		)?;
+		let mut cache = Vec::with_capacity(config.pairs);
+		for i in 0..config.pairs {
 			cache.push(AttnCache {
+				host_out: host_out.select(i)?,
 				k_rrms: new_matrix(tokens, heads, DType::F32)?,
 				l: new_matrix(heads, tokens, DType::F32)?,
 			});
@@ -181,8 +263,9 @@ impl ForwardState {
 		device: &'a CudaDevice,
 		model: &'a Model,
 		kernels: &'a Kernels,
-		input: &'a Tensor,
+		input: &'a StackInput,
 		output: &'a Tensor,
+		download_attention: bool,
 	) -> Result<CudaGraphExec<'a>> {
 		let mut graph = CudaGraph::new(device)?;
 		let mix = |depth| {
@@ -199,13 +282,13 @@ impl ForwardState {
 			)
 		};
 
-		// Completing the newest history slot also releases the shared scratch
-		// and X buffers for reuse by the next layer.
-		let mut ready = graph.add_upload(input, &self.history_slots[0], &[])?;
+		// History and the shared attention output have distinct dependencies.
+		let mut previous_download = None;
+		let mut ready = input.add(&mut graph, &self.history_slots[0])?;
 		for (i, (attn, ffn)) in model.pairs.iter().enumerate() {
 			let depth = 2 * i + 1;
 			let x_attn = graph.add_kernel(&kernels.attnres, mix(depth), &[ready])?;
-			let attn_y = attn.add_forward(
+			let (attention, attn_y) = attn.add_forward(
 				&mut graph,
 				&kernels.attn,
 				&self.x,
@@ -213,7 +296,16 @@ impl ForwardState {
 				&self.cache[i],
 				&self.history_slots[depth],
 				&[x_attn],
+				previous_download,
 			)?;
+			if download_attention {
+				// This copy and the output projection can read scratch.out in parallel.
+				previous_download = Some(graph.add_download(
+					&self.attn_scratch.out,
+					&self.cache[i].host_out,
+					&[attention],
+				)?);
+			}
 			let x_ffn = graph.add_kernel(&kernels.attnres, mix(depth + 1), &[attn_y])?;
 			ready = ffn.add_forward(
 				&mut graph,
@@ -233,16 +325,24 @@ impl ForwardState {
 pub fn run(dir: &Path, input_path: &Path) -> Result<()> {
 	let device = CudaDevice::new(0)?;
 	let host = PinnedCPUDevice::new(device.clone());
-	let input = Tensor::from_safetensors_file(input_path, host.clone())?;
 	let model = Model::load(dir, &device)?;
+	let mut diag = Diagnostics::new();
+	let input = StackInput::load(input_path, dir, &model.config, &device, &mut diag);
+	print_diagnostics(&diag);
+	let input = input?;
 	let state = ForwardState::new(&device, &model.config, &input)?;
-	let output = Tensor::new_empty(input.shape(), input.dtype(), host)?;
-	println!("Loaded {} layers, input {:?}", model.config.layers, input.shape());
+	let output = Tensor::new_empty(state.history_slots[0].shape(), DType::Int8, host)?;
+	println!(
+		"Loaded {} layers, input {:?} {}",
+		model.config.layers,
+		input.host().shape(),
+		input.host().dtype()
+	);
 	let mut diag = Diagnostics::new();
 	let kernels = Kernels::new(&device, &model.config, &mut diag);
 	print_diagnostics(&diag);
 	let kernels = kernels?;
-	let exec = state.build_graph(&device, &model, &kernels, &input, &output)?;
+	let exec = state.build_graph(&device, &model, &kernels, &input, &output, true)?;
 	device.synchronize()?;
 	let start = Instant::now();
 	exec.launch()?;
@@ -251,6 +351,13 @@ pub fn run(dir: &Path, input_path: &Path) -> Result<()> {
 	output.save_safetensors_file(&path)?;
 	println!("Forward graph {ms:.3} ms including transfers, saved {}", path.display());
 	Ok(())
+}
+
+#[cfg(test)]
+fn codes(cpu: &Tensor) -> &[i8] {
+	assert!(cpu.is_on_cpu() && cpu.dtype() == DType::Int8);
+	// SAFETY: Each synchronized CPU allocation holds elems contiguous INT8 codes.
+	unsafe { std::slice::from_raw_parts(cpu.device_ptr().as_ptr::<i8>(), cpu.elems()) }
 }
 
 #[test]
@@ -263,20 +370,21 @@ fn stack_forward() -> Result<()> {
 	let host = PinnedCPUDevice::new(device.clone());
 	let input = Tensor::new_empty(&[tokens, dim], DType::Int8, host.clone())?;
 	let output = Tensor::new_empty(input.shape(), input.dtype(), host)?;
+	let input = StackInput::Embedded(input);
 	let state = ForwardState::new(&device, &model.config, &input)?;
 	assert!(state.history.select(state.history_slots.len()).is_err());
 	let kernels = Kernels::new(&device, &model.config, &mut Diagnostics::new())?;
 	{
-		let exec = state.build_graph(&device, &model, &kernels, &input, &output)?;
+		let exec = state.build_graph(&device, &model, &kernels, &input, &output, true)?;
 		let run = |value: i8| -> Result<()> {
-			let bytes = vec![value.cast_unsigned(); input.elems()];
+			let bytes = vec![value.cast_unsigned(); input.host().elems()];
 			let view = safetensors::tensor::TensorView::new(
 				safetensors::Dtype::I8,
-				input.shape().to_vec(),
+				input.host().shape().to_vec(),
 				&bytes,
 			)?;
 			let cpu = Tensor::from_safetensors_view(&view, x17ai::device::cpu::CPUDevice::new())?;
-			input.copy_from_cpu(&cpu)?;
+			input.host().copy_from_cpu(&cpu)?;
 			Ok(exec.launch()?)
 		};
 
@@ -291,7 +399,7 @@ fn stack_forward() -> Result<()> {
 
 	// Recompute the final projection with the GeGLU factors enabled.
 	let factors = Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?;
-	let y = Tensor::new_empty(input.shape(), DType::Int8, device.clone())?;
+	let y = Tensor::new_empty(output.shape(), DType::Int8, device.clone())?;
 	let (_, ffn) = model.pairs.last().unwrap();
 	let mut graph = CudaGraph::new(&device)?;
 	ffn.add_forward(
@@ -308,13 +416,8 @@ fn stack_forward() -> Result<()> {
 	let history = state.history.to_cpu()?;
 	let offsets = state.saved_m.to_cpu()?;
 	let last_x = state.x.to_cpu()?;
-	let y = y.to_cpu()?;
+	let recomputed = y.to_cpu()?;
 	device.synchronize()?;
-	fn codes(cpu: &Tensor) -> &[i8] {
-		assert!(cpu.is_on_cpu() && cpu.dtype() == DType::Int8);
-		// SAFETY: Each synchronized CPU allocation holds elems contiguous INT8 codes.
-		unsafe { std::slice::from_raw_parts(cpu.device_ptr().as_ptr::<i8>(), cpu.elems()) }
-	}
 	// SAFETY: saved_m contains one FP32 offset for each layer and token.
 	let offsets = unsafe {
 		std::slice::from_raw_parts(offsets.device_ptr().as_ptr::<f32>(), offsets.elems())
@@ -322,7 +425,20 @@ fn stack_forward() -> Result<()> {
 	let (prefix, last) = codes(&history).split_at(model.config.layers * tokens * dim);
 	assert!(prefix[..tokens * dim].iter().all(|&x| x == 8));
 	assert!(last == codes(&output));
-	assert!(last == codes(&y));
+	assert!(last == codes(&recomputed));
+
+	// Each host slot must still contain its own pre-projection attention output.
+	let y = Tensor::new_empty(output.shape(), DType::Int8, device.clone())?;
+	for (i, (attn, _)) in model.pairs.iter().enumerate() {
+		let mut graph = CudaGraph::new(&device)?;
+		let a = &state.attn_scratch.out;
+		let uploaded = graph.add_upload(&state.cache[i].host_out, a, &[])?;
+		let projected = attn.add_output_projection(&mut graph, &kernels.attn, a, &y, uploaded)?;
+		graph.add_download(&y, &output, &[projected])?;
+		graph.instantiate()?.launch()?;
+		let start = (2 * i + 1) * tokens * dim;
+		assert!(codes(&output) == &prefix[start..start + tokens * dim], "attention pair {i}");
+	}
 
 	// With zero queries, each input is the normalized sum of all earlier
 	// history slots. Check the first token at every depth without accumulating
@@ -341,5 +457,134 @@ fn stack_forward() -> Result<()> {
 			}
 		}
 	}
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA, nvcc, model and the full input fixture"]
+fn benchmark_attention_downloads() -> Result<()> {
+	let device = CudaDevice::new(0)?;
+	let host = PinnedCPUDevice::new(device.clone());
+	let input =
+		Tensor::from_safetensors_file(super::tensor_path("x_i8.safetensors"), host.clone())?;
+	let output = Tensor::new_empty(input.shape(), input.dtype(), host.clone())?;
+	let baseline = Tensor::new_empty(input.shape(), input.dtype(), host)?;
+	let model = Model::load(Path::new("model"), &device)?;
+	let input = StackInput::Embedded(input);
+	let state = ForwardState::new(&device, &model.config, &input)?;
+	let kernels = Kernels::new(&device, &model.config, &mut Diagnostics::new())?;
+	let graphs = [
+		state.build_graph(&device, &model, &kernels, &input, &baseline, false)?,
+		state.build_graph(&device, &model, &kernels, &input, &output, true)?,
+	];
+	let bytes: usize = state.cache.iter().map(|cache| cache.host_out.bytes()).sum();
+	println!("{} attention downloads, {} MiB total", state.cache.len(), bytes / (1 << 20));
+	// Alternate the order within each pair to balance clock and temperature drift.
+	let mut samples = [Vec::new(), Vec::new()];
+	const WARMUP: usize = 2;
+	const PAIRS: usize = 10;
+	for i in 0..WARMUP + PAIRS {
+		let mut ms = [0.0; 2];
+		for variant in [i % 2, 1 - i % 2] {
+			let start = Instant::now();
+			graphs[variant].launch()?;
+			ms[variant] = start.elapsed().as_secs_f64() * 1000.0;
+			if i >= WARMUP {
+				samples[variant].push(ms[variant]);
+			}
+		}
+		println!("pair {i}: baseline {:.3} ms, downloads {:.3} ms", ms[0], ms[1]);
+	}
+	let [before, after] = samples.map(|mut times| {
+		times.sort_by(f64::total_cmp);
+		(times[(PAIRS - 1) / 2] + times[PAIRS / 2]) / 2.0
+	});
+	println!("Median: {before:.3} -> {after:.3} ms ({:+.3}%)", 100.0 * (after / before - 1.0));
+	assert!(codes(&baseline) == codes(&output), "attention downloads changed the final output");
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA, nvcc, model/embedding.safetensors and data/train/0000.bin"]
+fn benchmark_embedding() -> Result<()> {
+	let device = CudaDevice::new(0)?;
+	let dir = Path::new("model");
+	let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+	let input = StackInput::load(
+		Path::new("data/train/0000.bin"),
+		dir,
+		&config,
+		&device,
+		&mut Diagnostics::new(),
+	)?;
+	let StackInput::Tokens { host, ids, weights, kernel } = input else { unreachable!() };
+	let dim = config.model_dim;
+	let output = Tensor::new_empty(&[ids.elems(), dim], DType::Int8, device.clone())?;
+	ids.copy_from_cpu(&host)?;
+	let args = EmbeddingArgs {
+		ids: &ids,
+		weights: &weights,
+		output: &output,
+	};
+	for _ in 0..10 {
+		kernel.launch(args)?;
+	}
+	let timer = x17ai::device::cuda::CudaTimer::new(&device)?;
+	timer.start()?;
+	for _ in 0..100 {
+		kernel.launch(args)?;
+	}
+	timer.stop()?;
+	device.synchronize()?;
+	let us = timer.elapsed_seconds()? * 1e6 / 100.0;
+	println!("Embedding lookup {:.2} us for {} tokens", us, ids.elems());
+
+	let actual = output.to_cpu()?;
+	let table = weights.to_cpu()?;
+	device.synchronize()?;
+	// SAFETY: host contains the complete aligned u16 sequence read by StackInput.
+	let tokens =
+		unsafe { std::slice::from_raw_parts(host.device_ptr().as_ptr::<u16>(), host.elems()) };
+	for (row, &id) in codes(&actual).chunks_exact(dim).zip(tokens) {
+		let start = usize::from(id) * dim;
+		assert!(row == &codes(&table)[start..start + dim], "embedding ID {id}");
+	}
+	Ok(())
+}
+
+#[test]
+#[ignore = "exports final AttnRes output for the vocabulary benchmark, requires CUDA and prepared data"]
+fn vocab_fixture() -> Result<()> {
+	let device = CudaDevice::new(0)?;
+	let dir = Path::new("model");
+	let model = Model::load(dir, &device)?;
+	let mut diag = Diagnostics::new();
+	let input =
+		StackInput::load(Path::new("data/train/0000.bin"), dir, &model.config, &device, &mut diag)?;
+	let state = ForwardState::new(&device, &model.config, &input)?;
+	let kernels = Kernels::new(&device, &model.config, &mut diag)?;
+	let output =
+		Tensor::new_empty(state.x.shape(), DType::Int8, PinnedCPUDevice::new(device.clone()))?;
+	state.build_graph(&device, &model, &kernels, &input, &output, false)?.launch()?;
+
+	// Simulate an additional, zero-initialized query without changing the model.
+	let depth = state.history_slots.len();
+	let query =
+		Tensor::new(&x17ai::literal::TensorLiteral1D::new(&[0.0_f32; 2048]), device.clone())?;
+	let offsets = Tensor::new_empty(state.rrms.shape(), DType::F32, device.clone())?;
+	kernels.attnres.launch(
+		AttnResArgs {
+			query: &query,
+			history: &state.history,
+			rrms: &state.rrms,
+			saved_m: &offsets,
+			depth,
+			output: &state.x,
+		},
+		L2_NORM_EPS as f32,
+	)?;
+	let x = state.x.to_cpu()?;
+	device.synchronize()?;
+	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;
 	Ok(())
 }

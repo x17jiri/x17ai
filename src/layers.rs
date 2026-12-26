@@ -54,6 +54,8 @@ pub struct FfnScratch {
 
 /// Retained per attention layer for the backward pass.
 pub struct AttnCache {
+	/// Pinned host copy of the INT8 attention result before projection.
+	pub host_out: Tensor,
 	pub k_rrms: Tensor,
 	pub l: Tensor,
 }
@@ -132,7 +134,8 @@ impl AttnLayer {
 		cache: &'a AttnCache,
 		y: &'a Tensor,
 		deps: &[Node],
-	) -> Result<Node> {
+		previous_download: Option<Node>,
+	) -> Result<(Node, Node)> {
 		let q = graph.add_kernel(
 			&kernels.q,
 			gemm::GemmArgs {
@@ -153,6 +156,8 @@ impl AttnLayer {
 			},
 			deps,
 		)?;
+		let mut wait_for = vec![q, kv];
+		wait_for.extend(previous_download);
 		let attention = graph.add_kernel(
 			&kernels.attention,
 			attn::AttnKernelArgs {
@@ -165,10 +170,23 @@ impl AttnLayer {
 				l: Some(&cache.l),
 				window_size: WINDOW_SIZE,
 			},
-			&[q, kv],
+			// Only attention overwrites scratch.out. Q and KV can start earlier.
+			&wait_for,
 		)?;
+		let projected = self.add_output_projection(graph, kernels, &scratch.out, y, attention)?;
+		Ok((attention, projected))
+	}
+
+	pub fn add_output_projection<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a AttnKernels,
+		out: &'a Tensor,
+		y: &'a Tensor,
+		attention: Node,
+	) -> Result<Node> {
 		let y_args = gemm::GemmArgs {
-			a: &scratch.out,
+			a: out,
 			b: &self.y,
 			c: y,
 			extra: gemm::NoExtraArgs::new(),

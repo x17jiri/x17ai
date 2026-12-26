@@ -1,3 +1,35 @@
+# Prepare training data
+
+Run `python3 prepare_data.py` with Python 3.11+, NumPy, PyArrow, requests
+and Hugging Face tokenizers. The script downloads about 332 MB and writes
+the finished dataset to a new `data/` directory. Use `--output` to choose
+a different destination or `--source-dir` to keep the downloads for reuse.
+It checks the input files against fixed SHA-256 digests.
+
+The source is Hugging Face's [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)
+`sample-10BT`, first 110 row groups of the first Parquet shard. See the
+dataset card for ODC-By 1.0 attribution and Common Crawl terms.
+The [SmolLM2-360M tokenizer](https://huggingface.co/HuggingFaceTB/SmolLM2-360M/blob/main/tokenizer.json)
+is distributed under Apache 2.0. We keep IDs 0 through 32,767 and the
+first 32,516 BPE merges in `data/tokenizer.json`.
+
+| File | Tokens | Bytes |
+|---|---:|---:|
+| `data/train/0000.bin` | 100,000,000 | 200,000,000 |
+| `data/validation/0000.bin` | 1,000,000 | 2,000,000 |
+
+Each file is a headerless stream of little-endian `u16` IDs. Every document
+ends with ID 0 (`<|endoftext|>`), included in the counts. Validation is
+filled first. Both splits share a filter for repeated URLs and identical
+text after whitespace normalization. Only complete documents that round-trip
+through the tokenizer and contain no special IDs are used. The tail of each
+split uses a subset of whole documents to hit its exact token count.
+`data/manifest.json` records sources, counts and checksums.
+
+For next-token training read 16,385 consecutive IDs within one split.
+Use the first 16,384 as inputs and the last 16,384 as targets, then
+advance by 16,384 IDs. The forward launcher currently consumes only the inputs.
+
 # Initialize the transformer stack
 
 Run `python init_model.py` from the repository root to create `model/`
@@ -11,6 +43,11 @@ one pair, so the 64-layer stack uses `layer_0` through `layer_31`.
 `model/config.json` records the dimensions, counts, scales and seed.
 Each file contains one tensor named after the file stem. The default
 layout follows the dimensions in `block.config.json`.
+
+`model/embedding.safetensors` holds the independent input embedding table
+of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB at INT8 ×8).
+It uses a standard normal initialization with seed + 1, leaving all layer
+weights reproducible. The vocabulary projection is still pending.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
 FP32 tensor of shape `[64, 2048]`. For `layer_N`, row `2*N` feeds attention
@@ -29,10 +66,18 @@ and row `2*N + 1` feeds the FFN.
 
 KV uses 60 learned K/V pairs followed by four V-only heads. FFN input
 weights interleave gate and linear rows. The stack weights are independent
-of the single-pair fixtures used by `cargo run` below. Embeddings and the
-language model head are outside this generator.
+of the single-pair fixtures used by `cargo run` below.
 
 # Run the stack
+
+Run `cargo run -- --model model data/train/0000.bin` to process the first
+16,384 token IDs in a corpus file. The launcher checks IDs against
+`VOCAB_SIZE`. The graph uploads 32 KiB of IDs and gathers the corresponding
+INT8 rows directly into history slot 0. If an invalid ID reaches the GPU
+during replay, a device assertion fails the launch at synchronization.
+Restart the process after a device assertion. Use
+`cargo test --bin x17ai benchmark_embedding -- --ignored --nocapture`
+to time the lookup alone and verify every output row against the table.
 
 Run `cargo run -- --model model` to feed `tmp/block_torch/x_i8.safetensors`
 through the full stack. To supply a different embedding matrix, use
@@ -42,17 +87,21 @@ positive multiple of 64 tokens forming one sequence.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 256 kernel nodes plus
-an input upload and an output download using pinned CPU buffers.
-The upload fills history slot 0. Each AttnRes node waits for the newest
+and builds one CUDA graph. The default stack has 256 kernel nodes
+(257 with token lookup), one
+input upload, 32 attention downloads and one final output download.
+Each AttnRes node waits for the newest
 history slot. Q and KV can run concurrently once their input is ready.
-Attention waits for both. The attention and FFN output projections write
+Attention waits for both projections and the preceding attention download
+before overwriting the shared buffer. Each download can overlap the output
+projection and subsequent work. The attention and FFN output projections write
 directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
 
 The forward pass reuses scratch buffers and retains history, AttnRes
 score multipliers and offsets, K reciprocal RMS and attention L on the GPU.
-GeGLU skips the backward factors. The timer measures one synchronized
-graph launch including both transfers. Kernel compilation, graph setup,
+The pre-projection INT8 attention outputs occupy 1 GiB of pinned host RAM
+at 16,384 tokens. GeGLU skips the backward factors. The timer measures one
+synchronized graph launch including all transfers. Kernel compilation, graph setup,
 weight loading and file I/O are outside the timer. The last FFN output goes to
 `tmp/block_rust/stack_y_i8.safetensors` as INT8 ×8.
 
@@ -60,8 +109,54 @@ With the initial zero queries, run
 `cargo test --bin x17ai stack_forward -- --ignored` to replay the same graph
 with changed and restored inputs. It also checks history, the first token's
 AttnRes offsets at every depth and the last FFN projection with and without
-saved GeGLU factors.
+saved GeGLU factors. It projects each downloaded attention output again
+and checks it against the corresponding history slot.
+
+Run `cargo test --bin x17ai benchmark_attention_downloads -- --ignored --nocapture`
+to compare synchronized graph times with and without the attention downloads
+on the full input. After two warm-up pairs the benchmark times ten pairs,
+alternating execution order, and checks that final output bytes match.
+
 Plain `cargo run` still runs the single-pair benchmark below.
+
+## Vocabulary forward and input gradient
+
+From the repository root, generate the input fixture with the 2,048-wide
+model and training data, then build and run the standalone CUDA benchmark.
+
+```bash
+cargo test --bin x17ai vocab_fixture -- --ignored
+/usr/local/cuda-12.6/bin/nvcc -arch=sm_86 -std=c++20 -O3 --use_fast_math \
+    -Xptxas=-v -shared -Xcompiler -fPIC bench_vocab.cu -o tmp/vocab.so
+python3 bench_vocab.py
+```
+
+The fixture runs the stack, applies one extra zero-query AttnRes over all
+65 history entries and saves the INT8 result to
+`tmp/block_rust/vocab_x_i8.safetensors`. The benchmark generates independent
+INT8 output weights with seed 44 and uses the next training token as the
+target. The model files stay unchanged.
+
+The [CUDA kernel](cuda/vocab_fwd_dx.cuh) launches 2,048 blocks for 16,384
+tokens. Each 128-thread block handles eight tokens and scans all 32,768
+vocabulary rows in 2,048 iterations. Four warps each keep 512 input and
+output channels. The block uses 66 KiB of dynamic shared memory. Two
+32 KiB buffers at byte offsets 0 and 32,768 let the block load the next
+16 weight rows while computing the current tile. The remaining 2 KiB
+hold partial scores for the four warps.
+
+As in attention, the softmax denominator uses unrounded FP32 exponentials.
+For the weighted sum the kernel rounds `255 * exp(score - running_max)`
+to U8 and reads the weight tile transposed. It skips the maximum reduction
+and accumulator rescaling when no lane sees a higher score. After the last
+tile, it reads the target row again to compute the target logit and subtract
+its contribution from dX. The kernel writes FP32 base-2 L, loss in nats
+and dX for summed cross-entropy. The output weight gradient requires a
+separate pass.
+
+The benchmark checks the outputs against PyTorch FP32 and checks dX against
+a PyTorch simulation of the U8 rounding. It reports the median of 20 CUDA
+event timings after two warm-ups. Only the vocabulary kernel is timed.
 
 ## Explicit CUDA graphs
 

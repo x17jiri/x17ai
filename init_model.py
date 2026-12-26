@@ -15,6 +15,16 @@ from block_utils import (
 )
 from new_block import quantize_i8_codes, rms_norm
 
+VOCAB_SIZE = 32768
+
+
+def init_embedding(directory: Path, seed: int) -> None:
+	# Separate RNG so adding the input table leaves the layer weights unchanged.
+	rng = torch.Generator(device="cpu").manual_seed(seed + 1)
+	weights = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
+	codes = quantize_i8_codes(weights).to(torch.int8)
+	save_file({"embedding": codes}, str(directory / "embedding.safetensors"))
+
 
 def init_pair(directory: Path, rng: torch.Generator) -> None:
 	def save(name: str, tensor: torch.Tensor) -> None:
@@ -54,6 +64,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 	pairs = layers // 2
 	config = {
 		"seed": seed, "layers": layers, "pairs": pairs,
+		"VOCAB_SIZE": VOCAB_SIZE,
 		"MODEL_DIM": MODEL_DIM, "F_WIDTH": F_WIDTH, "HEAD_DIM": HEAD_DIM,
 		"N_HEADS": N_HEADS, "N_POSITIONAL_HEADS": N_POSITIONAL_HEADS,
 		"FIXED_I8_SCALE": FIXED_I8_SCALE, "K_I8_SCALE": K_I8_SCALE,
@@ -63,6 +74,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 	# Publish only a complete model. Each tensor can be freed after writing.
 	with TemporaryDirectory(dir=output.parent) as tmp:
 		root = Path(tmp)
+		init_embedding(root, seed)
 		# Each pair uses row 2*i for attention and row 2*i+1 for FFN.
 		(root / "attnres").mkdir()
 		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)

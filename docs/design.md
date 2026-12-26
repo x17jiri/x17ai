@@ -119,7 +119,7 @@ produces `MODEL_DIM` channels. Append each result to the history
 before computing the next layer's input.
 
 ```text
-History starts with the embedding
+Token IDs (u16) → embedding lookup → history[0] (INT8 ×8)
   │
   ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
   │    → Q/KV projections → attention → output projection
@@ -140,11 +140,22 @@ and layer inputs are project choices. Validate their scales across depth.
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
 Row `depth - 1` selects the receiving layer's query for forward and replay.
 
-The graph uploads the input into history slot 0. Each output projection
+The [embedding kernel](../cuda/embedding_fwd_i8.cu) copies the row for
+each token ID from a separate input table into history slot 0. A block
+of 128 threads copies 2,048 bytes with one 16-byte load and store per
+thread. Wider rows use additional blocks. The first AttnRes call handles
+normalization. Precomputed embeddings can also be uploaded directly into
+slot 0 for comparison.
+
+Each output projection
 precedes the next AttnRes node, so the history prefix is complete before
 the next layer reuses X and scratch space. Q and KV share an input and
 write separate buffers. They can overlap, and attention waits for both.
-The graph downloads the final FFN output to a pinned host tensor.
+Each attention kernel feeds both its output projection and a download of
+the pre-projection INT8 result A to pinned host RAM. The next attention
+kernel waits for this download before overwriting A. The projection, FFN
+and next Q and KV projections can overlap the transfer. Graph completion
+waits for all downloads, including the final FFN output.
 
 ### Single-query forward
 
@@ -204,14 +215,17 @@ one workspace across layers for the normalized input and branch tensors.
 |---|---|---|
 | AttnRes | Cache newest history RRMS and save the folded offset | Replay X from both caches |
 | KV projection | Write KV and keep K normalization multipliers | Reconstruct KV |
-| Attention | Write A and keep softmax log-sums | Reconstruct A |
+| Attention | Download A to pinned RAM and keep softmax log-sums on GPU | Restore A from RAM or recompute it |
 | FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
 | Ungated output projection | Append Y to history | Skip this projection |
 
-Pass `None` for the GeGLU factors on the initial pass.
+At 16,384 tokens and width 2,048, each A occupies 32 MiB. The 32 attention
+layers share one GPU buffer and use 1 GiB total on the host. Restoring A
+for backward is pending. Pass `None` for the GeGLU factors on the initial pass.
 
 During backward, replay AttnRes on the original history prefix and rerun
-just the active branch up to A or F. The linear output projection backward
+just the active branch up to A or F, skipping attention if A is restored.
+The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. Accumulated gradients for earlier history entries
