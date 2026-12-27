@@ -5,6 +5,7 @@ pub enum DType {
 	Int8 = 0x31,
 	Bf16 = 0x40,
 	UInt16 = 0x41,
+	Int16 = 0x42,
 	F32 = 0x50,
 }
 
@@ -36,6 +37,7 @@ impl From<DType> for safetensors::tensor::Dtype {
 			DType::Int8 => safetensors::tensor::Dtype::I8,
 			DType::Bf16 => safetensors::tensor::Dtype::BF16,
 			DType::UInt16 => safetensors::tensor::Dtype::U16,
+			DType::Int16 => safetensors::tensor::Dtype::I16,
 			DType::F32 => safetensors::tensor::Dtype::F32,
 		}
 	}
@@ -50,6 +52,7 @@ impl TryFrom<safetensors::tensor::Dtype> for DType {
 			safetensors::tensor::Dtype::I8 => Ok(Self::Int8),
 			safetensors::tensor::Dtype::BF16 => Ok(Self::Bf16),
 			safetensors::tensor::Dtype::U16 => Ok(Self::UInt16),
+			safetensors::tensor::Dtype::I16 => Ok(Self::Int16),
 			safetensors::tensor::Dtype::F32 => Ok(Self::F32),
 			_ => Err(UnsupportedDTypeError),
 		}
@@ -63,6 +66,7 @@ impl std::fmt::Display for DType {
 			Self::Int8 => write!(f, "i8"),
 			Self::Bf16 => write!(f, "bf16"),
 			Self::UInt16 => write!(f, "u16"),
+			Self::Int16 => write!(f, "i16"),
 			Self::F32 => write!(f, "f32"),
 		}
 	}

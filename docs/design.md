@@ -139,6 +139,17 @@ and layer inputs are project choices. Validate their scales across depth.
 
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
 Row `depth - 1` selects the receiving layer's query for forward and replay.
+The last row mixes the embedding and all 64 layer outputs for the
+[vocabulary head](../src/vocab.rs). This final mixture reuses the X
+workspace and needs no additional history slot.
+
+```text
+History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
+  X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
+    └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (FP8 E4M3)
+         └─ optional backward_lion using X_vocab, W_vocab, targets and L
+              → overwrite W_vocab, INT16 remainder and BF16 momentum
+```
 
 The [embedding kernel](../cuda/embedding_fwd_i8.cu) copies the row for
 each token ID from a separate input table into history slot 0. A block
@@ -208,7 +219,7 @@ by their sum when needed.
 Keep the embedding and layer outputs in INT8 history, plus their per-token
 FP32 score multipliers. At 16,384 tokens and width 2,048, 64 layers plus the
 embedding take 2,080 MiB of codes and about 4 MiB of source statistics.
-The 64 receiving layers use another 4 MiB for their folded offsets. Reuse
+The 65 queries use another 4 MiB for their folded offsets. Reuse
 one workspace across layers for the normalized input and branch tensors.
 
 | Forward kernel | Initial pass | Recompute before backward |

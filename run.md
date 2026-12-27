@@ -28,7 +28,7 @@ split uses a subset of whole documents to hit its exact token count.
 
 For next-token training read 16,385 consecutive IDs within one split.
 Use the first 16,384 as inputs and the last 16,384 as targets, then
-advance by 16,384 IDs. The forward launcher currently consumes only the inputs.
+advance by 16,384 IDs. The stack launcher processes the first such sequence.
 
 # Initialize the transformer stack
 
@@ -47,12 +47,18 @@ layout follows the dimensions in `block.config.json`.
 `model/embedding.safetensors` holds the independent input embedding table
 of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB at INT8 ×8).
 It uses a standard normal initialization with seed + 1, leaving all layer
-weights reproducible. The [standalone vocabulary benchmark](#vocabulary-forward-and-gradients)
-generates its own output weights. The Rust graph still ends at the stack output.
+weights reproducible. The independent output projection uses seed + 2.
+Under `model/vocab/`, the files `weights.safetensors` (INT8 ×8),
+`remainder.safetensors` (INT16) and `momentum.safetensors` (zero BF16)
+each have shape `[32768, 2048]`. The last two are loaded for Lion only.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
-FP32 tensor of shape `[64, 2048]`. For `layer_N`, row `2*N` feeds attention
-and row `2*N + 1` feeds the FFN.
+FP32 tensor of shape `[65, 2048]`. For `layer_N`, row `2*N` feeds attention
+and row `2*N + 1` feeds the FFN. Row 64 feeds the vocabulary projection.
+To extend an older stack with an embedding table, run
+`python3 init_model.py --add-vocab`. This appends one zero query, preserves
+all existing query rows and creates `model/vocab/`. A stack without that
+directory still runs through the last FFN.
 
 | File under `layer_N/` | Shape | Storage |
 |---|---|---|
@@ -72,25 +78,40 @@ of the single-pair fixtures used by `cargo run` below.
 # Run the stack
 
 Run `cargo run -- --model model data/train/0000.bin` to process the first
-16,384 token IDs in a corpus file. The launcher checks IDs against
-`VOCAB_SIZE`. The graph uploads 32 KiB of IDs and gathers the corresponding
+16,385 token IDs in a corpus file. The launcher checks all IDs against
+`VOCAB_SIZE`. The graph uploads 32 KiB each of input IDs and shifted
+target IDs and gathers the corresponding input
 INT8 rows directly into history slot 0. If an invalid ID reaches the GPU
 during replay, a device assertion fails the launch at synchronization.
 Restart the process after a device assertion. Use
 `cargo test --bin x17ai benchmark_embedding -- --ignored --nocapture`
 to time the lookup alone and verify every output row against the table.
 
+The [vocabulary head](src/vocab.rs) consumes the final AttnRes mixture of
+all 65 history entries. The graph keeps FP32 log-sum-exp and normalized
+FP8 dX on the GPU and downloads 64 KiB of FP32 cross-entropy values.
+The launcher prints their mean in nats and writes
+`tmp/block_rust/vocab_loss_f32.safetensors`.
+
+Append `--lion` to the token command to run one fused vocabulary weight
+update after dX, using the benchmark settings (learning rate 0.0001,
+β₁ 0.9, β₂ 0.99, decay 0.1). Loss is measured before the update.
+The stack remains frozen. Updated weights and optimizer state live only
+in the graph's GPU buffers and are discarded when the process exits.
+
 Run `cargo run -- --model model` to feed `tmp/block_torch/x_i8.safetensors`
 through the full stack. To supply a different embedding matrix, use
 `cargo run -- --model model path/to/input.safetensors`. The input file
 must contain one INT8 ×8 matrix of shape `[tokens, MODEL_DIM]`, with a
-positive multiple of 64 tokens forming one sequence.
+positive multiple of 64 tokens forming one sequence. Without next-token
+targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 256 kernel nodes
-(257 with token lookup), one
-input upload, 32 attention downloads and one final output download.
+and builds one CUDA graph. The default stack has 256 kernel nodes,
+32 attention downloads and one final FFN download. The corpus path
+adds token lookup, final AttnRes, vocabulary forward + dX, a loss
+download and optionally one Lion kernel.
 Each AttnRes node waits for the newest
 history slot. Q and KV can run concurrently once their input is ready.
 Attention waits for both projections and the preceding attention download
@@ -132,11 +153,12 @@ cargo test --bin x17ai vocab_fixture -- --ignored
 python3 bench_vocab.py
 ```
 
-The fixture runs the stack, applies one extra zero-query AttnRes over all
-65 history entries and saves the INT8 result to
-`tmp/block_rust/vocab_x_i8.safetensors`. The benchmark generates independent
-INT8 output weights with seed 44 and uses the next training token as the
-target. The model files stay unchanged.
+The fixture runs the graph twice on the same tokens, checks that the
+in-memory Lion step changes the next loss, and exports the initial loss
+and the final AttnRes input to the vocabulary projection
+(`tmp/block_rust/vocab_x_i8.safetensors`). The benchmark loads the same
+model weights and compares every loss against the Rust graph. The model
+files stay unchanged.
 
 The [CUDA kernel](cuda/vocab_fwd_dx.cuh) launches 2,048 blocks for 16,384
 tokens. Each 128-thread block handles eight tokens and scans all 32,768

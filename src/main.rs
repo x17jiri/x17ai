@@ -28,6 +28,7 @@ use x17ai::util::InvSqrt;
 
 mod layers;
 mod stack;
+mod vocab;
 
 const HEAD_DIM: usize = 32;
 const N_HEADS: usize = 64;
@@ -42,13 +43,18 @@ const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 102
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(mode) = args.next() {
-		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin]]";
+		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin [--lion]]]";
 		let dir = args.next().ok_or(usage)?;
 		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_i8.safetensors"));
+		let lion = match args.next() {
+			None => false,
+			Some(flag) if flag == "--lion" => true,
+			_ => return Err(usage.into()),
+		};
 		if mode != "--model" || args.next().is_some() {
 			return Err(usage.into());
 		}
-		return stack::run(Path::new(&dir), &input);
+		return stack::run(Path::new(&dir), &input, lion);
 	}
 	let device = CudaDevice::new(0)?;
 

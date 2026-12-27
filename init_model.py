@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from block_utils import (
 	ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
@@ -24,6 +24,41 @@ def init_embedding(directory: Path, seed: int) -> None:
 	weights = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
 	codes = quantize_i8_codes(weights).to(torch.int8)
 	save_file({"embedding": codes}, str(directory / "embedding.safetensors"))
+
+
+def init_vocab(directory: Path, seed: int) -> None:
+	directory.mkdir()
+	rng = torch.Generator(device="cpu").manual_seed(seed + 2)
+	# Round the master once, then split at the same half-step as Lion.
+	unit = 1 << 16
+	values = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
+	master = values.mul_(FIXED_I8_SCALE).clamp_(-127, 127).mul_(unit).round_().int()
+	codes = (master + unit // 2) >> 16
+	remainder = (master - codes * unit).short()
+	save_file({"weights": codes.to(torch.int8)}, str(directory / "weights.safetensors"))
+	save_file({"remainder": remainder}, str(directory / "remainder.safetensors"))
+	momentum = torch.zeros_like(codes, dtype=torch.bfloat16)
+	save_file({"momentum": momentum}, str(directory / "momentum.safetensors"))
+
+
+def add_vocab(output: Path) -> None:
+	"""Extend a stack initialized before the vocabulary projection was added."""
+	config = json.loads((output / "config.json").read_text())
+	if config["MODEL_DIM"] != MODEL_DIM or config["VOCAB_SIZE"] != VOCAB_SIZE or config["FIXED_I8_SCALE"] != FIXED_I8_SCALE:
+		raise ValueError("model dimensions or weight scale differ from the current configuration")
+	if (output / "vocab").exists():
+		raise FileExistsError(f"{output}/vocab already exists")
+	path = output / "attnres/attnres_q.safetensors"
+	queries = load_file(str(path))["attnres_q"]
+	if queries.shape != (config["layers"], MODEL_DIM) or queries.dtype != torch.float32:
+		raise ValueError("expected one FP32 query per existing stack layer")
+	with TemporaryDirectory(dir=output) as tmp:
+		root = Path(tmp)
+		init_vocab(root / "vocab", config["seed"])
+		queries = torch.cat((queries, queries.new_zeros(1, MODEL_DIM)))
+		save_file({"attnres_q": queries}, str(root / path.name))
+		(root / path.name).replace(path)
+		(root / "vocab").rename(output / "vocab")
 
 
 def init_pair(directory: Path, rng: torch.Generator) -> None:
@@ -75,9 +110,10 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 	with TemporaryDirectory(dir=output.parent) as tmp:
 		root = Path(tmp)
 		init_embedding(root, seed)
+		init_vocab(root / "vocab", seed)
 		# Each pair uses row 2*i for attention and row 2*i+1 for FFN.
 		(root / "attnres").mkdir()
-		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)
+		queries = torch.zeros(layers + 1, MODEL_DIM, dtype=torch.float32)
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		for i in range(pairs):
 			init_pair(root / f"layer_{i}", rng)
@@ -90,8 +126,13 @@ if __name__ == "__main__":
 	parser.add_argument("--output", type=Path, default=ROOT / "model")
 	parser.add_argument("--layers", type=int, default=64, help="Attention and FFN each count as one layer")
 	parser.add_argument("--seed", type=int, default=42)
+	parser.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
+		if args.add_vocab:
+			add_vocab(args.output)
+			print(f"Added vocabulary head and final query to {args.output}")
+			raise SystemExit(0)
 		init_model(args.output, args.layers, args.seed)
 	except (ValueError, FileExistsError) as error:
 		parser.error(str(error))

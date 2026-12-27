@@ -191,12 +191,11 @@ def main():
 	x, = load_file(ROOT / "tmp/block_rust/vocab_x_i8.safetensors", device=device).values()
 	n, d = x.shape
 	assert x.dtype == torch.int8 and x.is_contiguous() and d == 2048 and n % 16 == 0
-	rng = torch.Generator(device=device).manual_seed(44)
-	# Preserve the initialization within each INT8 bin for the first Lion step.
-	raw = torch.randn(32768, d, generator=rng, device=device).mul_(SCALE).clamp_(-127, 127)
-	weights = raw.round().to(torch.int8)
-	remainder = raw.sub_(weights).mul_(65536).round_().clamp_(-32768, 32767).to(torch.int16)
-	del raw
+	def parameter(name):
+		return load_file(ROOT / f"model/vocab/{name}.safetensors", device=device)[name]
+
+	weights = parameter("weights")
+	assert weights.shape == (32768, d) and weights.dtype == torch.int8
 	data = np.fromfile(ROOT / "data/train/0000.bin", dtype="<u2", count=n+1)
 	ids = torch.tensor(data[1:], device=device)
 	targets = ids.long()
@@ -224,6 +223,9 @@ def main():
 
 	run()
 	run_dw()
+	rust_loss, = load_file(ROOT / "tmp/block_rust/vocab_loss_f32.safetensors", device=device).values()
+	torch.testing.assert_close(loss, rust_loss, rtol=0, atol=3e-6)
+	print(f"Rust graph mean loss {rust_loss.mean().item():.6f} nats")
 	check_outputs(x, weights, targets, lse, loss, dx, dw)
 
 	ops = 4*n*d*len(weights)
@@ -231,7 +233,10 @@ def main():
 	benchmark("dW", run_dw, ops)
 
 	# Every update changes the weights used to compute L on the next step.
-	momentum = torch.zeros_like(weights, dtype=torch.bfloat16)
+	remainder = parameter("remainder")
+	momentum = parameter("momentum")
+	assert remainder.shape == weights.shape and remainder.dtype == torch.int16
+	assert momentum.shape == weights.shape and momentum.dtype == torch.bfloat16
 	params = (1e-4, 0.9, 0.99, 0.1)
 	for _ in range(3):
 		run()

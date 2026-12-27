@@ -40,7 +40,8 @@ split on both axes and apply the projection scale. See the
 
 ## Vocabulary input gradient
 
-The standalone [vocabulary kernel](../cuda/vocab_fwd_dx.cuh) computes
+The [Rust graph](../src/vocab.rs) launches the [vocabulary kernel](../cuda/vocab_fwd_dx.cuh)
+after the final AttnRes. The kernel computes
 `g = (P @ W - W[target]) / sqrt(D)` with running-maximum U8 rounding
 for the weighted sum. Before storing FP8 E4M3, it normalizes each token
 independently across all 2,048 channels in FP32.
@@ -64,7 +65,7 @@ Lion's sign update can change when these sums change direction.
 
 ## Vocabulary weight gradient
 
-The standalone [dW kernel](../cuda/vocab_dw.cuh) uses the same INT8 inputs
+The [dW kernel](../cuda/vocab_dw.cuh) uses the same INT8 inputs
 and output weights as [forward + dX](../cuda/vocab_fwd_dx.cuh). It reads
 the saved FP32 base-2 log-sum-exp `L` and the target IDs. For decoded
 operands and summed cross-entropy, the reference equations are
@@ -133,8 +134,8 @@ heads. `attn_l[head, token]` stores the online softmax log-sum and
 accumulator to the normalized K code.
 
 The older root-level `ffn_d_*.cu`, `attn_d_q.cuh` and `attn_d_kv.cuh`
-are separate experiments outside this runner. Only the standalone vocabulary
-head has an optimizer. For each remaining projection, finish computing the
+are separate experiments outside this runner. Only the vocabulary head has
+an optimizer, enabled with `--lion`. For each remaining projection, finish computing the
 activation gradient with the old weights before overwriting them.
 
 ### Attention backward precision

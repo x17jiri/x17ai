@@ -77,7 +77,7 @@ namespace vocab {
 
 	// Run after forward_dx. Each block has exclusive ownership of its eight
 	// rows and each lane still has the old codes it used to compute dW.
-	X17_KERNEL(THREADS) void backward_lion(
+	extern "C" X17_KERNEL(THREADS) void backward_lion(
 		usize tokens, i8 *x, i8 *weights, const u16 *targets, const f32 *lse,
 		i16 *remainder, bf16 *momentum, Lion lion
 	) {

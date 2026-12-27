@@ -21,6 +21,7 @@ pub mod gemm;
 pub mod gemm_templates;
 pub mod graph;
 pub mod residual;
+pub mod vocab;
 mod kernel_build;
 mod tensor_check;
 

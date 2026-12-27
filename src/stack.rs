@@ -18,6 +18,7 @@ use x17ai::tensor::Tensor;
 use super::layers::{
 	AttnCache, AttnKernels, AttnLayer, AttnScratch, FfnKernels, FfnLayer, FfnScratch, load_tensor,
 };
+use super::vocab::VocabHead;
 use super::{
 	ATTN_WIDTH, F_WIDTH, FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS, N_HEADS, invalid_data,
 	output_path, print_diagnostics,
@@ -82,7 +83,7 @@ impl Model {
 			&dir.join("attnres"),
 			"attnres_q",
 			device,
-			[config.layers, dim],
+			[config.layers + usize::from(dir.join("vocab").is_dir()), dim],
 			DType::F32,
 		)?;
 		let mut pairs = Vec::new();
@@ -117,7 +118,13 @@ impl Kernels {
 
 enum StackInput {
 	Embedded(Tensor),
-	Tokens { host: Tensor, ids: Tensor, weights: Tensor, kernel: EmbeddingKernel },
+	Tokens {
+		host: Tensor,
+		ids: Tensor,
+		weights: Tensor,
+		kernel: EmbeddingKernel,
+		head: Option<Box<VocabHead>>,
+	},
 }
 
 impl StackInput {
@@ -126,10 +133,17 @@ impl StackInput {
 		dir: &Path,
 		config: &Config,
 		device: &Rc<CudaDevice>,
+		lion: bool,
 		diag: &mut Diagnostics,
 	) -> Result<Self> {
 		let pinned = PinnedCPUDevice::new(device.clone());
-		if path.extension().is_none_or(|ext| ext != "bin") {
+		let tokens = path.extension().is_some_and(|ext| ext == "bin");
+		let vocab = dir.join("vocab");
+		let with_head = tokens && vocab.is_dir();
+		if lion && !with_head {
+			return Err(invalid_data("--lion requires a .bin corpus and model/vocab".into()).into());
+		}
+		if !tokens {
 			return Ok(Self::Embedded(Tensor::from_safetensors_file(path, pinned)?));
 		}
 		if !(1..=65536).contains(&config.vocab_size) {
@@ -137,7 +151,7 @@ impl StackInput {
 		}
 		// Read one sequence from the start of the little-endian u16 corpus.
 		const TOKENS: usize = 16384;
-		let mut bytes = vec![0; 2 * TOKENS];
+		let mut bytes = vec![0; 2 * (TOKENS + usize::from(with_head))];
 		std::fs::File::open(path)?.read_exact(&mut bytes)?;
 		for (i, pair) in bytes.chunks_exact(2).enumerate() {
 			let id = u16::from_le_bytes([pair[0], pair[1]]);
@@ -148,10 +162,25 @@ impl StackInput {
 				.into());
 			}
 		}
-		let view =
-			safetensors::tensor::TensorView::new(safetensors::Dtype::U16, vec![TOKENS], &bytes)?;
+		let sequence = |data: &[u8]| -> Result<Tensor> {
+			let view =
+				safetensors::tensor::TensorView::new(safetensors::Dtype::U16, vec![TOKENS], data)?;
+			Ok(Tensor::from_safetensors_view(&view, pinned.clone())?)
+		};
+		let head = if with_head {
+			use x17ai::device::cuda::vocab::{DIM, VOCAB};
+			if config.vocab_size != VOCAB || config.model_dim != DIM {
+				return Err(
+					invalid_data(format!("vocabulary kernel requires [{VOCAB}, {DIM}]")).into()
+				);
+			}
+			Some(Box::new(VocabHead::load(&vocab, device, sequence(&bytes[2..])?, lion, diag)?))
+		} else {
+			None
+		};
 		Ok(Self::Tokens {
-			host: Tensor::from_safetensors_view(&view, pinned)?,
+			head,
+			host: sequence(&bytes[..2 * TOKENS])?,
 			ids: Tensor::new_empty(&[TOKENS], DType::UInt16, device.clone())?,
 			weights: load_tensor(
 				dir,
@@ -165,6 +194,13 @@ impl StackInput {
 		})
 	}
 
+	fn head(&self) -> Option<&VocabHead> {
+		match self {
+			Self::Embedded(_) => None,
+			Self::Tokens { head, .. } => head.as_deref(),
+		}
+	}
+
 	fn host(&self) -> &Tensor {
 		match self {
 			Self::Embedded(x) => x,
@@ -175,7 +211,7 @@ impl StackInput {
 	fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, output: &'a Tensor) -> Result<Node> {
 		Ok(match self {
 			Self::Embedded(x) => graph.add_upload(x, output, &[])?,
-			Self::Tokens { host, ids, weights, kernel } => {
+			Self::Tokens { host, ids, weights, kernel, .. } => {
 				let upload = graph.add_upload(host, ids, &[])?;
 				graph.add_kernel(kernel, EmbeddingArgs { ids, weights, output }, &[upload])?
 			},
@@ -245,7 +281,7 @@ impl ForwardState {
 			history_slots,
 			cache,
 			rrms: new_matrix(count, tokens, DType::F32)?,
-			saved_m: new_matrix(config.layers, tokens, DType::F32)?,
+			saved_m: new_matrix(count, tokens, DType::F32)?,
 			x: new_matrix(tokens, dim, DType::Int8)?,
 			attn_scratch: AttnScratch {
 				q: new_matrix(tokens, heads * HEAD_DIM, DType::Int8)?,
@@ -318,16 +354,21 @@ impl ForwardState {
 			)?;
 		}
 		graph.add_download(&self.history_slots[model.config.layers], output, &[ready])?;
+		if let Some(head) = input.head() {
+			let final_x =
+				graph.add_kernel(&kernels.attnres, mix(self.history_slots.len()), &[ready])?;
+			head.add(&mut graph, &self.x, final_x)?;
+		}
 		Ok(graph.instantiate()?)
 	}
 }
 
-pub fn run(dir: &Path, input_path: &Path) -> Result<()> {
+pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 	let device = CudaDevice::new(0)?;
 	let host = PinnedCPUDevice::new(device.clone());
 	let model = Model::load(dir, &device)?;
 	let mut diag = Diagnostics::new();
-	let input = StackInput::load(input_path, dir, &model.config, &device, &mut diag);
+	let input = StackInput::load(input_path, dir, &model.config, &device, lion, &mut diag);
 	print_diagnostics(&diag);
 	let input = input?;
 	let state = ForwardState::new(&device, &model.config, &input)?;
@@ -349,7 +390,23 @@ pub fn run(dir: &Path, input_path: &Path) -> Result<()> {
 	let ms = start.elapsed().as_secs_f64() * 1000.0;
 	let path = output_path("stack_y_i8.safetensors");
 	output.save_safetensors_file(&path)?;
-	println!("Forward graph {ms:.3} ms including transfers, saved {}", path.display());
+	println!("Stack graph {ms:.3} ms including transfers, saved {}", path.display());
+	if let Some(head) = input.head() {
+		let loss = head.mean_loss();
+		if !loss.is_finite() {
+			return Err(invalid_data(format!("non-finite vocabulary loss {loss}")).into());
+		}
+		head.host_loss.save_safetensors_file(output_path("vocab_loss_f32.safetensors"))?;
+		println!(
+			"Mean next-token cross-entropy {loss:.6} nats over {} tokens",
+			head.host_loss.elems()
+		);
+		if lion {
+			println!(
+				"Applied one vocabulary Lion step in memory. Reported loss precedes the update."
+			);
+		}
+	}
 	Ok(())
 }
 
@@ -515,9 +572,10 @@ fn benchmark_embedding() -> Result<()> {
 		dir,
 		&config,
 		&device,
+		false,
 		&mut Diagnostics::new(),
 	)?;
-	let StackInput::Tokens { host, ids, weights, kernel } = input else { unreachable!() };
+	let StackInput::Tokens { host, ids, weights, kernel, .. } = input else { unreachable!() };
 	let dim = config.model_dim;
 	let output = Tensor::new_empty(&[ids.elems(), dim], DType::Int8, device.clone())?;
 	ids.copy_from_cpu(&host)?;
@@ -559,30 +617,32 @@ fn vocab_fixture() -> Result<()> {
 	let dir = Path::new("model");
 	let model = Model::load(dir, &device)?;
 	let mut diag = Diagnostics::new();
-	let input =
-		StackInput::load(Path::new("data/train/0000.bin"), dir, &model.config, &device, &mut diag)?;
+	let input = StackInput::load(
+		Path::new("data/train/0000.bin"),
+		dir,
+		&model.config,
+		&device,
+		true,
+		&mut diag,
+	)?;
 	let state = ForwardState::new(&device, &model.config, &input)?;
 	let kernels = Kernels::new(&device, &model.config, &mut diag)?;
 	let output =
 		Tensor::new_empty(state.x.shape(), DType::Int8, PinnedCPUDevice::new(device.clone()))?;
-	state.build_graph(&device, &model, &kernels, &input, &output, false)?.launch()?;
+	let exec = state.build_graph(&device, &model, &kernels, &input, &output, false)?;
+	exec.launch()?;
 
-	// Simulate an additional, zero-initialized query without changing the model.
-	let depth = state.history_slots.len();
-	let query =
-		Tensor::new(&x17ai::literal::TensorLiteral1D::new(&[0.0_f32; 2048]), device.clone())?;
-	let offsets = Tensor::new_empty(state.rrms.shape(), DType::F32, device.clone())?;
-	kernels.attnres.launch(
-		AttnResArgs {
-			query: &query,
-			history: &state.history,
-			rrms: &state.rrms,
-			saved_m: &offsets,
-			depth,
-			output: &state.x,
-		},
-		L2_NORM_EPS as f32,
-	)?;
+	let head = input.head().expect("run init_model.py --add-vocab for a legacy model");
+	let loss = head.mean_loss();
+	assert!(loss.is_finite() && loss > 0.0);
+	println!("Mean loss {loss:.6} nats");
+	head.host_loss.save_safetensors_file(output_path("vocab_loss_f32.safetensors"))?;
+	// Replaying must consume the updated codes and refresh L. The stack is frozen.
+	exec.launch()?;
+	let next_loss = head.mean_loss();
+	println!("Mean loss after the vocabulary step {next_loss:.6} nats");
+	assert!(next_loss.is_finite() && next_loss != loss);
+	drop(exec);
 	let x = state.x.to_cpu()?;
 	device.synchronize()?;
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;

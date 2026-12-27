@@ -59,7 +59,7 @@ namespace vocab {
 	}
 
 	// Write FP32 base-2 log-sum-exp and loss in nats, plus per-token RMS-normalized FP8 dX.
-	X17_KERNEL(THREADS) void forward_dx(
+	extern "C" X17_KERNEL(THREADS) void forward_dx(
 		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, b8::E4m3 *dx
 	) {
 		Accumulator o = {};
