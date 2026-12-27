@@ -47,7 +47,8 @@ layout follows the dimensions in `block.config.json`.
 `model/embedding.safetensors` holds the independent input embedding table
 of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB at INT8 ×8).
 It uses a standard normal initialization with seed + 1, leaving all layer
-weights reproducible. The vocabulary projection is still pending.
+weights reproducible. The [standalone vocabulary benchmark](#vocabulary-forward-and-gradients)
+generates its own output weights. The Rust graph still ends at the stack output.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
 FP32 tensor of shape `[64, 2048]`. For `layer_N`, row `2*N` feeds attention
@@ -119,7 +120,7 @@ alternating execution order, and checks that final output bytes match.
 
 Plain `cargo run` still runs the single-pair benchmark below.
 
-## Vocabulary forward and input gradient
+## Vocabulary forward and gradients
 
 From the repository root, generate the input fixture with the 2,048-wide
 model and training data, then build and run the standalone CUDA benchmark.
@@ -150,13 +151,28 @@ For the weighted sum the kernel rounds `255 * exp(score - running_max)`
 to U8 and reads the weight tile transposed. It skips the maximum reduction
 and accumulator rescaling when no lane sees a higher score. After the last
 tile, it reads the target row again to compute the target logit and subtract
-its contribution from dX. The kernel writes FP32 base-2 L, loss in nats
-and dX for summed cross-entropy. The output weight gradient requires a
-separate pass.
+its contribution from dX. The kernel writes FP32 base-2 L and loss in nats.
+It normalizes dX across the 2,048 channels of each token in FP32 and
+stores it as FP8 E4M3 without retaining the original magnitude. See the
+[convergence note](docs/backward.md#vocabulary-input-gradient).
 
-The benchmark checks the outputs against PyTorch FP32 and checks dX against
-a PyTorch simulation of the U8 rounding. It reports the median of 20 CUDA
-event timings after two warm-ups. Only the vocabulary kernel is timed.
+The [weight gradient kernel](cuda/vocab_dw.cuh) uses the same double buffering
+with X and W exchanged. Its 4,096 blocks each handle eight vocabulary rows
+and scan tokens in groups of 16. The token count must be a multiple of 16.
+The kernel reads saved L, subtracts the target from each reconstructed
+probability and [quantizes the result to signed INT8](docs/backward.md#vocabulary-weight-gradient)
+for the second MMA. The reference path writes FP32 dW. The
+[fused Lion path](docs/backward.md#fused-lion-update) updates INT8 weights,
+INT16 remainders and BF16 momentum in place without storing dW.
+
+The benchmark checks normalized dX and summed-loss dW against FP32 PyTorch
+autograd and separate simulations of the kernel rounding. It also checks
+zero gradients, saturated probabilities, repeated targets and vocabulary
+rows absent from the targets. It compares three consecutive Lion steps
+against PyTorch using the reference dW and temporary weights. It reports
+separate median times for forward + dX, dW and dW + Lion over 20 CUDA event
+timings after two warm-ups. Each fused timing excludes the forward pass
+needed to refresh L after the previous update.
 
 ## Explicit CUDA graphs
 
