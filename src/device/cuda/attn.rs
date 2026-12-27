@@ -34,6 +34,7 @@ struct AttnCommonTemplate {
 	o_stride: usize,
 	qk_scale: f64,
 	out_scale: f64,
+	rms_eps: f64,
 }
 
 #[derive(Template)]
@@ -57,8 +58,10 @@ pub struct AttnKernelConfig {
 	pub o_stride: usize,
 	/// Product of the Q and K fixed-point scales, including sink keys.
 	pub qk_scale: f64,
-	/// Applied during softmax normalization before rounding the output to INT8.
+	/// INT8 scale shared by learned outputs and positional V codes.
 	pub out_scale: f64,
+	/// Epsilon for per-head output RMSNorm.
+	pub rms_eps: f64,
 }
 
 impl AttnKernelConfig {
@@ -98,9 +101,14 @@ impl AttnKernelConfig {
 			diag.add_error("attention kernel config requires a finite positive qk_scale".to_owned());
 			return Err(KernelGeneratorError);
 		}
-		if !self.out_scale.is_finite() {
+		if !self.out_scale.is_finite() || self.out_scale <= 0.0 {
 			cold_path();
-			diag.add_error("attention kernel config requires a finite out_scale".to_owned());
+			diag.add_error("attention kernel config requires a finite positive out_scale".to_owned());
+			return Err(KernelGeneratorError);
+		}
+		if !self.rms_eps.is_finite() || self.rms_eps <= 0.0 {
+			cold_path();
+			diag.add_error("attention kernel config requires a finite positive rms_eps".to_owned());
 			return Err(KernelGeneratorError);
 		}
 		if self.dtype != DType::Int8 {
@@ -298,6 +306,7 @@ impl AttnKernel {
 			o_stride: config.o_stride,
 			qk_scale: config.qk_scale,
 			out_scale: config.out_scale,
+			rms_eps: config.rms_eps,
 		};
 		kernel_build::write_generated_file(
 			common_path,
@@ -326,16 +335,16 @@ impl AttnKernel {
 //--------------------------------------------------------------------------------------------------
 
 pub struct AttnKernelArgs<'a> {
-	/// Shape: `[seq_len, HEAD_DIM * N_HEADS]`.
+	/// Shape: `[seq_len, HEAD_DIM * learned_heads]`.
 	pub q: &'a Tensor,
 
-	/// Shape: `[seq_len, 2 * HEAD_DIM * N_HEADS]`.
+	/// Shape: `[seq_len, HEAD_DIM * (learned_heads + N_HEADS)]`.
 	pub kv: &'a Tensor,
 
-	/// Shape: `[N_HEADS, HEAD_DIM]`.
+	/// Per-head RMS-normalized keys, quantized at ×16. Shape: `[learned_heads, HEAD_DIM]`.
 	pub sink_k: &'a Tensor,
 
-	/// Shape: `[N_HEADS, HEAD_DIM]`.
+	/// Per-head RMS-normalized values, quantized at ×8. Shape: `[N_HEADS, HEAD_DIM]`.
 	pub sink_v: &'a Tensor,
 
 	/// Shape: `[N_HEADS, 1]`.
@@ -344,9 +353,9 @@ pub struct AttnKernelArgs<'a> {
 	/// Shape: `[seq_len, HEAD_DIM * N_HEADS]`.
 	pub out: &'a Tensor,
 
-	/// LogSumExp for the backward pass
-	/// Shape: `[N_HEADS, seq_len]`.
-	pub l: Option<&'a Tensor>,
+	/// Base-2 maximum minus log2(output RRMS) for backward.
+	/// Shape: `[learned_heads, seq_len]`.
+	pub saved_m: Option<&'a Tensor>,
 
 	pub window_size: usize,
 }
@@ -405,7 +414,7 @@ impl AttnKernelLauncher {
 			sink_v,
 			attn_temperature,
 			out,
-			l,
+			saved_m,
 			window_size,
 		} = args;
 
@@ -434,9 +443,9 @@ impl AttnKernelLauncher {
 			"attention", "out", out, [Some(seq_len), Some(config.o_stride)],
 			&self.device, config.dtype
 		)?;
-		if let Some(l) = l {
+		if let Some(saved_m) = saved_m {
 			tensor_check::matrix_shape(
-				"attention", "l", l, [Some(config.learned_heads), Some(seq_len)],
+				"attention", "saved_m", saved_m, [Some(config.learned_heads), Some(seq_len)],
 				&self.device, DType::F32
 			)?;
 		}
@@ -465,8 +474,8 @@ impl AttnKernelLauncher {
 			attn_temperature.device_ptr().as_ptr::<c_void>()
 		};
 		let mut out_ptr = unsafe { out.device_ptr().as_ptr::<c_void>() };
-		let mut l_ptr = match l {
-			Some(l) => unsafe { l.device_ptr().as_ptr::<c_void>() },
+		let mut m_ptr = match saved_m {
+			Some(saved_m) => unsafe { saved_m.device_ptr().as_ptr::<c_void>() },
 			None => std::ptr::null_mut::<c_void>(),
 		};
 		let mut window_size_arg = window_size;
@@ -479,7 +488,7 @@ impl AttnKernelLauncher {
 			(&raw mut sink_v_ptr).cast::<c_void>(),
 			(&raw mut attn_temperature_ptr).cast::<c_void>(),
 			(&raw mut out_ptr).cast::<c_void>(),
-			(&raw mut l_ptr).cast::<c_void>(),
+			(&raw mut m_ptr).cast::<c_void>(),
 			(&raw mut window_size_arg).cast::<c_void>(),
 		];
 		unsafe {

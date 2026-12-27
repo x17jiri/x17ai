@@ -15,3 +15,18 @@ void replay(
 ) {
 	attnres::replay<{{model_dim}}>(query, history, rrms, saved_m, depth, output);
 }
+
+#include "../../../cuda/attnres_bwd_f8.cuh"
+
+extern "C" X17_KERNEL(attnres::BLOCK)
+void backward(
+	const f32 *queries, i8 *history, f32 *rrms, const f32 *saved_m,
+	usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
+) {
+	attnres::backward<{{model_dim}}>(queries, history, rrms, saved_m, tokens, count, i, grad, partials);
+}
+
+extern "C" X17_KERNEL(attnres::BLOCK)
+void reduce_query(const f32 *partials, usize rows, f32 *dq) {
+	attnres::reduce_query<{{model_dim}}>(partials, rows, dq);
+}

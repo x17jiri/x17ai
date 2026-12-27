@@ -37,7 +37,7 @@ def create_inputs() -> None:
 	x = new_randn(N_INPUTS, MODEL_DIM, generator=generator)
 
 	sinks_k, _ = rms_norm(new_randn(N_HEADS, HEAD_DIM, generator=generator))
-	sinks_v = new_randn(N_HEADS, HEAD_DIM, generator=generator)
+	sinks_v, _ = rms_norm(new_randn(N_HEADS, HEAD_DIM, generator=generator))
 
 	attn_temperature = new_ones(N_HEADS, 1)
 
@@ -205,42 +205,41 @@ def attn_one_head(
 
 	k = torch.cat((sink_k.unsqueeze(0), k), dim=0)
 	v = torch.cat((sink_v.unsqueeze(0), v), dim=0)
-	q_i32 = quantize_i8_codes(q)
-	k_i32 = quantize_i8_codes(k, K_I8_SCALE)
-	bare_scores_i32 = torch.matmul(q_i32, k_i32.transpose(0, 1))
+	temperature = torch.log(ssmax_n(seq_len, WINDOW_SIZE)) * temperature_scale / math.sqrt(QK_DIM)
+	# Bound the reference workspace and visit only the causal prefix.
+	outputs, offsets, maxima, bare_maxima = [], [], [], []
+	for start in range(0, seq_len, 256):
+		end = min(start + 256, seq_len)
+		rows = torch.arange(start, end)[:, None]
+		cols = torch.arange(end)
+		mask = cols >= rows
+		if WINDOW_SIZE:
+			mask |= cols < rows - WINDOW_SIZE
+		# Column zero is the sink. Q and K are already decoded fixed-point values.
+		s = q[start:end] @ k[:end+1].T
+		bare = s[:, 1:].masked_fill(mask, -torch.inf).amax(1)
+		bare = torch.maximum(bare, s[:, 0])
+		bare_maxima.append((bare * (FIXED_I8_SCALE * K_I8_SCALE)).int())
+		s *= temperature[start:end]
+		s[:, 1:].masked_fill_(mask, -torch.inf)
 
-	S = q @ k.transpose(0, 1)
+		# Each real-token tile rounds against the maximum seen through that
+		# tile. Rescale its rounded weights to the final maximum for one matmul.
+		real = s[:, 1:]
+		if end % 16:
+			real = torch.nn.functional.pad(real, (0, 16 - end % 16), value=-torch.inf)
+		tiles = real.unflatten(1, (-1, 16))
+		running = torch.maximum(tiles.amax(2).cummax(1).values, s[:, :1])
+		maximum = running[:, -1:]
+		p = quantize_prob_u8((tiles - running[:, :, None]).exp())
+		p *= (running - maximum).exp()[:, :, None]
+		a = p.flatten(1)[:, :end] @ v[1:end+1] + (s[:, :1] - maximum).exp() * v[:1]
+		o, rrms = rms_norm(a)
+		outputs.append(o)
+		maxima.append(maximum.squeeze(1) * math.log2(math.e))
+		offsets.append(maxima[-1] - rrms.squeeze(1).log2())
 
-	BASE_TEMPERATURE = math.sqrt(1.0 / QK_DIM)
-	temperature = BASE_TEMPERATURE * torch.log(ssmax_n(seq_len, WINDOW_SIZE)) * temperature_scale
-
-	real_mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=0)
-	if WINDOW_SIZE > 0:
-		real_mask = real_mask | torch.tril(
-			torch.ones(seq_len, seq_len, dtype=torch.bool),
-			diagonal = -(WINDOW_SIZE + 1),
-		)
-	mask = torch.zeros(seq_len, seq_len + 1, dtype=torch.bool)
-	mask[:, 1:] = real_mask
-	bare_scores_i32 = bare_scores_i32.masked_fill(mask, torch.iinfo(torch.int32).min)
-	bare_max = bare_scores_i32.amax(dim=1)
-	S = S.masked_fill(mask, float("-inf"))
-
-	S *= temperature
-	max = S.amax(dim=1, keepdim=True)
-	S -= max
-	P = torch.exp(S)
-	sum = P.sum(dim=1, keepdim=True)
-	LOG2_E = 1.0 / math.log(2.0)
-	l = (torch.log(sum) + max).squeeze(1) * LOG2_E + math.log2(PROB_SCALE)
-
-	# CUDA rounds only real-token weights for P @ V. The sink and denominator stay unrounded.
-	P = torch.cat((P[:, :1], quantize_prob_u8(P[:, 1:])), dim=1)
-
-	o = P @ v
-	o *= V_SCALE_FIX / sum
-
-	return o, l, max.squeeze(1) * LOG2_E, bare_max
+	return torch.cat(outputs), torch.cat(offsets), torch.cat(maxima), torch.cat(bare_maxima)
 
 def positional_values(v: torch.Tensor, sinks_v: torch.Tensor) -> torch.Tensor:
 	"""Copy V at each head's lag, falling back to that head's sink before row zero."""
@@ -274,10 +273,10 @@ def attn(
 	if v.shape[1] > n_heads:
 		fixed = positional_values(v[:, n_heads:], sinks_v[n_heads:])
 		out = torch.cat((out, fixed), dim=1)
-	l_values = torch.stack([head_l for _, head_l, _, _ in head_results], dim=1)
+	offsets = torch.stack([head_m for _, head_m, _, _ in head_results], dim=1)
 	max_values = torch.stack([head_max for _, _, head_max, _ in head_results], dim=1)
 	bare_max_values = torch.stack([head_max_i32 for _, _, _, head_max_i32 in head_results], dim=1)
-	return out, l_values, max_values, bare_max_values
+	return out, offsets, max_values, bare_max_values
 
 def pack_kv(k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 	pairs = torch.stack((k, v[:, :k.shape[1]]), dim=2)
@@ -302,29 +301,36 @@ def run_attn(run_full_attention: bool) -> None:
 	q = q.reshape(N_INPUTS, N_LEARNED_HEADS, HEAD_DIM)
 
 	pairs = kv[:, :2*Q_WIDTH].reshape(N_INPUTS, N_LEARNED_HEADS, 2, HEAD_DIM)
-	k, k_rrms = rms_norm(pairs[:, :, 0])
-	# CUDA stores the multiplier from the raw INT32 accumulator to the K code.
+	# The writer adds epsilon to the sum of squares of raw INT32 dots.
+	# These dots have already been decoded by FIXED_I8_SCALE² in PyTorch.
+	projection_eps = L2_NORM_EPS / (HEAD_DIM * FIXED_I8_SCALE ** 4)
+	k, k_rrms = rms_norm(pairs[:, :, 0], projection_eps)
+	# Cache the multipliers from raw INT32 dots to normalized INT8 codes.
 	k_rrms *= K_I8_SCALE / (FIXED_I8_SCALE ** 2)
 	fixed_v = kv[:, 2*Q_WIDTH:].reshape(N_INPUTS, N_POSITIONAL_HEADS, HEAD_DIM)
-	v = torch.cat((pairs[:, :, 1], fixed_v), dim=1) * scale
+	fixed_v, v_rrms = rms_norm(fixed_v, projection_eps)
+	v_rrms *= ATTN_OUT_I8_SCALE / (FIXED_I8_SCALE ** 2)
+	kv_rrms = torch.cat((k_rrms, v_rrms), dim=1)
+	v = torch.cat((pairs[:, :, 1] * scale, fixed_v), dim=1)
 	del pairs, fixed_v, kv
 
 	q_i8 = quantize(q)
 	k_i8 = quantize(k, K_I8_SCALE)
-	v_i8 = quantize(v)
+	v_i8 = torch.cat((quantize(v[:, :N_LEARNED_HEADS]),
+		quantize(v[:, N_LEARNED_HEADS:], ATTN_OUT_I8_SCALE)), dim=1)
 
 	if run_full_attention:
-		attn_out, attn_l, attn_maxes, attn_maxes_i32 = attn(q_i8, k_i8, v_i8, sinks_k, sinks_v, attn_temperature)
+		attn_out, attn_m, attn_maxes, attn_maxes_i32 = attn(q_i8, k_i8, v_i8, sinks_k, sinks_v, attn_temperature)
 		attn_out_flat = attn_out.reshape(N_INPUTS, ATTN_WIDTH)
-		attn_out_i8 = quantize(attn_out_flat)
+		attn_out_i8 = quantize(attn_out_flat, ATTN_OUT_I8_SCALE)
 
 	store_tensor(q, "q_f32.bin", expected_variance=1.0)
 	store_tensor(q_i8, "q_i8.bin")
 	store_tensor(q_i8, "q_i8.safetensors")
 	store_tensor(k, "k_f32.bin", expected_variance=1.0)
 	store_tensor(k_i8, "k_i8.bin")
-	store_tensor(k_rrms.squeeze(-1), "k_rrms_f32.bin")
-	store_tensor(k_rrms.squeeze(-1), "k_rrms_f32.safetensors")
+	store_tensor(kv_rrms.squeeze(-1), "kv_rrms_f32.bin")
+	store_tensor(kv_rrms.squeeze(-1), "kv_rrms_f32.safetensors")
 	store_tensor(v, "v_f32.bin", expected_variance=1.0)
 	store_tensor(v_i8, "v_i8.bin")
 	store_tensor(pack_kv(k, v), "kv_f32.bin", expected_variance=1.0)
@@ -334,14 +340,14 @@ def run_attn(run_full_attention: bool) -> None:
 	if run_full_attention:
 		store_tensor(attn_maxes.transpose(0, 1), "attn_maxes_f32.bin")
 		store_i32_tensor(attn_maxes_i32.transpose(0, 1), "attn_maxes_i32.bin")
-		store_tensor(attn_l.transpose(0, 1), "attn_l_f32.bin")
-		store_tensor(attn_l.transpose(0, 1), "attn_l_f32.safetensors")
+		store_tensor(attn_m.transpose(0, 1), "attn_m_f32.bin")
+		store_tensor(attn_m.transpose(0, 1), "attn_m_f32.safetensors")
 		store_tensor(attn_out, "attn_out_f32.bin", expected_variance=1.0)
 		store_tensor(attn_out_i8, "attn_out_i8.bin")
 		store_tensor(attn_out_i8, "attn_out_i8.safetensors")
 	else:
 		store_cached_safetensors("attn_out_i8.bin", "attn_out_i8.safetensors", N_INPUTS, ATTN_WIDTH)
-		store_cached_safetensors("attn_l_f32.bin", "attn_l_f32.safetensors", N_LEARNED_HEADS, N_INPUTS)
+		store_cached_safetensors("attn_m_f32.bin", "attn_m_f32.safetensors", N_LEARNED_HEADS, N_INPUTS)
 		if not tensor_path("attn_out_i8.bin").exists():
 			return
 		attn_out_i8 = load_tensor("attn_out_i8.bin", N_INPUTS, ATTN_WIDTH)

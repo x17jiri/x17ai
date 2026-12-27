@@ -15,7 +15,7 @@ void kernel(
 	FixedI8 const *sink_v,
 	f32 const *attn_temperature,
 	FixedI8 *out,
-	f32 *l,
+	f32 *saved_m,
 	usize window_size
 ) {
 	Kernel attn_forward;
@@ -27,7 +27,7 @@ void kernel(
 		sink_v,
 		attn_temperature,
 		out,
-		l,
+		saved_m,
 		window_size
 	);
 }

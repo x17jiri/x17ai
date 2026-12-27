@@ -66,11 +66,17 @@ directory still runs through the last FFN.
 | `attn/kv.safetensors` | [3968, 2048] | INT8 ×8 |
 | `attn/y.safetensors` | [2048, 2048] | INT8 ×8 |
 | `attn/sinks_k.safetensors` | [60, 32] | INT8 ×16, normalized per head |
-| `attn/sinks_v.safetensors` | [64, 32] | INT8 ×8 |
+| `attn/sinks_v.safetensors` | [64, 32] | INT8 ×8 learned, ×16 positional, normalized per head |
 | `attn/temperature.safetensors` | [64, 1] | FP32, 1.0 for learned heads and 0.0 for positional heads |
 | `ffn/f.safetensors` | [4096, 2048] | INT8 ×8 |
 | `ffn/y.safetensors` | [2048, 2048] | INT8 ×8 |
 
+Attention assumes both sink tables were normalized before quantization.
+Positional V and its fallback sinks use `ATTN_OUT_I8_SCALE` (16) because
+the kernel copies their codes directly into A. For older models with ×8
+positional sinks, regenerate those rows from the normalized floating-point
+values and record the new scale in `model/config.json`. Regenerate the
+standalone fixtures with `python new_block.py --create-inputs` as well.
 KV uses 60 learned K/V pairs followed by four V-only heads. FFN input
 weights interleave gate and linear rows. The stack weights are independent
 of the single-pair fixtures used by `cargo run` below.
@@ -96,7 +102,9 @@ The launcher prints their mean in nats and writes
 Append `--lion` to the token command to run one fused vocabulary weight
 update after dX, using the benchmark settings (learning rate 0.0001,
 β₁ 0.9, β₂ 0.99, decay 0.1). Loss is measured before the update.
-The stack remains frozen. Updated weights and optimizer state live only
+The same flag runs [AttnRes backward](docs/backward.md#full-attnres-backward)
+through the final query, reusing the vocabulary dX buffer for the last
+FFN dY. The stack weights remain frozen. Updated weights and optimizer state live only
 in the graph's GPU buffers and are discarded when the process exits.
 
 Run `cargo run -- --model model` to feed `tmp/block_torch/x_i8.safetensors`
@@ -111,7 +119,7 @@ each pair. The [stack launcher](src/stack.rs) loads the query matrix once
 and builds one CUDA graph. The default stack has 256 kernel nodes,
 32 attention downloads and one final FFN download. The corpus path
 adds token lookup, final AttnRes, vocabulary forward + dX, a loss
-download and optionally one Lion kernel.
+download and optionally one Lion kernel and two AttnRes backward kernels.
 Each AttnRes node waits for the newest
 history slot. Q and KV can run concurrently once their input is ready.
 Attention waits for both projections and the preceding attention download
@@ -120,7 +128,8 @@ projection and subsequent work. The attention and FFN output projections write
 directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
 
 The forward pass reuses scratch buffers and retains history, AttnRes
-score multipliers and offsets, K reciprocal RMS and attention L on the GPU.
+score multipliers and offsets, KV normalization multipliers and folded
+attention offsets on the GPU.
 The pre-projection INT8 attention outputs occupy 1 GiB of pinned host RAM
 at 16,384 tokens. GeGLU skips the backward factors. The timer measures one
 synchronized graph launch including all transfers. Kernel compilation, graph setup,
@@ -269,7 +278,10 @@ allow one code of rounding difference.
 
 # Attn i8
 
-Regenerate fixtures with the old gated projections or 60-entry temperatures.
+Regenerate old fixtures once without `--skip-attn` for per-head RMSNorm.
+The saved statistics now include `kv_rrms_f32` of shape `[16384, 64]`
+and `attn_m_f32` of shape `[60, 16384]`. Each learned head saves the
+base-2 maximum minus log2 of its output RMS multiplier.
 The test uses random temperatures for learned heads and zeros for positional heads.
 Both output matrices now have MODEL_DIM rows, and FFN backward reads
 `ffn_d_y_f8.safetensors`. If the attention inputs and configuration are
@@ -288,8 +300,8 @@ cargo run
 ```
 
 `expected.txt` covers the default configuration. For other head counts,
-`python verify_positional_heads.py` checks the packed V suffix, lagged copies
-and sink fallback independently of the default numerical report.
+`python verify_positional_heads.py` checks per-head normalization, the packed V
+suffix, lagged copies and sink fallback independently of the default numerical report.
 
 ## Attn - QKV Fwd
 

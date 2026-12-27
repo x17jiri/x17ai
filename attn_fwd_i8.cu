@@ -7,6 +7,27 @@
 
 using namespace config;
 
+constexpr usize HEADS_PER_KERNEL = 4;
+constexpr usize SCORE_DUMP_HEAD = 22;
+constexpr usize PACKED_DIM = N_HEADS * HEAD_DIM;
+constexpr usize KV_PACKED_DIM = KV_WIDTH;
+
+static_assert(MODEL_DIM == N_HEADS * HEAD_DIM);
+
+// A named type keeps the small floating-point epsilon out of the CUDA kernel symbol.
+struct AF : AttnForward<
+	N_HEADS,
+	HEADS_PER_KERNEL,
+	HEAD_DIM,
+	Q_WIDTH,
+	KV_PACKED_DIM,
+	PACKED_DIM,
+	b8::FIXED_I8_SCALE * K_I8_SCALE,
+	ATTN_OUT_I8_SCALE,
+	f32(L2_NORM_EPS),
+	N_LEARNED_HEADS
+> {};
+
 int main(int argc, char *argv[]) {
 	HarnessCliOptions cli;
 	if (!parse_harness_cli_args(argc, argv, true, cli)) {
@@ -15,25 +36,6 @@ int main(int argc, char *argv[]) {
 	if (cli.use_torch_maxes) {
 		printf("Using torch attention maxes\n");
 	}
-
-	constexpr usize HEADS_PER_KERNEL = 4;
-	constexpr usize SCORE_DUMP_HEAD = 22;
-	constexpr usize PACKED_DIM = N_HEADS * HEAD_DIM;
-	constexpr usize KV_PACKED_DIM = KV_WIDTH;
-
-	static_assert(MODEL_DIM == N_HEADS * HEAD_DIM);
-
-	using AF = AttnForward<
-		N_HEADS,
-		HEADS_PER_KERNEL,
-		HEAD_DIM,
-		Q_WIDTH,
-		KV_PACKED_DIM,
-		PACKED_DIM,
-		b8::FIXED_I8_SCALE * K_I8_SCALE,
-		V_SCALE_FIX,
-		N_LEARNED_HEADS
-	>;
 
 	if (seq_len % AF::Q_PER_BLOCK != 0) {
 		printf("Expected seq_len %% %u == 0\n", AF::Q_PER_BLOCK);
@@ -81,7 +83,7 @@ int main(int argc, char *argv[]) {
 
 	std::vector<b8::FixedI8> h_out_i8(seq_len * PACKED_DIM);
 	std::vector<bf16> h_out(h_out_i8.size());
-	std::vector<f32> h_L(N_LEARNED_HEADS * seq_len);
+	std::vector<f32> h_m(N_LEARNED_HEADS * seq_len);
 
 	b8::FixedI8 *d_Q = nullptr;
 	b8::FixedI8 *d_KV = nullptr;
@@ -90,7 +92,7 @@ int main(int argc, char *argv[]) {
 	f32 *d_attn_temperature = nullptr;
 	i32 *d_maxes = nullptr;
 	b8::FixedI8 *d_out = nullptr;
-	f32 *d_L = nullptr;
+	f32 *d_m = nullptr;
 
 	cudaMalloc(&d_Q, h_Q.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_KV, h_KV.size() * sizeof(b8::FixedI8));
@@ -101,7 +103,7 @@ int main(int argc, char *argv[]) {
 		cudaMalloc(&d_maxes, h_maxes.size() * sizeof(i32));
 	}
 	cudaMalloc(&d_out, h_out_i8.size() * sizeof(b8::FixedI8));
-	cudaMalloc(&d_L, h_L.size() * sizeof(f32));
+	cudaMalloc(&d_m, h_m.size() * sizeof(f32));
 
 	cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_KV, h_KV.data(), h_KV.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
@@ -128,7 +130,7 @@ int main(int argc, char *argv[]) {
 				d_sink_v,
 				d_attn_temperature,
 				d_out,
-				d_L,
+				d_m,
 				WINDOW_SIZE
 			);
 	}
@@ -157,7 +159,7 @@ int main(int argc, char *argv[]) {
 				d_sink_v,
 				d_attn_temperature,
 				d_out,
-				d_L,
+				d_m,
 				WINDOW_SIZE
 			);
 		cudaEventRecord(ends[i]);
@@ -185,16 +187,16 @@ int main(int argc, char *argv[]) {
 	printf("TFLOPS: %.2f\n", tflops);
 
 	cudaMemcpy(h_out_i8.data(), d_out, h_out_i8.size() * sizeof(b8::FixedI8), cudaMemcpyDeviceToHost);
-	cudaMemcpy(h_L.data(), d_L, h_L.size() * sizeof(f32), cudaMemcpyDeviceToHost);
+	cudaMemcpy(h_m.data(), d_m, h_m.size() * sizeof(f32), cudaMemcpyDeviceToHost);
 
 	for (usize i = 0; i < h_out_i8.size(); ++i) {
-		h_out[i] = bf16(f32(h_out_i8[i]) / f32(b8::FIXED_I8_SCALE));
+		h_out[i] = bf16(f32(h_out_i8[i]) / f32(ATTN_OUT_I8_SCALE));
 	}
 
 	std::filesystem::create_directories("tmp/block_cuda");
 	store_i8_tensor("tmp/block_cuda/attn_out_i8.bin", h_out_i8, seq_len, PACKED_DIM);
 	store_tensor("tmp/block_cuda/attn_out.bin", h_out, seq_len, PACKED_DIM);
-	store_f32_tensor("tmp/block_cuda/attn_L_f32.bin", h_L, N_LEARNED_HEADS, seq_len);
+	store_f32_tensor("tmp/block_cuda/attn_m_f32.bin", h_m, N_LEARNED_HEADS, seq_len);
 	printf("Wrote raw score dump for head %u\n", SCORE_DUMP_HEAD);
 
 	printf("Used SMEM per kernel: %u\n", AF::SMEM_BYTES);
@@ -206,6 +208,6 @@ int main(int argc, char *argv[]) {
 	cudaFree(d_attn_temperature);
 	cudaFree(d_maxes);
 	cudaFree(d_out);
-	cudaFree(d_L);
+	cudaFree(d_m);
 	return 0;
 }

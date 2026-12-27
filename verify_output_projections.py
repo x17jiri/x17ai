@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from block_utils import ATTN_WIDTH, F8_DTYPE, FIXED_I8_SCALE, F_WIDTH, MODEL_DIM, N_INPUTS, load_tensor
+from block_utils import ATTN_WIDTH, F8_DTYPE, FIXED_I8_SCALE, F_WIDTH, MODEL_DIM, N_INPUTS, decode_i8, load_tensor
 from new_block import attn_y_projection, ffn_y_projection
 from verify_tensor import load_safetensor
 
@@ -19,8 +19,11 @@ def verify(branch, activation, width, dtype, project):
 	if actual.shape != (N_INPUTS, MODEL_DIM) or actual.dtype != torch.int8:
 		raise ValueError(f"{branch} unexpected projection output shape or dtype")
 	weights = load_tensor(f"{branch}_y_weights_i8.safetensors", MODEL_DIM, width).float()
-	x = inp.float() / FIXED_I8_SCALE if dtype == torch.int8 else inp.float()
-	codes = (project(x, weights) * FIXED_I8_SCALE).clamp(-127, 127)
+	x = decode_i8(inp, activation) if dtype == torch.int8 else inp.float()
+	y = project(x, weights)
+	lo, hi = y.aminmax()
+	print(f"{branch} Y before quantization: [{lo.item():.6f}, {hi.item():.6f}]")
+	codes = (y * FIXED_I8_SCALE).clamp(-127, 127)
 	error = (actual.float() - codes).abs().max().item()
 	matches = (actual == codes.round()).sum().item()
 	print(f"{branch} Y: {matches}/{actual.numel()} exact INT8 matches, max rounding error {error:.6g}")

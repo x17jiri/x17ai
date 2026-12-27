@@ -14,10 +14,11 @@ X (INT8 ×8)
 │
 ├── attn_q_fwd    Q projection ─────────────── Q (INT8 ×8) ───┐
 ├── attn_kv_fwd   KV projection ┬─ K RMSNorm ─ K (INT8 ×16) ──┤
-│                               └───────────── V (INT8 ×8) ───┤
+│                               ├─ Learned V (INT8 ×8) ───────┤
+│                               └─ Pos V RMSNorm (INT8 ×16) ──┤
 │                                                             │
 │   attn_fwd_i8   Attention (60 learned + 4 fixed heads) ◄────┘
-│                 └── A (INT8 ×8)
+│                 └── A (per-head RMSNorm, INT8 ×16)
 │                     │
 │   attn_y_fwd        └── Output projection → Y_attn (INT8 ×8)
 │
@@ -27,6 +28,11 @@ X (INT8 ×8)
     ffn_y_fwd_f8      └── Output projection → Y_ffn (INT8 ×8)
 ```
 
+GeGLU multiplies the gate activation and the linear branch. E4M3
+accommodates the resulting tails and resolves small values near zero.
+Neither output projection applies RMSNorm to Y. Both write INT8 ×8
+history and can clip outside ±15.875.
+
 Both output weight matrices have `MODEL_DIM` rows. The attention projection uses
 the same scaled INT8 GEMM as Q. The FFN projection expands F and the
 weight codes to BF16 and accumulates in FP32. Its weight decoding and
@@ -34,15 +40,17 @@ output encoding factors cancel. With integer codes and decoded F, the
 two projections compute
 
 ```text
-Y_attn = round_clamp(A @ W_attnᵀ / (8 × sqrt(ATTN_WIDTH)))
+Y_attn = round_clamp(A @ W_attnᵀ / (16 × sqrt(ATTN_WIDTH)))
 Y_ffn  = round_clamp(F @ W_ffnᵀ × GELU_VAR_FIX / sqrt(F_WIDTH))
 ```
 
-For the learned heads, `attn_kv_fwd` writes the K normalization
-multipliers and `attn_fwd_i8` writes the softmax log-sums, both in FP32.
+The KV projection writes FP32 multipliers for learned K and positional V.
+Attention saves one FP32 [folded offset](#learned-head-output-rmsnorm)
+per learned head and token.
 The runner also saves the GeGLU factors for the
 [FFN backward checks](backward.md). It supplies a deterministic FP8
-`dY` fixture until AttnRes backward can provide the accumulated gradient.
+`dY` fixture for the standalone FFN check. The stack computes the last FFN
+`dY` with [AttnRes backward](backward.md#full-attnres-backward).
 
 ### FFN output weight gradient
 
@@ -147,6 +155,7 @@ workspace and needs no additional history slot.
 History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
     └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (FP8 E4M3)
+         ├─ optional AttnRes backward → final FFN dY (FP8), dQ[64] (FP32)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -225,8 +234,8 @@ one workspace across layers for the normalized input and branch tensors.
 | Forward kernel | Initial pass | Recompute before backward |
 |---|---|---|
 | AttnRes | Cache newest history RRMS and save the folded offset | Replay X from both caches |
-| KV projection | Write KV and keep K normalization multipliers | Reconstruct KV |
-| Attention | Download A to pinned RAM and keep softmax log-sums on GPU | Restore A from RAM or recompute it |
+| KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
+| Attention | Download A to pinned RAM and keep folded attention offsets on GPU | Restore A from RAM or recompute it |
 | FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
 | Ungated output projection | Append Y to history | Skip this projection |
 
@@ -239,8 +248,10 @@ just the active branch up to A or F, skipping attention if A is restored.
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
-reusing the workspace. Accumulated gradients for earlier history entries
-must survive that reuse.
+reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
+replaces each retired history slot with a projected INT8 gradient. Its
+cached key multiplier becomes the gradient scale. The live prefix remains
+available for replay at the next lower depth.
 
 The backward recomputation schedule is pending. With the standard test
 inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
@@ -278,32 +289,58 @@ kernel after the final merge.
 ## INT8 attention
 
 Each learned head holds 32 K codes at ×16 followed by 32 V codes at ×8.
-Per-head RMSNorm bounds each key component by √32, so ×16 fits in signed
+Per-head RMSNorm bounds each K and A component by √32, so ×16 fits in signed
 INT8 and halves the rounding step. Sink keys use the same scale as K.
-Q, sink V and the projection weights stay at ×8. Attention divides the
-integer Q·K scores by 128 as part of temperature scaling.
+Q, learned sink V and the projection weights stay at ×8. Attention divides the
+integer Q·K scores by 128 as part of temperature scaling. Both sink
+tables are RMS-normalized per head before INT8 conversion. This
+[constrains the magnitude of learned sink V](../notes.md#sink-v-magnitude-and-training).
+
+### Learned head output RMSNorm
+
+Each learned head normalizes its weighted sum across 32 channels.
+RMSNorm cancels the common softmax denominator, so the kernel tracks
+only the running maximum. For base-2 scores `s`, decoded values `V` and
+final maximum `m`, the equations before U8 rounding are
+
+```text
+U       = sum(exp2(s - m) × V)
+r       = rsqrt(mean(U²) + eps)
+saved_m = m - log2(r)
+A_code  = round_clamp(16 × U × r)
+```
+
+The sink seeds the maximum and accumulator. Real-token weights are
+rounded to U8 at ×255 against the running maximum of each 16-key tile.
+When the maximum rises, the previous sum is rescaled in FP32. The final
+accumulator represents `U` at ×(255 × 8). Four lanes reduce the squared
+norm, account for that scale and apply RMSNorm before INT8 rounding.
+The ×16 output scale affects only the final store. The saved offset
+continues to use the RMS multiplier for decoded values.
+The [backward pass](backward.md#attention-backward-precision) can recover
+the unrounded weight including `r` with `exp2(s - saved_m)`.
 
 ### Fixed positional heads
 
 The last four heads provide local context without RoPE. Head 60 copies its
 own V at the current position. Heads 61–63 copy their respective V vectors
 from one, two and three tokens back. When a token has insufficient history,
-the head copies its own sink V. These copies preserve the INT8 codes and
-skip the 1.5 correction used after weighted averaging. The output projection
-therefore sees 32 features directly from the current token even at position zero.
+the attention kernel copies the head's normalized ×16 sink V codes unchanged.
+This path handles six missing positions across the four heads.
 
 Each token has one contiguous KV row. The first 3,840 bytes hold 60
-interleaved K/V pairs and the last 128 bytes hold four V vectors. The
-final projection tile only scales V. Only learned heads need Q, K, sink K,
-K reciprocal RMS and softmax statistics. The temperature tensor has one FP32
-value per head, with zeros in the unused positional slots. The last group of
-four heads takes a separate path in the attention kernel, so the output
-projection still consumes 2,048 features.
+interleaved K/V pairs and the last 128 bytes hold four V vectors.
+The [KV writer](../cuda/gemm_b8.cuh) normalizes each trailing V directly
+from its INT32 projection before rounding to INT8 ×16. The attention
+kernel copies those codes unchanged. Learned V uses the original linear
+projection scale. Only learned heads need Q, K, sink K and folded offsets.
+The temperature tensor has one FP32 value per head, with zeros in the
+unused positional slots.
 
 Set `N_POSITIONAL_HEADS` in `block.config.json` in groups of four, leaving
 at least one learned group. Zero restores all learned heads. Regenerate
 inputs with `python new_block.py --create-inputs` after changing the count
-or the key scale. Rust infers the learned head count from the Q weights.
+or either scale. Rust infers the learned head count from the Q weights.
 
 ## Papers that influenced the attention design
 

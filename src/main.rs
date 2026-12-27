@@ -36,7 +36,7 @@ const ATTN_WIDTH: usize = N_HEADS * HEAD_DIM;
 const F_WIDTH: usize = 2048;
 const FIXED_I8_SCALE: f64 = 8.0;
 const K_I8_SCALE: f64 = 16.0;
-const V_SCALE_FIX: f64 = 1.5;
+const ATTN_OUT_I8_SCALE: f64 = 16.0;
 const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
 
@@ -104,9 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	let q = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
 	let kv = Tensor::new_empty(&[n_inputs, kv_proj_outputs], DType::Int8, device.clone())?;
-	let k_rrms = Tensor::new_empty(&[n_inputs, learned_heads], DType::F32, device.clone())?;
+	let kv_rrms = Tensor::new_empty(&[n_inputs, N_HEADS], DType::F32, device.clone())?;
 	let attn_out = Tensor::new_empty(&[n_inputs, ATTN_WIDTH], DType::Int8, device.clone())?;
-	let attn_l = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
+	let attn_m = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
 	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::Int8, device.clone())?;
 	let ffn_f = Tensor::new_empty(&[n_inputs, F_WIDTH], DType::E4m3, device.clone())?;
 	let ffn_f_backvec = Tensor::new_empty(&[n_inputs, ffn_f_proj_outputs], DType::E4m3, device.clone())?;
@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &x,
 		b: &kv_weights,
 		c: &kv,
-		extra: gemm::RMSNormExtraArgs::new(&k_rrms),
+		extra: gemm::RMSNormExtraArgs::new(&kv_rrms),
 	})?;
 	kv_timer.stop()?;
 
@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		sink_v: &sinks_v,
 		attn_temperature: &attn_temperature,
 		out: &attn_out,
-		l: Some(&attn_l),
+		saved_m: Some(&attn_m),
 		window_size: WINDOW_SIZE,
 	})?;
 	attn_timer.stop()?;
@@ -246,9 +246,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_d_f_pregate = ffn_d_f_pregate.to_cpu()?;
 	let q = q.to_cpu()?;
 	let kv = kv.to_cpu()?;
-	let k_rrms = k_rrms.to_cpu()?;
+	let kv_rrms = kv_rrms.to_cpu()?;
 	let attn_out = attn_out.to_cpu()?;
-	let attn_l = attn_l.to_cpu()?;
+	let attn_m = attn_m.to_cpu()?;
 	let attn_y = attn_y.to_cpu()?;
 	let ffn_f = ffn_f.to_cpu()?;
 	let ffn_y = ffn_y.to_cpu()?;
@@ -262,9 +262,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	q.save_safetensors_file(output_path("q_i8.safetensors"))?;
 	kv.save_safetensors_file(output_path("kv_i8.safetensors"))?;
-	k_rrms.save_safetensors_file(output_path("k_rrms_f32.safetensors"))?;
+	kv_rrms.save_safetensors_file(output_path("kv_rrms_f32.safetensors"))?;
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
-	attn_l.save_safetensors_file(output_path("attn_l_f32.safetensors"))?;
+	attn_m.save_safetensors_file(output_path("attn_m_f32.safetensors"))?;
 	attn_y.save_safetensors_file(output_path("attn_y_i8.safetensors"))?;
 	ffn_f.save_safetensors_file(output_path("ffn_f_f8.safetensors"))?;
 	ffn_y.save_safetensors_file(output_path("ffn_y_i8.safetensors"))?;
@@ -382,9 +382,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("ffn_d_y_weights_f32.safetensors").display());
 	println!("\t{}", output_path("q_i8.safetensors").display());
 	println!("\t{}", output_path("kv_i8.safetensors").display());
-	println!("\t{}", output_path("k_rrms_f32.safetensors").display());
+	println!("\t{}", output_path("kv_rrms_f32.safetensors").display());
 	println!("\t{}", output_path("attn_out_i8.safetensors").display());
-	println!("\t{}", output_path("attn_l_f32.safetensors").display());
+	println!("\t{}", output_path("attn_m_f32.safetensors").display());
 	println!("\t{}", output_path("attn_y_i8.safetensors").display());
 	println!("\t{}", output_path("ffn_f_f8.safetensors").display());
 	println!("\t{}", output_path("ffn_y_i8.safetensors").display());
@@ -397,6 +397,7 @@ fn create_i8_projection_kernel(
 	name: &str,
 	input_width: usize,
 	output_width: usize,
+	input_scale: f64,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
 	let Some(output_width) = NonZeroUsize::new(output_width) else {
@@ -420,8 +421,8 @@ fn create_i8_projection_kernel(
 	};
 	let scale_config = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
-			value: f64::inv_sqrt(input_width as f64) / (FIXED_I8_SCALE * FIXED_I8_SCALE),
-			description: format!("inv_sqrt({input_width}) / FIXED_I8_SCALE**2").into(),
+			value: f64::inv_sqrt(input_width as f64) / (input_scale * FIXED_I8_SCALE),
+			description: format!("inv_sqrt({input_width}) / ({input_scale} * FIXED_I8_SCALE)").into(),
 		},
 		out_scale: gemm::Scale {
 			value: FIXED_I8_SCALE,
@@ -483,6 +484,10 @@ fn create_attn_kv_kernel(
 			value: K_I8_SCALE,
 			description: "K_I8_SCALE".into(),
 		},
+		suffix_out_scale: gemm::Scale {
+			value: ATTN_OUT_I8_SCALE,
+			description: "ATTN_OUT_I8_SCALE".into(),
+		},
 		sep_out_scale: gemm::Scale {
 			value: FIXED_I8_SCALE,
 			description: "FIXED_I8_SCALE".into(),
@@ -520,7 +525,8 @@ fn create_attn_kernel(
 		kv_stride,
 		o_stride: ATTN_WIDTH,
 		qk_scale: FIXED_I8_SCALE * K_I8_SCALE,
-		out_scale: V_SCALE_FIX,
+		out_scale: ATTN_OUT_I8_SCALE,
+		rms_eps: L2_NORM_EPS,
 	};
 
 	match attn::AttnKernel::new(
@@ -943,15 +949,15 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 		let kv = alloc([n, kv_width], DType::Int8)?;
 		let a = alloc([n, ATTN_WIDTH], DType::Int8)?;
 		let f = alloc([n, F_WIDTH], DType::E4m3)?;
-		let rrms = save.then(|| alloc([n, heads], DType::F32)).transpose()?;
-		let l = save.then(|| alloc([heads, n], DType::F32)).transpose()?;
+		let rrms = save.then(|| alloc([n, N_HEADS], DType::F32)).transpose()?;
+		let saved_m = save.then(|| alloc([heads, n], DType::F32)).transpose()?;
 		let factors = save.then(|| alloc([n, 2 * F_WIDTH], DType::E4m3)).transpose()?;
 		let kv_args = gemm::GemmArgs {
 			a: &x, b: &wk, c: &kv, extra: gemm::RMSNormExtraArgs { rrms: rrms.as_ref() },
 		};
 		let attn_args = attn::AttnKernelArgs {
 			q: &q, kv: &kv, sink_k: &sk, sink_v: &sv, attn_temperature: &temp,
-			out: &a, l: l.as_ref(), window_size: WINDOW_SIZE,
+			out: &a, saved_m: saved_m.as_ref(), window_size: WINDOW_SIZE,
 		};
 		let ffn_args = gemm::GemmArgs {
 			a: &x, b: &wf, c: &f, extra: gemm::GeGluExtraArgs { backvec: factors.as_ref() },

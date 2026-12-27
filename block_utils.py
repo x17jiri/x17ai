@@ -32,8 +32,7 @@ WINDOW_SIZE = int(config_value("WINDOW_SIZE"))
 L2_NORM_EPS = float(config_value("L2_NORM_EPS"))
 FIXED_I8_SCALE = 8.0
 K_I8_SCALE = float(config_value("K_I8_SCALE"))
-
-V_SCALE_FIX = float(config_value("V_SCALE_FIX"))
+ATTN_OUT_I8_SCALE = float(config_value("ATTN_OUT_I8_SCALE"))
 
 GELU_VAR_FIX_2 = 1.0 / (
 	(1.0 / 3.0)
@@ -111,19 +110,26 @@ def i8_scales(path: str | Path) -> tuple[float, ...]:
 	stem = Path(path).stem
 	if stem in ("k_i8", "sinks_k_i8"):
 		return (K_I8_SCALE,)
+	if stem == "attn_out_i8":
+		return (ATTN_OUT_I8_SCALE,)
+	if stem in ("v_i8", "sinks_v_i8"):
+		return (FIXED_I8_SCALE, ATTN_OUT_I8_SCALE)
 	if stem == "kv_i8":
-		return (K_I8_SCALE, FIXED_I8_SCALE)
+		return (K_I8_SCALE, FIXED_I8_SCALE, ATTN_OUT_I8_SCALE)
 	return (FIXED_I8_SCALE,)
 
 def scale_i8(data: torch.Tensor, path: str | Path, *, encode: bool) -> torch.Tensor:
 	scales = i8_scales(path)
 	if len(scales) == 1:
 		return data * scales[0] if encode else data / scales[0]
-	# Only the learned prefix alternates K and V. All remaining vectors are V.
-	kv = data.reshape(-1, KV_WIDTH)
-	scale = data.new_full((KV_WIDTH,), scales[1])
-	scale[:2*Q_WIDTH].view(N_LEARNED_HEADS, 2, HEAD_DIM)[:, 0] = scales[0]
-	return (kv * scale if encode else kv / scale).reshape_as(data)
+	# The positional suffix is copied directly into A, including sink fallbacks.
+	width = KV_WIDTH if len(scales) == 3 else ATTN_WIDTH
+	scale = data.new_full((width,), scales[-2])
+	if width == KV_WIDTH:
+		scale[:2*Q_WIDTH].view(N_LEARNED_HEADS, 2, HEAD_DIM)[:, 0] = scales[0]
+	scale[width - N_POSITIONAL_HEADS*HEAD_DIM:] = scales[-1]
+	rows = data.reshape(-1, width)
+	return (rows * scale if encode else rows / scale).reshape_as(data)
 
 def decode_i8(data: torch.Tensor, path: str | Path) -> torch.Tensor:
 	scaled = scale_i8(data.to(torch.float32), path, encode=False)

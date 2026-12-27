@@ -112,6 +112,52 @@ into the nearest INT8 ×8 code and signed remainder. Halfway cases use the
 higher code. Updates smaller than 2⁻²⁰ round to zero. Check this threshold
 when choosing the end of the learning rate schedule.
 
+## Full AttnRes backward
+
+The [CUDA kernel](../cuda/attnres_bwd_f8.cuh) processes one depth per
+call. The [stack graph](../src/stack.rs) runs the last step with `--lion`.
+The vocabulary head supplies FP8 `dX[64]`, and the step produces FP8
+`dY[64]` for the final FFN and FP32 `dQ[64]` for the vocabulary query.
+Going further requires the FFN input gradient. The isolated test supplies
+independent upstream gradients at every depth.
+
+Number sources from the embedding at 0 to the final FFN at 64. Query
+`j` mixes sources `0..j` inclusive. For one token, let `Y_i` be the
+decoded source, `r_i = 8 × rrms_i / log2(e)` and `K_i = r_i × Y_i`.
+Using the [folded offset](design.md#folded-offset-for-replay), compute
+
+```text
+w_ji = exp2(dot(Q_j, K_i) × log2(e) - saved_m_j)
+X_j  = sum(i <= j, w_ji × Y_i)
+G_j  = dX_j - X_j × mean(dX_j × X_j)
+dS_ji = w_ji × dot(G_j, Y_i)
+dQ_j = sum(tokens, i <= j, dS_ji × K_i)
+dK_i = sum(j >= i, dS_ji × Q_j)
+dY_i = sum(j >= i, w_ji × G_j) + r_i × (dK_i - K_i × mean(dK_i × K_i))
+```
+
+Means are over channels. The kernel reconstructs X in FP32 before
+rounding and treats quantization as straight-through. The folded weights
+already carry the output RMS multiplier. As in attention, ignore the tiny
+dependence of epsilon on the maximum shift. The single-source query has
+zero gradient. Keep all queries unchanged until the sweep finishes.
+
+At step `i`, one block owns all channels of a token. It reads the live
+prefix twice, first to reconstruct X and then to compute the query
+gradient. It gathers the key and value contributions from the current G
+and every later G, then differentiates the key RMSNorm once. The FP8
+input buffer becomes dY. Only after these reads can the kernel replace
+`history[i]` with G and `rrms[i]` with its per-token scale
+`max(abs(G)) / 127`. A zero row uses zero codes and scale.
+Rounding G back to the FP8 grid of dX can erase the RMSNorm correction
+and bias later score gradients. Scaled INT8 preserves more of that
+correction with the same storage.
+
+At width 2,048, up to 512 blocks accumulate FP32 partial query gradients
+in 4 MiB of reusable scratch. A second kernel sums them in a fixed order
+into the 65 × 2,048 FP32 query gradient table (520 KiB). No additional
+history allocation is needed.
+
 ## Remaining work for Full AttnRes
 
 Accumulate all contributions to a layer's `dY` before running its
@@ -122,16 +168,21 @@ from the [saved history and statistics](design.md#training-with-history-and-cach
 |---|---|
 | FFN input gradient | **On hold** pending the output precision decision. Compute `dZ @ (W_f_i8 / 8) / sqrt(D)` and pass the result to input RMSNorm backward. |
 | Attention output projection | **Pending.** Use attention `dY` with the recomputed INT8 attention output `A` for `dW_y`, and with INT8 `W_y` for `dA`. The existing FP8 × INT8 weight GEMM supports the first operation. |
-| Learned attention heads | **Pending.** Propagate `dA` to Q, K and V. Account for sinks, per-head temperature, SSMax, the strict causal mask and the 1.5 output scale. [Check probability quantization](#attention-backward-precision) before choosing the backward formats. |
-| Fixed positional heads | **Pending.** Route each gradient to the V at the copied position or accumulate it into sink V when history is missing. These heads bypass Q, K, softmax and the 1.5 scale. |
-| Q and KV projections | **Pending.** Backpropagate through per-head K RMSNorm, preserve the V-only suffix of the packed KV rows, compute both weight gradients and sum the two input contributions. |
-| Input RMSNorm and Full AttnRes | **Pending.** Differentiate the normalized mixture, accumulate key and value contributions into every earlier source, and reduce the query gradient over tokens. Process the FFN and its AttnRes before the preceding attention layer. |
+| Learned attention heads | **Pending.** Propagate `dA` to Q, K and V. Account for sinks, per-head temperature, SSMax, the strict causal mask and per-head output RMSNorm. [Check weight quantization](#attention-backward-precision) before choosing the backward formats. |
+| Fixed positional heads | **Pending.** Route gradients to the copied V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
+| Q and KV projections | **Pending.** Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute both weight gradients and sum the two input contributions. |
+| Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 
-The [runner](../src/main.rs) already saves Q and packed KV (Q/V ×8,
-K ×16), plus two FP32 tensors for the learned
-heads. `attn_l[head, token]` stores the online softmax log-sum and
-`k_rrms[token, head]` stores the multiplier from the raw projection
-accumulator to the normalized K code.
+The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
+K and positional V ×16), plus two FP32 tensors. `attn_m[head, token]` stores the folded
+offset for learned heads. `kv_rrms[token, head]` stores the multiplier
+from raw INT32 projection to normalized code for each learned K (×16)
+and positional V (×16). The latter is indexed by the **source** token.
+
+Sink K and V are normalized before quantization. For each sink, reduce
+gradients over tokens first, then differentiate RMSNorm once using the
+FP32 master vector. After the optimizer update, normalize the new master
+when writing its INT8 copy. The sink optimizer is still pending.
 
 The older root-level `ffn_d_*.cu`, `attn_d_q.cuh` and `attn_d_kv.cuh`
 are separate experiments outside this runner. Only the vocabulary head has
@@ -140,28 +191,45 @@ activation gradient with the old weights before overwriting them.
 
 ### Attention backward precision
 
-The [attention kernel](../cuda/attn_fwd_i8.cuh) includes `PROB_SCALE = 255`
-in the unrounded softmax sum. For base-2 scores `s` after scaling and masking,
-including the sink, reconstruct the FP32 probabilities per query and head as
+The [attention kernel](../cuda/attn_fwd_i8.cuh) normalizes each learned
+output before INT8 rounding. Let `A` be the normalized vector decoded at ×16,
+`G` its incoming gradient, `S` the natural logits, and `s = S × log2(e)`.
+Ignoring rounding and the tiny effect of epsilon on the max shift, use
 
 ```text
-L = log2(255 * sum(exp2(s)))
-P = 255 * exp2(s - L)
+G' = G - A × mean(G × A)
+W  = exp2(s - attn_m)
+dV = Wᵀ @ G'
+dS = W × (G' @ Vᵀ)
 ```
 
-Check that each row sums to one before quantization. Forward rounds
-`255 * exp2(s - running_max)` for the real-token product. Rounding normalized
-`255 * P` in backward instead would zero every probability below `1/510`.
-Even a whole row can vanish when attention is diffuse.
+The mean is over the head channels. Consider fusing this reduction into
+the output projection's input-gradient epilogue. Include the sink in
+`W` and apply the temperature and score scaling when propagating `dS`.
+The RMS multiplier is already in `W`. Its rows need not sum to one and
+its entries can exceed one. The vocabulary kernel still uses ordinary
+log-sum-exp for cross-entropy.
 
-Before choosing a scale for `P` or the signed score gradient `dS`, compare
-`dQ`, `dK` and `dV` with FP32 autograd on the same decoded inputs. Measure
-lost probability mass and per-head gradient error on long contexts, repeated
-tokens and nearly uniform attention. For `dV`, check whether to replay the
-forward rounding or use reconstructed FP32 probabilities. A per-query scale
-must be accounted for inside the reduction over queries in `Pᵀ @ dA`.
+Forward rounds real-token weights at ×255 against each tile's running
+maximum. A final offset cannot recover that rounding exactly. Compare
+reconstructed and replayed weights against autograd before choosing a
+backward quantization scale. Check diffuse attention, nearly cancelling
+values and the error in `G'` from using the stored INT8 output. Account
+for any per-query scale inside the reduction over queries in `dV`.
 
 ## Verification
+
+Run the [AttnRes autograd check](../verify_attnres_bwd.py) with
+
+```sh
+python verify_attnres_bwd.py --create-inputs
+cargo test --lib attnres_backward -- --ignored
+python verify_attnres_bwd.py
+```
+
+It checks projected gradients, dY and dQ over complete reverse sweeps with
+7 and 65 sources, including zero and nonzero queries. The 517-token case
+also checks the uneven division of tokens among blocks.
 
 From the repository root, run `python new_block.py --create-inputs` to
 generate fresh inputs and references when needed. Run `cargo run` to

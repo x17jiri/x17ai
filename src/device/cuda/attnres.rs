@@ -8,7 +8,7 @@ use crate::dtype::DType;
 use crate::tensor::Tensor;
 use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
-use super::graph::{Direct, GraphKernel, LaunchTarget};
+use super::graph::{CudaGraph, Direct, GraphKernel, LaunchTarget, Node};
 use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 
 const THREADS: usize = 128;
@@ -19,11 +19,37 @@ struct AttnResTemplate {
 	model_dim: usize,
 }
 
-/// Full AttnRes with one FP32 query and one CUDA block per token.
-pub struct AttnResForwardKernel {
+/// Limit the reusable FP32 query reduction scratch to 4 MiB at D = 2048.
+pub const QUERY_BLOCKS: usize = 512;
+
+#[derive(Clone, Copy)]
+pub struct AttnResBackwardArgs<'a> {
+	/// Complete FP32 query table. Keep it unchanged throughout the reverse sweep.
+	pub query: &'a Tensor,
+	/// INT8 ×8 sources 0..depth, followed by scaled INT8 projected gradients.
+	pub history: &'a Tensor,
+	/// Each retired source multiplier becomes the scale of its projected gradient.
+	pub rrms: &'a Tensor,
+	pub saved_m: &'a Tensor,
+	pub depth: usize,
+	/// FP8 [tokens, D], overwritten with the gathered dY.
+	pub grad: &'a Tensor,
+	/// FP32 [min(tokens, QUERY_BLOCKS), D], shared across depths.
+	pub partials: &'a Tensor,
+	/// FP32 [count, D]. Only row depth - 1 is written.
+	pub dq: &'a Tensor,
+}
+
+// Existing forward-only callers can keep their original import.
+pub use AttnResKernel as AttnResForwardKernel;
+
+/// Full AttnRes with one FP32 query per receiver.
+pub struct AttnResKernel {
 	device: Rc<CudaDevice>,
 	kernel: CudaKernel,
 	replay_kernel: CudaKernel,
+	backward_kernel: CudaKernel,
+	reduce_kernel: CudaKernel,
 	model_dim: usize,
 }
 
@@ -40,7 +66,7 @@ pub struct AttnResArgs<'a> {
 	pub output: &'a Tensor,
 }
 
-impl<'a> GraphKernel<'a> for AttnResForwardKernel {
+impl<'a> GraphKernel<'a> for AttnResKernel {
 	type Args = (AttnResArgs<'a>, f32);
 
 	fn submit<T: LaunchTarget<'a>>(
@@ -53,7 +79,7 @@ impl<'a> GraphKernel<'a> for AttnResForwardKernel {
 	}
 }
 
-impl AttnResForwardKernel {
+impl AttnResKernel {
 	pub fn new(
 		device: Rc<CudaDevice>, model_dim: usize, diag: &mut Diagnostics,
 	) -> Result<Self, KernelGeneratorError> {
@@ -78,7 +104,74 @@ impl AttnResForwardKernel {
 		kernel_build::compile_kernel_cubin(&ptx, &cubin, diag)?;
 		let kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "kernel", 0, diag)?;
 		let replay_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "replay", 0, diag)?;
-		Ok(Self { device, kernel, replay_kernel, model_dim })
+		let backward_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "backward", 0, diag)?;
+		let reduce_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "reduce_query", 0, diag)?;
+		Ok(Self { device, kernel, replay_kernel, backward_kernel, reduce_kernel, model_dim })
+	}
+
+	/// Run from depth = count down to 1. Wait for all other readers of the
+	/// newest source before this step replaces it with the projected dX.
+	/// The returned node covers both dY and the reduction into dQ.
+	pub fn add_backward<'a>(
+		&'a self, graph: &mut CudaGraph<'a>, args: AttnResBackwardArgs<'a>, deps: &[Node],
+	) -> Result<Node, ErrPack<TensorOpError>> {
+		let AttnResBackwardArgs { query, history, rrms, saved_m, depth, grad, partials, dq } = args;
+		const OP: &str = "Full AttnRes backward";
+		let [count, tokens] = tensor_check::matrix_shape(
+			OP, "rrms", rrms, [None, None], &self.device, DType::F32,
+		)?;
+		let dim = self.model_dim;
+		if !(1..=count).contains(&depth) || tokens > i32::MAX as usize
+			|| history.shape() != [count, tokens, dim]
+		{
+			return Err(ErrPack::new(TensorOpError::Other, format!(
+				"{OP} invalid depth {depth}, history {:?} or cache {:?}", history.shape(), rrms.shape(),
+			)));
+		}
+		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::Int8)?;
+		let blocks = tokens.min(QUERY_BLOCKS);
+		for (name, tensor, rows, cols, dtype) in [
+			("query", query, count, dim, DType::F32),
+			("saved_m", saved_m, count, tokens, DType::F32),
+			("grad", grad, tokens, dim, DType::E4m3),
+			("partials", partials, blocks, dim, DType::F32),
+			("dq", dq, count, dim, DType::F32),
+		] {
+			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
+		}
+		let buffers = [query, rrms, saved_m, partials, dq];
+		for (i, buf) in buffers.iter().enumerate() {
+			if buffers.iter().take(i).any(|b| b.device_ptr() == buf.device_ptr()) {
+				return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires distinct FP32 buffers")));
+			}
+		}
+
+		let [mut q, mut y, mut r, mut m, mut g, mut p] =
+			[query, history, rrms, saved_m, grad, partials].map(Tensor::device_ptr);
+		let dim32 = |v| u32::try_from(v).map_err(|_| {
+			ErrPack::new(TensorOpError::Other, format!("{OP} dimension {v} exceeds u32"))
+		});
+		let mut n = dim32(tokens)?;
+		let mut h = dim32(count)?;
+		let mut i = dim32(depth - 1)?;
+		let mut rows = dim32(blocks)?;
+		// SAFETY: Types and dimensions match templates/attnres/kernel.cu.
+		// i selects an in-bounds dQ row and each block produces one partial.
+		unsafe {
+			let mut out = dq.device_ptr().as_ptr::<f32>().add((depth - 1)*dim);
+			let ready = (&mut *graph, deps).launch(
+				&self.device, &self.backward_kernel, [blocks, 1, 1], [THREADS, 1, 1], 0,
+				&mut [
+					(&raw mut q).cast(), (&raw mut y).cast(), (&raw mut r).cast(),
+					(&raw mut m).cast(), (&raw mut n).cast(), (&raw mut h).cast(),
+					(&raw mut i).cast(), (&raw mut g).cast(), (&raw mut p).cast(),
+				],
+			)?;
+			(graph, &[ready][..]).launch(
+				&self.device, &self.reduce_kernel, [dim / (THREADS / 32), 1, 1], [THREADS, 1, 1], 0,
+				&mut [(&raw mut p).cast(), (&raw mut rows).cast(), (&raw mut out).cast()],
+			)
+		}
 	}
 
 	/// Read the first `depth` entries of INT8 ×8 history [capacity, tokens, D].
@@ -170,12 +263,60 @@ mod tests {
 	use crate::literal::{TensorLiteral1D, TensorLiteral2D};
 
 	#[test]
+	#[ignore = "requires CUDA, nvcc and python verify_attnres_bwd.py --create-inputs"]
+	fn attnres_backward() -> Result<(), Box<dyn std::error::Error>> {
+		const D: usize = 2048;
+		let device = CudaDevice::new(0)?;
+		let mut diag = Diagnostics::new();
+		let kernel = AttnResKernel::new(device.clone(), D, &mut diag)
+			.map_err(|_| diag.list.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
+		for count in [7, 65] {
+			let path = Path::new("tmp/attnres_bwd").join(count.to_string());
+			let load = |name| Tensor::from_safetensors_file(path.join(name), device.clone());
+			let history = load("y.safetensors")?;
+			let query = load("q.safetensors")?;
+			let grad = load("dx.safetensors")?;
+			let tokens = history.size(1);
+			let alloc = |shape: &[usize]| Tensor::new_empty(shape, DType::F32, device.clone());
+			let rrms = alloc(&[count, tokens])?;
+			let saved_m = alloc(&[count, tokens])?;
+			let dq = alloc(&[count, D])?;
+			let partials = alloc(&[tokens.min(QUERY_BLOCKS), D])?;
+			let output = Tensor::new_empty(&[tokens, D], DType::Int8, device.clone())?;
+			let grads = (0..count).map(|i| grad.select(i)).collect::<Result<Vec<_>, _>>()?;
+			let mut graph = CudaGraph::new(&device)?;
+			let mut deps = vec![];
+			for depth in 1..=count {
+				let args = AttnResArgs {
+					query: &query, history: &history, rrms: &rrms, saved_m: &saved_m,
+					depth, output: &output,
+				};
+				deps = vec![graph.add_kernel(&kernel, (args, 2.0_f32.powi(-70)), &deps)?];
+			}
+			for (i, row) in grads.iter().enumerate().rev() {
+				let args = AttnResBackwardArgs {
+					query: &query, history: &history, rrms: &rrms, saved_m: &saved_m,
+					depth: i + 1, grad: row, partials: &partials, dq: &dq,
+				};
+				deps = vec![kernel.add_backward(&mut graph, args, &deps)?];
+			}
+			graph.instantiate()?.launch()?;
+			for (name, tensor) in [("dy", grad), ("dq", dq), ("history", history), ("scales", rrms)] {
+				let cpu = tensor.to_cpu()?;
+				device.synchronize()?;
+				cpu.save_safetensors_file(path.join(format!("{name}.safetensors")))?;
+			}
+		}
+		Ok(())
+	}
+
+	#[test]
 	#[ignore = "requires CUDA and nvcc"]
 	fn attnres_history_prefix() -> Result<(), Box<dyn std::error::Error>> {
 		const D: usize = 2048;
 		let device = CudaDevice::new(0)?;
 		let mut diag = Diagnostics::new();
-		let kernel = AttnResForwardKernel::new(device.clone(), D, &mut diag)
+		let kernel = AttnResKernel::new(device.clone(), D, &mut diag)
 			.map_err(|_| diag.list.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
 
 		// Each row is constant. The negative row at four times the magnitude

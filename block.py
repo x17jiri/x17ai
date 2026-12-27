@@ -7,6 +7,8 @@ import torch
 
 from block_utils import *
 
+V_SCALE_FIX = 1.5  # Legacy gated attention only.
+
 # Expected variances at initialization (after `create_inputs()`):
 #
 # - Each row of `inputs_l2` has unit norm, so each coordinate contributes variance about 1 / D_MODEL

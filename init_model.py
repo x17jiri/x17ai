@@ -10,7 +10,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from block_utils import (
-	ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
+	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
 	MODEL_DIM, N_HEADS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, ROOT,
 )
 from new_block import quantize_i8_codes, rms_norm
@@ -81,7 +81,12 @@ def init_pair(directory: Path, rng: torch.Generator) -> None:
 	keys = torch.randn(N_LEARNED_HEADS, HEAD_DIM, generator=rng, dtype=torch.float32)
 	keys, _ = rms_norm(keys)
 	save("attn/sinks_k", quantize_i8_codes(keys, K_I8_SCALE).to(torch.int8))
-	save("attn/sinks_v", weights(N_HEADS, HEAD_DIM))
+	values = torch.randn(N_HEADS, HEAD_DIM, generator=rng, dtype=torch.float32)
+	values, _ = rms_norm(values)
+	# Learned sinks enter the weighted sum. Positional sinks are copied directly into A.
+	sink_v = quantize_i8_codes(values)
+	sink_v[N_LEARNED_HEADS:] = quantize_i8_codes(values[N_LEARNED_HEADS:], ATTN_OUT_I8_SCALE)
+	save("attn/sinks_v", sink_v.to(torch.int8))
 	temperature = torch.zeros(N_HEADS, 1, dtype=torch.float32)
 	temperature[:N_LEARNED_HEADS] = 1.0
 	save("attn/temperature", temperature)
@@ -103,6 +108,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		"MODEL_DIM": MODEL_DIM, "F_WIDTH": F_WIDTH, "HEAD_DIM": HEAD_DIM,
 		"N_HEADS": N_HEADS, "N_POSITIONAL_HEADS": N_POSITIONAL_HEADS,
 		"FIXED_I8_SCALE": FIXED_I8_SCALE, "K_I8_SCALE": K_I8_SCALE,
+		"ATTN_OUT_I8_SCALE": ATTN_OUT_I8_SCALE,
 	}
 	rng = torch.Generator(device="cpu").manual_seed(seed)
 	output.parent.mkdir(parents=True, exist_ok=True)

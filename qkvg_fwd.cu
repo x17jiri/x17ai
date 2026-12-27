@@ -7,6 +7,7 @@
 #include <filesystem>
 
 using namespace config;
+constexpr f64 V_SCALE_FIX = 1.5; // Legacy gated attention only.
 
 namespace QkvgFwd {
 	using WeightLoader =

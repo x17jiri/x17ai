@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
-use x17ai::device::cuda::attnres::{AttnResArgs, AttnResForwardKernel};
+use x17ai::device::cuda::attnres::{AttnResArgs, AttnResBackwardArgs, AttnResKernel, QUERY_BLOCKS};
 use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingKernel};
 use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
 use x17ai::dtype::DType;
@@ -20,7 +20,8 @@ use super::layers::{
 };
 use super::vocab::VocabHead;
 use super::{
-	ATTN_WIDTH, F_WIDTH, FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS, N_HEADS, invalid_data,
+	ATTN_OUT_I8_SCALE, ATTN_WIDTH, F_WIDTH, FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS,
+	N_HEADS, invalid_data,
 	output_path, print_diagnostics,
 };
 
@@ -42,6 +43,7 @@ struct Config {
 	n_positional_heads: usize,
 	fixed_i8_scale: f64,
 	k_i8_scale: f64,
+	attn_out_i8_scale: f64,
 }
 
 impl Config {
@@ -57,6 +59,7 @@ impl Config {
 			|| !self.n_positional_heads.is_multiple_of(4)
 			|| self.fixed_i8_scale != FIXED_I8_SCALE
 			|| self.k_i8_scale != K_I8_SCALE
+			|| self.attn_out_i8_scale != ATTN_OUT_I8_SCALE
 		{
 			return Err(invalid_data(format!("incompatible model configuration {self:?}")).into());
 		}
@@ -99,7 +102,7 @@ impl Model {
 }
 
 struct Kernels {
-	attnres: AttnResForwardKernel,
+	attnres: AttnResKernel,
 	attn: AttnKernels,
 	ffn: FfnKernels,
 }
@@ -108,8 +111,8 @@ impl Kernels {
 	fn new(device: &Rc<CudaDevice>, config: &Config, diag: &mut Diagnostics) -> Result<Self> {
 		let dim = config.model_dim;
 		Ok(Self {
-			attnres: AttnResForwardKernel::new(device.clone(), dim, diag)
-				.map_err(|_| "failed to generate AttnRes forward kernel")?,
+			attnres: AttnResKernel::new(device.clone(), dim, diag)
+				.map_err(|_| "failed to generate AttnRes kernels")?,
 			attn: AttnKernels::new(device, dim, config.learned_heads(), diag)?,
 			ffn: FfnKernels::new(device, dim, diag)?,
 		})
@@ -219,7 +222,13 @@ impl StackInput {
 	}
 }
 
+struct AttnResBackward {
+	dq: Tensor,
+	partials: Tensor,
+}
+
 struct ForwardState {
+	backward: Option<AttnResBackward>,
 	history: Tensor,
 	history_slots: Vec<Tensor>,
 	rrms: Tensor,
@@ -272,11 +281,20 @@ impl ForwardState {
 		for i in 0..config.pairs {
 			cache.push(AttnCache {
 				host_out: host_out.select(i)?,
-				k_rrms: new_matrix(tokens, heads, DType::F32)?,
-				l: new_matrix(heads, tokens, DType::F32)?,
+				kv_rrms: new_matrix(tokens, N_HEADS, DType::F32)?,
+				saved_m: new_matrix(heads, tokens, DType::F32)?,
 			});
 		}
+		let backward = if input.head().is_some_and(VocabHead::training) {
+			Some(AttnResBackward {
+				dq: new_matrix(count, dim, DType::F32)?,
+				partials: new_matrix(tokens.min(QUERY_BLOCKS), dim, DType::F32)?,
+			})
+		} else {
+			None
+		};
 		Ok(Self {
+			backward,
 			history,
 			history_slots,
 			cache,
@@ -353,11 +371,29 @@ impl ForwardState {
 				&[x_ffn],
 			)?;
 		}
-		graph.add_download(&self.history_slots[model.config.layers], output, &[ready])?;
+		let downloaded = graph.add_download(&self.history_slots[model.config.layers], output, &[ready])?;
 		if let Some(head) = input.head() {
 			let final_x =
 				graph.add_kernel(&kernels.attnres, mix(self.history_slots.len()), &[ready])?;
-			head.add(&mut graph, &self.x, final_x)?;
+			let dx = head.add(&mut graph, &self.x, final_x)?;
+			if let Some(bwd) = &self.backward {
+				// The vocabulary weight update can run in parallel. The host
+				// copy must finish before the final history slot is reused.
+				kernels.attnres.add_backward(
+					&mut graph,
+					AttnResBackwardArgs {
+						query: &model.queries,
+						history: &self.history,
+						rrms: &self.rrms,
+						saved_m: &self.saved_m,
+						depth: self.history_slots.len(),
+						grad: &head.grad,
+						partials: &bwd.partials,
+						dq: &bwd.dq,
+					},
+					&[dx, downloaded],
+				)?;
+			}
 		}
 		Ok(graph.instantiate()?)
 	}
@@ -633,6 +669,7 @@ fn vocab_fixture() -> Result<()> {
 	exec.launch()?;
 
 	let head = input.head().expect("run init_model.py --add-vocab for a legacy model");
+	let last_y = codes(&output).to_vec();
 	let loss = head.mean_loss();
 	assert!(loss.is_finite() && loss > 0.0);
 	println!("Mean loss {loss:.6} nats");
@@ -642,7 +679,18 @@ fn vocab_fixture() -> Result<()> {
 	let next_loss = head.mean_loss();
 	println!("Mean loss after the vocabulary step {next_loss:.6} nats");
 	assert!(next_loss.is_finite() && next_loss != loss);
+	assert!(codes(&output) == last_y, "backward overwrote the final FFN download");
 	drop(exec);
+
+	// Only the final query gradient is available until the FFN produces dX.
+	let dq = state.backward.as_ref().unwrap().dq.select(model.config.layers)?.to_cpu()?;
+	let dy = head.grad.select(0)?.to_cpu()?;
+	device.synchronize()?;
+	// SAFETY: Both tensors are synchronized contiguous CPU rows.
+	let q = unsafe { std::slice::from_raw_parts(dq.device_ptr().as_ptr::<f32>(), dq.elems()) };
+	let g = unsafe { std::slice::from_raw_parts(dy.device_ptr().as_ptr::<u8>(), dy.elems()) };
+	assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|&v| v != 0.0));
+	assert!(g.iter().all(|v| v & 0x7f != 0x7f) && g.iter().any(|v| v & 0x7f != 0));
 	let x = state.x.to_cpu()?;
 	device.synchronize()?;
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;

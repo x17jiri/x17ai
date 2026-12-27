@@ -28,7 +28,7 @@ namespace Attn_y_fwd {
 
 	static constexpr f64 OUTPUT_SCALE =
 		math::constexpr_inv_sqrt(f64(ATTN_WIDTH))
-		/ b8::FIXED_I8_SCALE;
+		/ ATTN_OUT_I8_SCALE;
 
 	using Writer = b8::ScaledMatrixWriter<
 		b8::I8Store,

@@ -823,7 +823,7 @@ namespace b8 {
 		usize HEAD_DIM,
 		usize SEP_DIM,
 		f64 EPS, f64 HEAD_SCALE,
-		f64 SEP_SCALE,
+		f64 SEP_SCALE, f64 SUFFIX_SCALE,
 		usize _M_PER_BLOCK,
 		usize _N_PER_BLOCK,
 		isize N_HEADS = -1
@@ -849,7 +849,7 @@ namespace b8 {
 		):
 			Store(gC, c_stride),
 			g_rrms_ptr(g_rrms_ptr),
-			rrms_cols(N_HEADS >= 0 ? N_HEADS : c_stride / (HEAD_DIM + SEP_DIM))
+			rrms_cols(N_HEADS >= 0 ? c_stride / HEAD_DIM - N_HEADS : c_stride / (HEAD_DIM + SEP_DIM))
 		{}
 
 		template<const u32 CAP>
@@ -863,52 +863,42 @@ namespace b8 {
 			usize row, usize col,
 			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
 		) {
-			b32::Fragment_32x32<f32> t[M_TILES][N_TILES];
-
-			// The positional suffix starts on a block boundary and has no K or RRMS.
+			// Blocks never straddle the boundary between learned KV pairs and positional V.
 			if constexpr (N_HEADS >= 0) {
 				if (col >= N_HEADS * (HEAD_DIM + SEP_DIM)) {
-					kv_helpers::raw_output<SEP_SCALE, N_TILES>(acc, t, 0);
-					X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
-						Store::conv_store(row + 32*mi, col, t[mi]);
-					}
+					write_heads<true>(row, col, acc);
 					return;
 				}
 			}
+			write_heads<false>(row, col, acc);
+		}
 
-			constexpr usize K_TILES = HEAD_DIM / 32;
-			constexpr usize V_TILES = SEP_DIM / 32;
-			constexpr usize KV_TILES = K_TILES + V_TILES;
-			constexpr usize HEADS = N_TILES / KV_TILES;
-			static_assert(N_TILES % KV_TILES == 0);
+		template<bool SUFFIX, usize M_TILES, usize N_TILES>
+		X17_DEVICE void write_heads(
+			usize row, usize col,
+			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
+		) {
+			constexpr usize STRIDE = SUFFIX ? HEAD_DIM : HEAD_DIM + SEP_DIM;
+			constexpr usize TILES = STRIDE / 32;
+			constexpr usize HEADS = N_TILES / TILES;
+			static_assert(N_TILES % TILES == 0);
+			constexpr f64 SCALE = SUFFIX ? SUFFIX_SCALE : HEAD_SCALE;
+			b32::Fragment_32x32<f32> t[M_TILES][N_TILES];
 			f32 rrms[4 * M_TILES][HEADS];
 
-			// k
-			constexpr f64 K_SCALE = HEAD_SCALE;
+			// Normalize K or positional V directly from the INT32 accumulator.
 			X17_UNROLL for (usize hi = 0; hi < HEADS; ++hi) {
-				kv_helpers::l2_norm<K_SCALE, false, EPS, true, HEADS, K_TILES>(
-					acc,
-					t,
-					hi * KV_TILES,
-					0,
-					rrms,
-					hi
+				kv_helpers::l2_norm<SCALE, false, EPS, true, HEADS, HEAD_DIM / 32>(
+					acc, t, hi * TILES, 0, rrms, hi
 				);
-			}
-
-			// v
-			constexpr f64 V_SCALE = SEP_SCALE;
-			X17_UNROLL for (usize hi = 0; hi < HEADS; ++hi) {
-				kv_helpers::raw_output<V_SCALE, V_TILES>(
-					acc,
-					t,
-					hi * KV_TILES + K_TILES
-				);
+				if constexpr (!SUFFIX) {
+					kv_helpers::raw_output<SEP_SCALE, SEP_DIM / 32>(acc, t, hi * TILES + HEAD_DIM / 32);
+				}
 			}
 
 			usize tid = threadIdx.x % WARP_SIZE;
 			if (g_rrms_ptr != nullptr && (tid % 4) == 0) {
-				usize head0 = col / (HEAD_DIM + SEP_DIM);
+				usize head0 = SUFFIX ? col / HEAD_DIM - N_HEADS : col / STRIDE;
 				X17_UNROLL for (usize ri = 0; ri < 4 * M_TILES; ++ri) {
 					usize rrms_row = row + 8 * ri + tid / 4;
 					store_gmem_Nx32b(g_rrms_ptr + head0 + (rrms_row * rrms_cols), rrms[ri]);

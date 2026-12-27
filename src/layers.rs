@@ -10,7 +10,8 @@ use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
 use super::{
-	ATTN_WIDTH, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE, create_attn_kernel, create_attn_kv_kernel,
+	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE,
+	create_attn_kernel, create_attn_kv_kernel,
 	create_ffn_f_kernel, create_ffn_y_kernel, create_i8_projection_kernel, invalid_data,
 };
 
@@ -56,8 +57,8 @@ pub struct FfnScratch {
 pub struct AttnCache {
 	/// Pinned host copy of the INT8 attention result before projection.
 	pub host_out: Tensor,
-	pub k_rrms: Tensor,
-	pub l: Tensor,
+	pub kv_rrms: Tensor,
+	pub saved_m: Tensor,
 }
 
 pub fn load_tensor(
@@ -92,10 +93,12 @@ impl AttnKernels {
 		let q = heads * HEAD_DIM;
 		let kv = q + ATTN_WIDTH;
 		Ok(Self {
-			q: create_i8_projection_kernel(device.clone(), "attn_q_fwd", dim, q, diag)?,
+			q: create_i8_projection_kernel(device.clone(), "attn_q_fwd", dim, q, FIXED_I8_SCALE, diag)?,
 			kv: create_attn_kv_kernel(device.clone(), dim, kv, heads, diag)?,
 			attention: create_attn_kernel(device.clone(), q, kv, heads, diag)?,
-			y: create_i8_projection_kernel(device.clone(), "attn_y_fwd", ATTN_WIDTH, dim, diag)?,
+			y: create_i8_projection_kernel(
+				device.clone(), "attn_y_fwd", ATTN_WIDTH, dim, ATTN_OUT_I8_SCALE, diag,
+			)?,
 		})
 	}
 }
@@ -152,7 +155,7 @@ impl AttnLayer {
 				a: x,
 				b: &self.kv,
 				c: &scratch.kv,
-				extra: gemm::RMSNormExtraArgs::new(&cache.k_rrms),
+				extra: gemm::RMSNormExtraArgs::new(&cache.kv_rrms),
 			},
 			deps,
 		)?;
@@ -167,7 +170,7 @@ impl AttnLayer {
 				sink_v: &self.sinks_v,
 				attn_temperature: &self.temperature,
 				out: &scratch.out,
-				l: Some(&cache.l),
+				saved_m: Some(&cache.saved_m),
 				window_size: WINDOW_SIZE,
 			},
 			// Only attention overwrites scratch.out. Q and KV can start earlier.

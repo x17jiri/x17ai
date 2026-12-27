@@ -14,11 +14,12 @@ namespace attnres {
 
 	constexpr usize BLOCK = 128;
 
-	template<usize THREADS>
-	X17_DEVICE f32 sum_token(f32 x) {
+	template<usize THREADS, bool MAXIMUM>
+	X17_DEVICE f32 reduce_token(f32 x) {
+		auto combine = [](f32 a, f32 b) { return MAXIMUM ? fmaxf(a, b) : a+b; };
 		static_assert(THREADS == WARP_SIZE || THREADS == BLOCK);
 		X17_UNROLL for (int i = WARP_SIZE/2; i; i /= 2) {
-			x += shuffle_xor_sync(x, i);
+			x = combine(x, shuffle_xor_sync(x, i));
 		}
 		if constexpr (THREADS == BLOCK) {
 			__shared__ f32 partial[BLOCK/WARP_SIZE];
@@ -28,10 +29,15 @@ namespace attnres {
 			// Replicate the four warp sums in every group of four lanes.
 			x = partial[lane % 4];
 			__syncthreads();
-			x += shuffle_xor_sync(x, 2);
-			x += shuffle_xor_sync(x, 1);
+			x = combine(x, shuffle_xor_sync(x, 2));
+			x = combine(x, shuffle_xor_sync(x, 1));
 		}
 		return x;
+	}
+
+	template<usize THREADS>
+	X17_DEVICE f32 sum_token(f32 x) {
+		return reduce_token<THREADS, false>(x);
 	}
 
 	// Shared implementation for the selected kernel and benchmark variants.

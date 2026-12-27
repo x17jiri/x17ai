@@ -29,7 +29,8 @@ pub struct VocabHead {
 	lse: Tensor,
 	loss: Tensor,
 	pub host_loss: Tensor,
-	pub dx: Tensor,
+	/// Vocabulary dX, reused for the final FFN dY in training.
+	pub grad: Tensor,
 }
 
 impl VocabHead {
@@ -64,11 +65,15 @@ impl VocabHead {
 				DType::F32,
 				PinnedCPUDevice::new(device.clone()),
 			)?,
-			dx: Tensor::new_empty(&[tokens, DIM], DType::E4m3, device.clone())?,
+			grad: Tensor::new_empty(&[tokens, DIM], DType::E4m3, device.clone())?,
 		})
 	}
 
-	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node) -> Result<()> {
+	pub fn training(&self) -> bool {
+		self.optimizer.is_some()
+	}
+
+	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node) -> Result<Node> {
 		let upload = graph.add_upload(&self.host_targets, &self.targets, &[])?;
 		let args = |op| VocabArgs {
 			x,
@@ -79,7 +84,7 @@ impl VocabHead {
 		};
 		let forward = graph.add_kernel(
 			&self.kernel,
-			args(VocabOp::ForwardDx { loss: &self.loss, dx: &self.dx }),
+			args(VocabOp::ForwardDx { loss: &self.loss, dx: &self.grad }),
 			&[ready, upload],
 		)?;
 		graph.add_download(&self.loss, &self.host_loss, &[forward])?;
@@ -100,7 +105,7 @@ impl VocabHead {
 				&[forward],
 			)?;
 		}
-		Ok(())
+		Ok(forward)
 	}
 
 	/// Read only after the graph has synchronized the loss download.

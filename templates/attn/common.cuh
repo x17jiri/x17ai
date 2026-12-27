@@ -15,6 +15,7 @@ namespace {
 	static constexpr usize O_STRIDE = {{o_stride}};
 	static constexpr f64 QK_SCALE = {{qk_scale}};
 	static constexpr f64 OUT_SCALE = {{out_scale}};
+	static constexpr f32 RMS_EPS = {{rms_eps}};
 
 	using Kernel = AttnForward<
 		N_HEADS,
@@ -25,6 +26,7 @@ namespace {
 		O_STRIDE,
 		QK_SCALE,
 		OUT_SCALE,
+		RMS_EPS,
 		{{learned_heads}} // LEARNED_HEADS
 	>;
 }

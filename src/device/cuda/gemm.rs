@@ -40,12 +40,13 @@ pub struct RMSNormConfig {
 	pub eps: f64,
 	pub head_dim: usize,
 	pub sep_dim: usize,
-	/// Number of (head_dim + sep_dim) groups. Remaining columns use the separator scale.
+	/// Number of (head_dim + sep_dim) groups. Trailing heads use suffix_out_scale.
 	pub n_heads: usize,
 
 	pub inp_scale: Scale,
 	pub head_out_scale: Scale,
 	pub sep_out_scale: Scale,
+	pub suffix_out_scale: Scale,
 }
 
 pub struct ResidualConfig {
@@ -123,7 +124,8 @@ impl EpilogueConfig for RMSNormConfig {
 		if !self.eps.is_finite() || self.eps < 0.0
 			|| !self.inp_scale.value.is_finite()
 			|| !self.head_out_scale.value.is_finite()
-			|| !self.sep_out_scale.value.is_finite() {
+			|| !self.sep_out_scale.value.is_finite()
+			|| !self.suffix_out_scale.value.is_finite() {
 			todo!("error for invalid values");
 		}
 
@@ -161,8 +163,8 @@ impl EpilogueConfig for RMSNormConfig {
 			),
 			inp_scale_val: String::new(),
 			inp_scale_dscr: String::new(),
-			out_scale_val: String::new(),
-			out_scale_dscr: String::new(),
+			out_scale_val: format_cpp_f64(self.suffix_out_scale.value * f64::sqrt(self.head_dim as f64)),
+			out_scale_dscr: format!("({}) * sqrt({})", self.suffix_out_scale.description, self.head_dim),
 			has_rrms_output: true,
 			has_residual_input: false,
 		}
@@ -278,7 +280,7 @@ impl<'a> NoExtraArgs<'a> {
 }
 
 pub struct RMSNormExtraArgs<'a> {
-	/// Omit the backward multipliers on the initial forward pass.
+	/// One multiplier per learned K and trailing positional V. Omit for recomputation.
 	pub rrms: Option<&'a Tensor>,
 }
 
@@ -983,14 +985,18 @@ impl GemmLauncher<RMSNormEpilogue> for RMSNormGemmLauncher {
 		}
 
 		let chunk = head_dim + sep_dim;
-		if chunk == 0 || n_heads > b_rows / chunk || (n_heads * chunk) % basic.metadata.N_PER_BLOCK != 0 {
+		if head_dim == 0 || sep_dim != head_dim || n_heads > b_rows / chunk
+			|| (n_heads * chunk) % basic.metadata.N_PER_BLOCK != 0
+		{
 			return Err(ErrPack::new(TensorOpError::Other, format!(
 				"RMSNorm requires {n_heads} groups of {chunk} columns to fit in {b_rows} outputs and end on a tile boundary"
 			)));
 		}
 		if let Some(rrms) = rrms {
+			// Each pair contributes one multiplier, as does each unpaired suffix head.
+			let rrms_cols = n_heads + (b_rows - n_heads * chunk) / head_dim;
 			tensor_check::matrix_shape(
-				"GEMM", "rrms", rrms, [Some(a_rows), Some(n_heads)],
+				"GEMM", "rrms", rrms, [Some(a_rows), Some(rrms_cols)],
 				&basic.device, DType::F32
 			)?;
 		}

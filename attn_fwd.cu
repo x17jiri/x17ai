@@ -6,6 +6,7 @@
 #include <filesystem>
 
 using namespace config;
+constexpr f64 V_SCALE_FIX = 1.5; // Legacy gated attention only.
 
 int main(int argc, char *argv[]) {
 	HarnessCliOptions cli;

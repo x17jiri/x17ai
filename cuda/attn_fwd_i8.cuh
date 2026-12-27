@@ -8,12 +8,12 @@ using b8::FixedI8;
 #pragma nv_diag_suppress 186
 
 // =============================================================================
-// Fused FlashAttention-style forward kernel (SM80, bf16, tensor-core MMA).
+// Fused FlashAttention-style forward kernel (SM80, INT8, tensor-core MMA).
 //
 // Computes causal sliding-window attention with:
 //   - Attention sinks: The sink token is handled separately since it lives outside the sliding window.
 //   - Scalable-Softmax (SSMax): per-query temperature = ln(e + n_tokens).
-//   - Online softmax with lazy rescaling for numerical stability.
+//   - Running-max exponential weights and per-head output RMSNorm.
 //   - Strict causal masking for learned heads
 //   - Optional trailing heads that directly copy V at lags 0, 1, ...
 //
@@ -22,11 +22,6 @@ using b8::FixedI8;
 //
 // Memory pipeline is double-buffered by default (controlled by GMEM_PRELOAD).
 // =============================================================================
-
-struct SoftmaxStats {
-	f32 sum;
-	f32 max;
-};
 
 template<
 	const usize _N_HEADS,
@@ -37,6 +32,7 @@ template<
 	const usize O_STRIDE,
 	const f64 QK_SCALE,
 	const f64 OUT_SCALE,
+	const f32 RMS_EPS,
 	const usize LEARNED_HEADS = _N_HEADS
 >
 struct AttnForward {
@@ -212,21 +208,17 @@ struct AttnForward {
 		}
 	}
 
-	// Scale all probabilities up by 255.0 so we can use u8 tensor cores.
+	// Scale max-relative weights by 255 so we can use u8 tensor cores.
 	static constexpr f32 PROB_SCALE = 255.0;
 
-	X17_DEVICE void online_softmax(
-		SoftmaxStats (&stats)[OWNED_ROWS],
+	X17_DEVICE void online_weights(
+		f32 (&maxima)[OWNED_ROWS],
 		b32::Fragment_16x16<f32> &rS_f32,
 		b32::Fragment_16x32<f32> (&rO_f32)[HEAD_TILES]
 	) {
 		static_assert(OWNED_ROWS == 2);
-		SoftmaxStats &top = stats[0];
-		SoftmaxStats &bot = stats[1];
-
-		// The `max` is for the entire owned row.
-		// The `sum` is just the elements owned by the current thread.
-		// Complete sum is calculated in combine_and_store().
+		f32 &top = maxima[0];
+		f32 &bot = maxima[1];
 
 		// Step 1: `max` of the owned values
 		f32 new_top_max = math::max(
@@ -240,20 +232,18 @@ struct AttnForward {
 		);
 
 		// Step 2: Rescale outputs if needed
-		f32 top_rescale = 1.0f;
-		f32 bot_rescale = 1.0f;
-		bool top_needs_rescale = new_top_max > top.max || new_bot_max > bot.max;
+		bool top_needs_rescale = new_top_max > top || new_bot_max > bot;
 		if (any_sync(top_needs_rescale)) {
-			new_top_max = math::max(new_top_max, top.max);
+			new_top_max = math::max(new_top_max, top);
 			new_top_max = math::max(new_top_max, shuffle_xor_sync(new_top_max, 1));
 			new_top_max = math::max(new_top_max, shuffle_xor_sync(new_top_max, 2));
 
-			new_bot_max = math::max(new_bot_max, bot.max);
+			new_bot_max = math::max(new_bot_max, bot);
 			new_bot_max = math::max(new_bot_max, shuffle_xor_sync(new_bot_max, 1));
 			new_bot_max = math::max(new_bot_max, shuffle_xor_sync(new_bot_max, 2));
 
-			top_rescale = math::fast::expb(top.max - new_top_max);
-			bot_rescale = math::fast::expb(bot.max - new_bot_max);
+			f32 top_rescale = math::fast::expb(top - new_top_max);
+			f32 bot_rescale = math::fast::expb(bot - new_bot_max);
 			X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
 				X17_UNROLL for (usize j = 0; j < 2; ++j) {
 					scale_(rO_f32[i].h16x16[j].v8x16[0], top_rescale);
@@ -261,8 +251,8 @@ struct AttnForward {
 				}
 			}
 
-			top.max = new_top_max;
-			bot.max = new_bot_max;
+			top = new_top_max;
+			bot = new_bot_max;
 		}
 
 		// Step 3: Replace scores with expb(score - max)
@@ -272,69 +262,69 @@ struct AttnForward {
 		//       precision problems because `log(SCALE)` can be much smaller than `value` and `max`
 		// - using `exp((value - max) + log(SCALE))`
 		//     - this was actually slower than the current `exp(value - max) * SCALE`
-		f32 top0 = math::fast::expb(rS_f32.v8x16[0].h8x8[0].get0() - top.max) * PROB_SCALE;
-		f32 top1 = math::fast::expb(rS_f32.v8x16[0].h8x8[0].get1() - top.max) * PROB_SCALE;
-		f32 top2 = math::fast::expb(rS_f32.v8x16[0].h8x8[1].get0() - top.max) * PROB_SCALE;
-		f32 top3 = math::fast::expb(rS_f32.v8x16[0].h8x8[1].get1() - top.max) * PROB_SCALE;
+		f32 top0 = math::fast::expb(rS_f32.v8x16[0].h8x8[0].get0() - top) * PROB_SCALE;
+		f32 top1 = math::fast::expb(rS_f32.v8x16[0].h8x8[0].get1() - top) * PROB_SCALE;
+		f32 top2 = math::fast::expb(rS_f32.v8x16[0].h8x8[1].get0() - top) * PROB_SCALE;
+		f32 top3 = math::fast::expb(rS_f32.v8x16[0].h8x8[1].get1() - top) * PROB_SCALE;
 		rS_f32.v8x16[0].h8x8[0].set(top0, top1);
 		rS_f32.v8x16[0].h8x8[1].set(top2, top3);
 
-		f32 bot0 = math::fast::expb(rS_f32.v8x16[1].h8x8[0].get0() - bot.max) * PROB_SCALE;
-		f32 bot1 = math::fast::expb(rS_f32.v8x16[1].h8x8[0].get1() - bot.max) * PROB_SCALE;
-		f32 bot2 = math::fast::expb(rS_f32.v8x16[1].h8x8[1].get0() - bot.max) * PROB_SCALE;
-		f32 bot3 = math::fast::expb(rS_f32.v8x16[1].h8x8[1].get1() - bot.max) * PROB_SCALE;
+		f32 bot0 = math::fast::expb(rS_f32.v8x16[1].h8x8[0].get0() - bot) * PROB_SCALE;
+		f32 bot1 = math::fast::expb(rS_f32.v8x16[1].h8x8[0].get1() - bot) * PROB_SCALE;
+		f32 bot2 = math::fast::expb(rS_f32.v8x16[1].h8x8[1].get0() - bot) * PROB_SCALE;
+		f32 bot3 = math::fast::expb(rS_f32.v8x16[1].h8x8[1].get1() - bot) * PROB_SCALE;
 		rS_f32.v8x16[1].h8x8[0].set(bot0, bot1);
 		rS_f32.v8x16[1].h8x8[1].set(bot2, bot3);
+	}
 
-		// Step 4: `sum` of the owned values
-		f32 top_add = (
-			(rS_f32.v8x16[0].h8x8[0].get0() + rS_f32.v8x16[0].h8x8[0].get1())
-			+ (rS_f32.v8x16[0].h8x8[1].get0() + rS_f32.v8x16[0].h8x8[1].get1())
-		);
-		top.sum = math::fma(top.sum, top_rescale, top_add);
-
-		f32 bot_add = (
-			(rS_f32.v8x16[1].h8x8[0].get0() + rS_f32.v8x16[1].h8x8[0].get1())
-			+ (rS_f32.v8x16[1].h8x8[1].get0() + rS_f32.v8x16[1].h8x8[1].get1())
-		);
-		bot.sum = math::fma(bot.sum, bot_rescale, bot_add);
+	// Four lanes share each head row. The accumulator is in units of
+	// PROB_SCALE * FIXED_I8_SCALE, including the unrounded sink contribution.
+	X17_DEVICE f32 output_rrms(const b32::Fragment_16x32<f32> (&out)[HEAD_TILES], usize row) {
+		f32 sq = 0;
+		X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
+			X17_UNROLL for (usize j = 0; j < 2; ++j) {
+				X17_UNROLL for (usize k = 0; k < 2; ++k) {
+					const auto &v = out[i].h16x16[j].v8x16[row].h8x8[k];
+					sq = math::fma(v.get0(), v.get0(), sq);
+					sq = math::fma(v.get1(), v.get1(), sq);
+				}
+			}
+		}
+		sq += shuffle_xor_sync(sq, 1);
+		sq += shuffle_xor_sync(sq, 2);
+		constexpr f64 SCALE = PROB_SCALE * b8::FIXED_I8_SCALE;
+		constexpr f32 FACTOR = f32(1.0 / (HEAD_DIM * SCALE * SCALE));
+		return math::fast::rsqrt(math::fma(sq, FACTOR, RMS_EPS));
 	}
 
 	X17_DEVICE void combine_and_store(
 		b32::Fragment_16x32<f32> (&rO_f32)[HEADS_PER_KERNEL][HEAD_TILES],
-		SoftmaxStats (&stats)[HEADS_PER_KERNEL][OWNED_ROWS],
+		f32 (&maxima)[HEADS_PER_KERNEL][OWNED_ROWS],
 		usize q_start,
 		usize q_warp_idx,
 		GMatrix<FixedI8, Q_PER_BLOCK, HEAD_GROUP_DIM> gOut_block,
-		f32 *gL_ptr,
+		f32 *saved_m,
 		usize seq_len,
 		usize i_head_base
 	) {
 		static_assert(KV_WARPS == 1, "current algorithm doesn't reduce over KV warps");
 		static_assert(OWNED_ROWS == 2);
 		b8::Fragment_16x32<FixedI8> rO[HEADS_PER_KERNEL * HEAD_TILES];
-		f32 top_L[HEADS_PER_KERNEL];
-		f32 bot_L[HEADS_PER_KERNEL];
+		f32 top_m[HEADS_PER_KERNEL];
+		f32 bot_m[HEADS_PER_KERNEL];
 		usize tid = threadIdx.x % WARP_SIZE;
 
 		X17_UNROLL for (usize h = 0; h < HEADS_PER_KERNEL; h++) {
-			SoftmaxStats &top_stats = stats[h][0];
-			SoftmaxStats &bot_stats = stats[h][1];
-
-			// Complete the row-wise sum reduction within each warp
-			top_stats.sum += shuffle_xor_sync(top_stats.sum, 1);
-			top_stats.sum += shuffle_xor_sync(top_stats.sum, 2);
-
-			bot_stats.sum += shuffle_xor_sync(bot_stats.sum, 1);
-			bot_stats.sum += shuffle_xor_sync(bot_stats.sum, 2);
-
-			// Keep log-sum-exp independent of the output scale.
-			top_L[h] = math::fast::logb(top_stats.sum) + top_stats.max;
-			bot_L[h] = math::fast::logb(bot_stats.sum) + bot_stats.max;
-
-			// Scale the entire weighted sum, including the sink, before INT8 rounding.
-			f32 top_rescale = math::fast::divide(f32(OUT_SCALE), top_stats.sum);
-			f32 bot_rescale = math::fast::divide(f32(OUT_SCALE), bot_stats.sum);
+			// RMSNorm cancels the common softmax denominator. Fold the RMS
+			// multiplier into the base-2 offset, as in AttnRes.
+			const f32 top_rrms = output_rrms(rO_f32[h], 0);
+			const f32 bot_rrms = output_rrms(rO_f32[h], 1);
+			top_m[h] = maxima[h][0] - math::fast::logb(top_rrms);
+			bot_m[h] = maxima[h][1] - math::fast::logb(bot_rrms);
+			// The accumulator uses V codes at ×8. Only the final store uses A's scale.
+			constexpr f32 TO_OUTPUT = f32(OUT_SCALE / (PROB_SCALE * b8::FIXED_I8_SCALE));
+			const f32 top_rescale = top_rrms * TO_OUTPUT;
+			const f32 bot_rescale = bot_rrms * TO_OUTPUT;
 
 			X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
 				X17_UNROLL for (usize j = 0; j < 2; ++j) {
@@ -345,16 +335,16 @@ struct AttnForward {
 			}
 		}
 
-		// Store log-sum-exp (L) values to GMEM for the backward pass.
+		// Store the folded offsets for backward.
 		// Each Q row is owned by 4 threads. We split the work as follows:
-		//    - tid % 4 == 0: write L for "top"
-		//    - tid % 4 == 2: write L for "bot"
+		//    - tid % 4 == 0: write the offset for "top"
+		//    - tid % 4 == 2: write the offset for "bot"
 		//    - otherwise: don't write anything
-		if (gL_ptr != nullptr && (tid & 1) == 0) {
+		if (saved_m != nullptr && (tid & 1) == 0) {
 			X17_UNROLL for (usize h = 0; h < HEADS_PER_KERNEL; h++) {
-				f32 *gL_head_ptr = gL_ptr + seq_len * (i_head_base + h);
-				gL_head_ptr[q_start + (tid / 4) + ((tid & 2) * 4)] =
-					((tid & 2) == 0 ? top_L[h] : bot_L[h]);
+				f32 *head_m = saved_m + seq_len * (i_head_base + h);
+				head_m[q_start + (tid / 4) + ((tid & 2) * 4)] =
+					((tid & 2) == 0 ? top_m[h] : bot_m[h]);
 			}
 		}
 
@@ -377,7 +367,7 @@ struct AttnForward {
 	}
 
 	// Each row ends with [V_0, V_1, ...] in lag order, after the learned KV pairs.
-	// Copy the original INT8 codes including sink V. No averaging or OUT_SCALE here.
+	// Positional V and its fallback sink already use OUT_SCALE.
 	X17_DEVICE void copy_positional_heads(
 		usize head_base, FixedI8 const *kv, FixedI8 const *sink_v, FixedI8 *out
 	) {
@@ -389,8 +379,8 @@ struct AttnForward {
 			usize col = head_base * HEAD_DIM + (i % VECS_PER_ROW) * VEC;
 			usize lag = col / HEAD_DIM - LEARNED_HEADS;
 			usize v_col = KV_PREFIX + (col - LEARNED_HEADS * HEAD_DIM);
-			FixedI8 const *src = row < lag ? sink_v + col : kv + (row - lag) * KV_STRIDE + v_col;
-			*reinterpret_cast<uint4 *>(out + row * O_STRIDE + col) = *reinterpret_cast<uint4 const *>(src);
+			const FixedI8 *src = row < lag ? sink_v + col : kv + (row - lag) * KV_STRIDE + v_col;
+			*reinterpret_cast<uint4 *>(out + row * O_STRIDE + col) = *reinterpret_cast<const uint4 *>(src);
 		}
 	}
 
@@ -400,7 +390,7 @@ struct AttnForward {
 		FixedI8 const *gSinkV_ptr,
 		f32 const *gAttnTemperature_ptr,
 		FixedI8 *gOut_ptr,
-		f32 *gL_ptr,
+		f32 *saved_m,
 		usize window_size
 	) {
 		static_assert(KV_WARPS == 1, "current algorithm doesn't reduce over KV warps");
@@ -509,28 +499,16 @@ struct AttnForward {
 			}
 		}
 
-		// Initialize online softmax stats with the sink token's contribution.
-		//
-		// The sink token is not part of the KV loop, so we seed the stats:
-		//   max = sink_score
-		//   sum = expb(sink_score - max) = expb(0) = 1.0
-		//
-		// Why `* 0.25` in sum? In the MMA fragment layout, 4 threads share each
-		// Q row. Each thread independently accumulates a partial sum and combine_and_store()
-		// sums all 4 partials. The sink contributes only once to the real sum,
-		// so each thread's copy must be 1/4 of the value.
-		f32 sink_score[HEADS_PER_KERNEL][OWNED_ROWS];
+		// The sink seeds the running maximum and the output accumulator.
 		i32 sink_score_i32[HEADS_PER_KERNEL][OWNED_ROWS];
 		calculate_sink_scores(rQ, rSinkK, sink_score_i32);
 
 		f32 temperature[HEADS_PER_KERNEL][OWNED_ROWS];
-		SoftmaxStats stats[HEADS_PER_KERNEL][OWNED_ROWS];
+		f32 maxima[HEADS_PER_KERNEL][OWNED_ROWS];
 		X17_UNROLL for (usize h = 0; h < HEADS_PER_KERNEL; h++) {
 			X17_UNROLL for (usize row = 0; row < OWNED_ROWS; ++row) {
 				temperature[h][row] = row_temperature[row] * head_temperature[h];
-				sink_score[h][row] = f32(sink_score_i32[h][row]) * temperature[h][row];
-				stats[h][row].max = sink_score[h][row];
-				stats[h][row].sum = 0.25f * PROB_SCALE;
+				maxima[h][row] = f32(sink_score_i32[h][row]) * temperature[h][row];
 			}
 		}
 
@@ -601,7 +579,7 @@ struct AttnForward {
 
 			b8::Fragment_16x16<u8> rP[HEADS_PER_KERNEL];
 			X17_UNROLL for (usize h = 0; h < HEADS_PER_KERNEL; h++) {
-				online_softmax(stats[h], rS_f32[h], rO_f32[h]);
+				online_weights(maxima[h], rS_f32[h], rO_f32[h]);
 				round_cast(rS_f32[h], rP[h]);
 			}
 
@@ -641,11 +619,11 @@ struct AttnForward {
 		GMatrix<FixedI8, Q_PER_BLOCK, HEAD_GROUP_DIM> gOut_block = gO.template tile_m<Q_PER_BLOCK>(q_block_idx);
 		combine_and_store(
 			rO_f32,
-			stats,
+			maxima,
 			q_start,
 			q_warp_idx,
 			gOut_block,
-			gL_ptr,
+			saved_m,
 			seq_len,
 			i_head_base
 		);
@@ -661,9 +639,9 @@ attn_forward(
 	FixedI8 const *gSinkV_ptr,
 	f32 const *gAttnTemperature_ptr,
 	FixedI8 *gOut_ptr,
-	f32 *gL_ptr,
+	f32 *saved_m,
 	usize window_size
 ) {
 	AttnForward attn_forward = AttnForward();
-	attn_forward.run(seq_len, gQ_ptr, gKV_ptr, gSinkK_ptr, gSinkV_ptr, gAttnTemperature_ptr, gOut_ptr, gL_ptr, window_size);
+	attn_forward.run(seq_len, gQ_ptr, gKV_ptr, gSinkK_ptr, gSinkV_ptr, gAttnTemperature_ptr, gOut_ptr, saved_m, window_size);
 }
