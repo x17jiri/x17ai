@@ -64,6 +64,8 @@ def create_inputs() -> None:
 	ffn_y_weights = new_randn(MODEL_DIM, F_WIDTH, generator=generator)
 
 	store_tensor(x, "x_f32.bin", expected_variance=1.0)
+	# History slot zero is E4M3. Isolated projections start after AttnRes and take INT8.
+	store_tensor(x, "x_f8.safetensors")
 	store_tensor(x, "x_i8.bin")
 	store_tensor(x, "x_i8.safetensors")
 	store_tensor(sinks_k, "sinks_k_f32.bin", expected_variance=1.0)

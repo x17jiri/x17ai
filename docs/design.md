@@ -129,7 +129,7 @@ produces `MODEL_DIM` channels. Append each result to the history
 before computing the next layer's input.
 
 ```text
-Token IDs (u16) → embedding lookup → history[0] (FP8 E4M3)
+history[0] (FP8 E4M3) ← token lookup (u16 IDs) or direct E4M3 upload
   │
   ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
   │    → Q, gate and KV projections → gated attention → output projection
@@ -162,11 +162,12 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
 
-The [embedding kernel](../cuda/embedding_fwd_i8.cu) looks up each token
-in the separate INT8 ×8 table and converts its row to E4M3 in history
-slot 0. Each thread loads and stores 16 bytes. For precomputed INT8 ×8
-embeddings the graph uploads rows to the reusable X buffer and uses the
-same conversion in token order. The first AttnRes call normalizes them.
+History slot 0 holds the whole `[tokens, MODEL_DIM]` embedding matrix.
+For token IDs, the [embedding kernel](../cuda/embedding_fwd_f8.cu)
+copies rows from the independent E4M3 table, 16 bytes per thread.
+For precomputed E4M3 embeddings, a single graph upload writes directly
+to slot 0. The first AttnRes call computes the embedding RRMS and writes
+the normalized INT8 ×8 input to the projection kernels.
 
 Each output projection
 precedes the next AttnRes node, so the history prefix is complete before

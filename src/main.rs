@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if let Some(mode) = args.next() {
 		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin [--lion]]]";
 		let dir = args.next().ok_or(usage)?;
-		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_i8.safetensors"));
+		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_f8.safetensors"));
 		let lion = match args.next() {
 			None => false,
 			Some(flag) if flag == "--lion" => true,

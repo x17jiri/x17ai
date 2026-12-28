@@ -14,14 +14,14 @@ fn invalid_id_on_replay() -> Result<(), Box<dyn std::error::Error>> {
 	let host = PinnedCPUDevice::new(device.clone());
 	let input = Tensor::new(&TensorLiteral1D::new(&[0_u16, 1]), host.clone())?;
 	let ids = Tensor::new_empty(&[2], DType::UInt16, device.clone())?;
-	let weights = Tensor::new_empty(&[2, 2048], DType::Int8, device.clone())?;
+	let weights = Tensor::new_empty(&[2, 2048], DType::E4m3, device.clone())?;
 	let output = Tensor::new_empty(&[2, 2048], DType::E4m3, device.clone())?;
 	let kernel = EmbeddingKernel::new(device.clone(), &mut Diagnostics::new())
 		.map_err(|_| "failed to build embedding kernel")?;
 	let mut graph = CudaGraph::new(&device)?;
 	let upload = graph.add_upload(&input, &ids, &[])?;
 	let args = EmbeddingArgs {
-		ids: Some(&ids),
+		ids: &ids,
 		weights: &weights,
 		output: &output,
 	};

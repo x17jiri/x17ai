@@ -10,8 +10,8 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from block_utils import (
-	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
-	MODEL_DIM, N_HEADS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, ROOT,
+	ATTN_OUT_I8_SCALE, ATTN_WIDTH, F8_DTYPE, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
+	MODEL_DIM, N_HEADS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, ROOT, e4m3_ftz,
 )
 from new_block import quantize_i8_codes, rms_norm
 
@@ -22,8 +22,29 @@ def init_embedding(directory: Path, seed: int) -> None:
 	# Separate RNG so adding the input table leaves the layer weights unchanged.
 	rng = torch.Generator(device="cpu").manual_seed(seed + 1)
 	weights = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
-	codes = quantize_i8_codes(weights).to(torch.int8)
-	save_file({"embedding": codes}, str(directory / "embedding.safetensors"))
+	save_file({"embedding": e4m3_ftz(weights).to(F8_DTYPE)}, str(directory / "embedding.safetensors"))
+
+
+def convert_embedding(directory: Path) -> None:
+	"""Preserve the history codes produced by the old INT8 lookup kernel."""
+	config = json.loads((directory / "config.json").read_text())
+	path = directory / "embedding.safetensors"
+	table = load_file(str(path))
+	if table.keys() != {"embedding"} or table["embedding"].shape != (config["VOCAB_SIZE"], config["MODEL_DIM"]):
+		raise ValueError("expected one embedding table matching config.json")
+	weights = table["embedding"]
+	if weights.dtype == F8_DTYPE:
+		return
+	if weights.dtype != torch.int8 or config["FIXED_I8_SCALE"] != FIXED_I8_SCALE:
+		raise ValueError("expected INT8 ×8 embedding weights")
+	values = weights.float() / FIXED_I8_SCALE
+	# The old CUDA encoder rounded exact midpoints away from zero. Move one
+	# FP32 step outward to reproduce that rule with PyTorch's ties-to-even cast.
+	codes = torch.nextafter(values, 2 * values).to(F8_DTYPE)
+	with TemporaryDirectory(dir=directory) as tmp:
+		converted = Path(tmp) / path.name
+		save_file({"embedding": codes}, str(converted))
+		converted.replace(path)
 
 
 def init_vocab(directory: Path, seed: int) -> None:
@@ -144,10 +165,15 @@ if __name__ == "__main__":
 	parser.add_argument("--layers", type=int, default=64, help="Attention and FFN each count as one layer")
 	parser.add_argument("--seed", type=int, default=42)
 	extend = parser.add_mutually_exclusive_group()
+	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
+		if args.convert_embedding:
+			convert_embedding(args.output)
+			print(f"Embedding table in {args.output} is E4M3")
+			raise SystemExit(0)
 		if args.add_gates:
 			config = json.loads((args.output / "config.json").read_text())
 			init_gates(args.output, config["pairs"], config["seed"], config["N_HEADS"], config["MODEL_DIM"])

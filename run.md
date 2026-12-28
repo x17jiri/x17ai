@@ -45,12 +45,17 @@ Each file contains one tensor named after the file stem. The default
 layout follows the dimensions in `block.config.json`.
 
 `model/embedding.safetensors` holds the independent input embedding table
-of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB at INT8 ×8).
+of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB in FP8 E4M3).
 It uses a standard normal initialization with seed + 1, leaving all layer
 weights reproducible. The independent output projection uses seed + 2.
 Under `model/vocab/`, the files `weights.safetensors` (INT8 ×8),
 `remainder.safetensors` (INT16) and `momentum.safetensors` (zero BF16)
 each have shape `[32768, 2048]`. The last two are loaded for Lion only.
+
+Run `python init_model.py --convert-embedding` once for a model with an
+INT8 ×8 input table. It converts `embedding.safetensors` in place using
+the old lookup kernel's rounding rule, preserving the bytes in history.
+Fresh models round the original floating-point samples directly to E4M3.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
 FP32 tensor of shape `[65, 2048]`. For `layer_N`, row `2*N` feeds attention
@@ -92,8 +97,8 @@ of the single-pair fixtures used by `cargo run` below.
 Run `cargo run -- --model model data/train/0000.bin` to process the first
 16,385 token IDs in a corpus file. The launcher checks all IDs against
 `VOCAB_SIZE`. The graph uploads 32 KiB each of input IDs and shifted
-target IDs and converts the selected INT8 ×8
-embedding rows to E4M3 in history slot 0. If an invalid ID reaches the GPU
+target IDs and copies the selected E4M3 embedding rows into history
+slot 0. If an invalid ID reaches the GPU
 during replay, a device assertion fails the launch at synchronization.
 Restart the process after a device assertion. Use
 `cargo test --bin x17ai benchmark_embedding -- --ignored --nocapture`
@@ -113,18 +118,21 @@ through the final query, reusing the vocabulary dX buffer for the last
 FFN dY. The stack weights remain frozen. Updated weights and optimizer state live only
 in the graph's GPU buffers and are discarded when the process exits.
 
-Run `cargo run -- --model model` to feed `tmp/block_torch/x_i8.safetensors`
-through the full stack. To supply a different embedding matrix, use
+Run `cargo run -- --model model` to upload `tmp/block_torch/x_f8.safetensors`
+directly into history slot 0. Generate this random fixture with
+`python new_block.py --create-inputs`. The separate `x_i8` fixtures
+feed the isolated projection tests that start after AttnRes.
+To supply a different embedding matrix, use
 `cargo run -- --model model path/to/input.safetensors`. The input file
-must contain one INT8 ×8 matrix of shape `[tokens, MODEL_DIM]`, with a
+must contain one E4M3 matrix of shape `[tokens, MODEL_DIM]`, with a
 positive multiple of 64 tokens forming one sequence. Without next-token
 targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 288 layer kernels, one embedding conversion,
+and builds one CUDA graph. The default stack has 288 layer kernels,
 32 attention downloads and one final FFN download. The corpus path
-fuses lookup with conversion and adds final AttnRes, vocabulary forward + dX, a loss
+adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
 download and optionally one Lion kernel and two AttnRes backward kernels.
 Each AttnRes node waits for the newest
 history slot. Q, gate and KV can run concurrently once their input is ready.
