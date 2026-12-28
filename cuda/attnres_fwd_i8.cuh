@@ -8,7 +8,7 @@ namespace attnres {
 	// each lane owns several such vectors, interleaved across the warp.
 	union alignas(16) Codes {
 		int4 packed;
-		i32 words[4];
+		b8::E4m3 fp8[16];
 		i8 bytes[16];
 	};
 
@@ -43,7 +43,7 @@ namespace attnres {
 	// Shared implementation for the selected kernel and benchmark variants.
 	template<usize D, usize THREADS, bool REPLAY = false>
 	X17_DEVICE void forward_impl(
-		const f32 *query, const i8 *history,
+		const f32 *query, const b8::E4m3 *history,
 		std::conditional_t<REPLAY, const f32, f32> *rrms,
 		std::conditional_t<REPLAY, const f32, f32> *saved_m,
 		usize tokens, usize depth, f32 eps, i8 *output
@@ -63,9 +63,7 @@ namespace attnres {
 			}
 		}
 
-		constexpr f64 SCALE = b8::FIXED_I8_SCALE;
-		constexpr f32 RMS_FACTOR = f32(1.0 / (D*SCALE*SCALE));
-		// In the score the INT8 scale cancels between the dot product and RMS.
+		constexpr f32 RMS_FACTOR = 1.0f / D;
 		constexpr f32 SCORE_RMS_FACTOR = f32(1.0 / (D*math::fast::logb_e*math::fast::logb_e));
 		size_t slot = size_t(depth - 1) * tokens + t;
 		f32 m = REPLAY ? saved_m[slot] : -INFINITY;
@@ -73,30 +71,31 @@ namespace attnres {
 			size_t row = size_t(h) * tokens + t;
 			f32 inv_rms;
 			if constexpr (!decltype(newest)::value) inv_rms = rrms[row];
-			Codes y[VECTORS];
+			f32 y[VECTORS][16];
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-				y[j].packed = reinterpret_cast<const int4 *>(history + row * D)[lane + j * THREADS];
+				Codes codes;
+				codes.packed = reinterpret_cast<const int4 *>(history + row * D)[lane + j * THREADS];
+				X17_UNROLL for (usize i = 0; i < 16; ++i) {
+					y[j][i] = b8::e4m3_to_f32(codes.fp8[i]);
+				}
 			}
 
 			f32 sums[4] = {};
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					sums[i%4] += q[j][i] * f32(y[j].bytes[i]);
+					sums[i%4] += q[j][i] * y[j][i];
 				}
 			}
 			f32 dot = (sums[0]+sums[1]) + (sums[2]+sums[3]);
 
 			if constexpr (decltype(newest)::value) {
-				// Cache the multiplier for base-b scores computed directly from codes.
-				i32 sq = 0;
+				// Cache the multiplier for base-b scores computed from decoded values.
+				f32 sq = 0;
 				X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-					X17_UNROLL for (usize i = 0; i < 4; ++i) {
-						i32 v = y[j].words[i];
-						sq = __dp4a(v, v, sq);
-					}
+					X17_UNROLL for (usize i = 0; i < 16; ++i) sq += y[j][i] * y[j][i];
 				}
 				inv_rms = math::fast::rsqrt(
-					math::fma(sum_token<THREADS>(f32(sq)), SCORE_RMS_FACTOR, eps)
+					math::fma(sum_token<THREADS>(sq), SCORE_RMS_FACTOR, eps)
 				);
 				if (lane == 0) rrms[row] = inv_rms;
 			}
@@ -112,7 +111,7 @@ namespace attnres {
 			}
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					acc[j][i] = a*acc[j][i] + b*f32(y[j].bytes[i]);
+					acc[j][i] = a*acc[j][i] + b*y[j][i];
 				}
 			}
 		};
@@ -124,7 +123,7 @@ namespace attnres {
 		if constexpr (!REPLAY) {
 			attend(depth - 1, std::true_type{});
 
-			// Normalize the weighted sum of codes directly. Epsilon guards a zero sum.
+			// Normalize the weighted sum directly. Epsilon guards a zero sum.
 			f32 sq = 0;
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
 				X17_UNROLL for (usize i = 0; i < 16; ++i) sq += acc[j][i] * acc[j][i];
@@ -136,18 +135,18 @@ namespace attnres {
 		X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
 			Codes out;
 			X17_UNROLL for (usize i = 0; i < 16; ++i) {
-				out.bytes[i] = b8::f32_to_fixedi8(acc[j][i] * scale);
+				out.bytes[i] = b8::f32_to_fixedi8(acc[j][i] * (scale * b8::FIXED_I8_SCALE));
 			}
 			reinterpret_cast<int4 *>(output + size_t(t) * D)[lane + j * THREADS] = out.packed;
 		}
 	}
 
 	// Variant A. Launch one 128-thread block per token. The FP32 query [D]
-	// is shared across tokens. History [depth, tokens, D] and output [tokens, D]
-	// use INT8 x8. For depth >= 1, read rrms[0..depth-1) and write rrms[depth-1].
+	// is shared across tokens. History [depth, tokens, D] uses E4M3. Output [tokens, D]
+	// uses INT8 x8. For depth >= 1, read rrms[0..depth-1) and write rrms[depth-1].
 	template<usize D>
 	X17_DEVICE void forward(
-		const f32 *query, const i8 *history, f32 *rrms, f32 *saved_m,
+		const f32 *query, const b8::E4m3 *history, f32 *rrms, f32 *saved_m,
 		usize depth, f32 eps, i8 *output
 	) {
 		forward_impl<D, BLOCK>(query, history, rrms, saved_m, gridDim.x, depth, eps, output);
@@ -155,7 +154,7 @@ namespace attnres {
 
 	template<usize D>
 	X17_DEVICE void replay(
-		const f32 *query, const i8 *history, const f32 *rrms, const f32 *saved_m,
+		const f32 *query, const b8::E4m3 *history, const f32 *rrms, const f32 *saved_m,
 		usize depth, i8 *output
 	) {
 		forward_impl<D, BLOCK, true>(query, history, rrms, saved_m, gridDim.x, depth, 0.0f, output);

@@ -15,9 +15,9 @@ python verify_i8_tensor.py tmp/block_torch/kv_i8.safetensors tmp/block_rust/kv_i
 python verify_tensor.py tmp/block_torch/kv_rrms_f32.safetensors tmp/block_rust/kv_rrms_f32.safetensors >> "$out"
 python verify_i8_tensor.py tmp/block_torch/attn_out_i8.safetensors tmp/block_rust/attn_out_i8.safetensors >> "$out"
 python verify_tensor.py tmp/block_torch/attn_m_f32.safetensors tmp/block_rust/attn_m_f32.safetensors >> "$out"
-python verify_i8_tensor.py tmp/block_torch/attn_y_i8.safetensors tmp/block_rust/attn_y_i8.safetensors >> "$out"
+python verify_tensor.py tmp/block_torch/attn_y_f8.safetensors tmp/block_rust/attn_y_f8.safetensors >> "$out"
 python verify_tensor.py tmp/block_torch/ffn_f_f8.safetensors tmp/block_rust/ffn_f_f8.safetensors >> "$out"
-python verify_i8_tensor.py tmp/block_torch/ffn_y_i8.safetensors tmp/block_rust/ffn_y_i8.safetensors >> "$out"
+python verify_tensor.py tmp/block_torch/ffn_y_f8.safetensors tmp/block_rust/ffn_y_f8.safetensors >> "$out"
 
 if ! diff -u expected.txt "$out"; then
 	echo "ERROR: tensor check output differs from expected.txt"

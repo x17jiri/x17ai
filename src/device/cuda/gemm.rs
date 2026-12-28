@@ -82,7 +82,7 @@ pub trait EpilogueConfig {
 
 impl EpilogueConfig for ScaleConfig {
 	fn is_c_dtype_allowed(&self, c_dtype: DType) -> bool {
-		matches!(c_dtype, DType::Int8 | DType::F32)
+		matches!(c_dtype, DType::Int8 | DType::E4m3 | DType::F32)
 	}
 
 	fn writer_template(&self, _c_cols: Option<NonZeroUsize>, c_dtype: DType) -> BasicGemmWriterTemplate {
@@ -94,8 +94,12 @@ impl EpilogueConfig for ScaleConfig {
 			use_l2_norm: false,
 			use_geglu: false,
 			use_residual: false,
-			c_type: if c_dtype == DType::F32 { "f32" } else { "i8" },
-			store_type: "b8::I8Store",
+			c_type: match c_dtype {
+				DType::F32 => "f32",
+				DType::E4m3 => "b8::E4m3",
+				_ => "i8",
+			},
+			store_type: if c_dtype == DType::E4m3 { "b8::E4m3Store" } else { "b8::I8Store" },
 			c_stride_expr: if c_dtype == DType::F32 { "B_COLS" } else { "b_rows" },
 			head_dim: 0,
 			sep_dim: 0,
@@ -536,6 +540,11 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			writer_template.c_stride_expr = "2 * B_COLS";
 		}
 
+		// Only the forward, scaled E4M3 @ INT8^T projection has two
+		// non-transposed fragment loads and a linear output scale.
+		let use_f16 = !gemm_config.a.trans && gemm_config.b.trans
+			&& gemm_config.a.dtype == DType::E4m3 && gemm_config.b.dtype == DType::Int8
+			&& !writer_template.use_geglu && !writer_template.use_residual && !writer_template.use_l2_norm;
 		let common = BasicGemmCommonTemplate {
 			weight_grad,
 			geglu_backward,
@@ -543,8 +552,8 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			a_cols: gemm_config.a.cols,
 			b_rows,
 			use_b16_gemm: gemm_config.a.dtype == DType::E4m3 || gemm_config.b.dtype == DType::E4m3,
-			a_loader,
-			b_loader,
+			a_loader: if use_f16 { "E4m3F16MatrixLoader" } else { a_loader },
+			b_loader: if use_f16 { "I8F16MatrixLoader" } else { b_loader },
 			writer: &writer_template,
 		};
 		kernel_build::write_generated_file(

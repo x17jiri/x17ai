@@ -94,6 +94,9 @@ namespace {
 		(
 			({{writer.inp_scale_val}})  // INP_SCALE = {{writer.inp_scale_dscr}}
 			* ({{writer.out_scale_val}}) // OUT_SCALE = {{writer.out_scale_dscr}}
+			{% if use_b16_gemm %}
+			* InputLoader::DECODE_SCALE
+			{% endif %}
 		)
 	>;
 	{% endif %}

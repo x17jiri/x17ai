@@ -360,11 +360,11 @@ mod tests {
 		const D: usize = 2048;
 		let device = CudaDevice::new(0)?;
 		let host = PinnedCPUDevice::new(device.clone());
-		let input = Tensor::new_empty(&[1, 1, D], DType::Int8, host.clone())?;
+		let input = Tensor::new_empty(&[1, 1, D], DType::E4m3, host.clone())?;
 		let result = Tensor::new_empty(&[1, D], DType::Int8, host.clone())?;
 		let query = Tensor::new(&TensorLiteral1D::new(&[0.0; D]), host)?;
 		let q = Tensor::new_empty(query.shape(), DType::F32, device.clone())?;
-		let history = Tensor::new_empty(input.shape(), DType::Int8, device.clone())?;
+		let history = Tensor::new_empty(input.shape(), DType::E4m3, device.clone())?;
 		let output = Tensor::new_empty(result.shape(), DType::Int8, device.clone())?;
 		let rrms = Tensor::new_empty(&[1, 1], DType::F32, device.clone())?;
 		let saved_m = Tensor::new_empty(&[1, 1], DType::F32, device.clone())?;
@@ -372,7 +372,7 @@ mod tests {
 		let kernel = AttnResForwardKernel::new(device.clone(), D, &mut diag)
 			.map_err(|_| diag.list.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
 
-		let pageable = Tensor::new_empty(input.shape(), DType::Int8, CPUDevice::new())?;
+		let pageable = Tensor::new_empty(input.shape(), DType::E4m3, CPUDevice::new())?;
 		let mut graph = CudaGraph::new(&device)?;
 		assert!(graph.add_upload(&pageable, &history, &[]).is_err());
 		assert!(graph.add_upload(&input, &output, &[]).is_err());
@@ -395,9 +395,9 @@ mod tests {
 
 		// At depth one, a constant input normalizes to +1 or -1 (INT8 at ×8).
 		for sign in [1_i8, -1] {
-			let bytes = [(sign * 16).cast_unsigned(); D];
+			let bytes = [if sign > 0 { 0x40 } else { 0xc0 }; D]; // E4M3 ±2
 			let view = safetensors::tensor::TensorView::new(
-				safetensors::Dtype::I8,
+				safetensors::Dtype::F8_E4M3,
 				input.shape().to_vec(),
 				&bytes,
 			)?;

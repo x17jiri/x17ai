@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import torch
-from block_utils import decode_i8, i8_scales
+from block_utils import F8_DTYPE, decode_i8, i8_scales
 
 if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
 	import matplotlib
@@ -38,6 +38,11 @@ def load_tensor(path: str, dtype: str) -> torch.Tensor:
 		return load_f32(path)
 	if dtype == "i8":
 		return load_i8(path)
+	if dtype == "f8":
+		if F8_DTYPE is None:
+			raise ValueError("This PyTorch build lacks float8_e4m3fn support")
+		raw = bytearray(Path(path).read_bytes())
+		return torch.frombuffer(raw, dtype=torch.uint8).view(F8_DTYPE).float()
 	raise ValueError(f"Unsupported dtype: {dtype}")
 
 
@@ -47,6 +52,8 @@ def infer_dtype_from_path(path: str) -> str:
 		return "f32"
 	if "_i8" in stem:
 		return "i8"
+	if "_f8" in stem:
+		return "f8"
 	return "bf16"
 
 
@@ -254,10 +261,10 @@ def main() -> None:
 	parser = argparse.ArgumentParser(description="Plot histogram statistics for a tensor .bin file")
 	parser.add_argument("tensor_file", help="Tensor .bin file to inspect")
 	parser.add_argument("var_file", nargs="?", default=None, help="Optional .var file containing the expected variance")
-	parser.add_argument("--dtype", choices=["bf16", "f32", "i8"], default=None, help="Tensor element type")
+	parser.add_argument("--dtype", choices=["bf16", "f32", "i8", "f8"], default=None, help="Tensor element type")
 	parser.add_argument("--overlay", default=None, help="Optional second tensor .bin file to overlay")
 	parser.add_argument("--overlay-var", default=None, help="Optional .var file for the overlay tensor")
-	parser.add_argument("--overlay-dtype", choices=["bf16", "f32", "i8"], default=None, help="Overlay tensor element type")
+	parser.add_argument("--overlay-dtype", choices=["bf16", "f32", "i8", "f8"], default=None, help="Overlay tensor element type")
 	parser.add_argument("--bins", type=int, default=150, help="Histogram bin count")
 	parser.add_argument("--title", default=None, help="Plot title")
 	parser.add_argument("--output", default=None, help="Optional output .png path")

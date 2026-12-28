@@ -833,6 +833,27 @@ namespace sm80 {
 		);
 	}
 
+	X17_DEVICE void mma_f16_f32(
+		u32       &d0, u32       &d1, u32       &d2, u32       &d3,
+		u32 const &a0, u32 const &a1, u32 const &a2, u32 const &a3,
+		u32 const &b0, u32 const &b1,
+		u32 const &c0, u32 const &c1, u32 const &c2, u32 const &c3
+	) {
+		asm volatile(
+			"\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+			"{%0,  %1,  %2,  %3},"
+			"{%4,  %5,  %6,  %7},"
+			"{%8,  %9},"
+			"{%10, %11, %12, %13};\n"
+			:
+				"=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+			:
+				"r"(a0),  "r"(a1),  "r"(a2),  "r"(a3),
+				"r"(b0),  "r"(b1),
+				"r"(c0),  "r"(c1),  "r"(c2),  "r"(c3)
+		);
+	}
+
 	X17_DEVICE void mma_i8_i32(
 		u32       &d0, u32       &d1, u32       &d2, u32       &d3,
 		u32 const &a0, u32 const &a1, u32 const &a2, u32 const &a3,

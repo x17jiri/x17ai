@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from block_utils import FIXED_I8_SCALE, F8_DTYPE, L2_NORM_EPS, MODEL_DIM, e4m3_ftz
+from block_utils import F8_DTYPE, L2_NORM_EPS, MODEL_DIM, e4m3_ftz
 
 
 def create_inputs(path, count, tokens):
@@ -14,7 +14,7 @@ def create_inputs(path, count, tokens):
 	shape = (count, tokens, MODEL_DIM)
 	# Exercise different key RMS values, including some well below one.
 	scale = torch.linspace(0.35, 1.8, count).view(count, 1, 1)
-	y = (torch.randn(shape) * scale * FIXED_I8_SCALE).round().clamp(-127, 127).to(torch.int8)
+	y = e4m3_ftz(torch.randn(shape) * scale).to(F8_DTYPE)
 	q = torch.randn(count, MODEL_DIM) / MODEL_DIM**0.5
 	q[1::3] = 0  # Uniform weights, as at initialization.
 	dx = torch.randn(shape)
@@ -28,7 +28,7 @@ def verify(path):
 	def read(name):
 		return load_file(path / f"{name}.safetensors")["tensor"]
 
-	y = (read("y").float() / FIXED_I8_SCALE).requires_grad_()
+	y = read("y").float().requires_grad_()
 	q = read("q").requires_grad_()
 	dx = read("dx").float()
 	# Differentiate ordinary softmax + RMSNorm in PyTorch independently of
@@ -55,7 +55,7 @@ def verify(path):
 	# History now holds the projected gradients in the original byte storage.
 	x = torch.stack(x).detach()
 	g = dx - x * (dx*x).mean(-1, keepdim=True)
-	compare("projected dX", read("history") * read("scales").unsqueeze(-1), g, 0.011)
+	compare("projected dX", read("history").view(torch.int8) * read("scales").unsqueeze(-1), g, 0.011)
 
 
 if __name__ == "__main__":

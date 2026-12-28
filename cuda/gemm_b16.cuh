@@ -81,14 +81,35 @@ namespace b16 {
 		Interleaved,
 	};
 
+	// Expand two adjacent bytes into an MMA register. FP8 activations
+	// retain their exponent bias, compensated once in the output scale.
+	template<typename T, bool HIGH>
+	X17_DEVICE u32 unpack_f16(u32 bytes) {
+		if constexpr (std::is_same_v<T, b8::E4m3>) {
+			u32 x = __byte_perm(bytes, 0, HIGH ? 0x3424 : 0x1404);
+			return (x & 0x80008000u) | ((x & 0x7f007f00u) >> 1);
+		} else {
+			static_assert(std::is_same_v<T, i8>);
+			// Bit pattern 0x64xx represents 1024 + xx. Flip the sign
+			// bit to bias signed bytes by 128, then subtract 1152.
+			u32 x = __byte_perm(bytes ^ 0x80808080u, 0x64646464u, HIGH ? 0x4342 : 0x4140);
+			u32 result;
+			asm("sub.f16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(0x64806480u));
+			return result;
+		}
+	}
+
 	template<
 		typename T,
 		const usize _GN,
 		const usize _M, const usize _K,
-		const usize _GMEM_PRELOAD, KOrder TRANS_K_ORDER
+		const usize _GMEM_PRELOAD, KOrder TRANS_K_ORDER, typename _Elem = bf16
 	>
 	struct ByteMatrixLoader {
-		using Elem = bf16;
+		using Elem = _Elem;
+		// Restore the activation exponent bias in the linear epilogue.
+		static constexpr f64 DECODE_SCALE =
+			std::is_same_v<Elem, f16> && std::is_same_v<T, b8::E4m3> ? b8::E4M3_F16_SCALE : 1.0;
 		static_assert(std::is_same_v<T, b8::E4m3> || std::is_same_v<T, i8>);
 
 		X17_DEVICE static bf16 decode_byte(u8 value) {
@@ -140,18 +161,31 @@ namespace b16 {
 			);
 		}
 
-		X17_DEVICE void load_fragment(usize step, usize m, usize k, Fragment_32x32<bf16> &frag) {
+		X17_DEVICE void load_fragment(usize step, usize m, usize k, Fragment_32x32<Elem> &frag) {
 			usize first_col = K * (step % GMEM_PRELOAD);
 			b8::Fragment_32x32<T> bytes;
 			b8::load_fragment(sPreload, 32*m, first_col + 32*k, bytes);
 			// Each lane keeps its four adjacent bytes. Within 16 columns the
 			// two MMA halves see [0,1,4,5,8,9,12,13] and [2,3,6,7,10,11,14,15].
-			cast<false>(bytes, frag);
+			if constexpr (std::is_same_v<Elem, f16>) {
+				X17_UNROLL for (usize i = 0; i < 2; ++i) {
+					X17_UNROLL for (usize j = 0; j < 2; ++j) {
+						auto &dst = frag.v16x32[i].h16x16[j];
+						X17_UNROLL for (usize r = 0; r < 2; ++r) {
+							u32 x = bytes.v16x32[i].h16x16[j].v8x16[r].data;
+							dst.sub[r][0].val = unpack_f16<T, false>(x);
+							dst.sub[r][1].val = unpack_f16<T, true>(x);
+						}
+					}
+				}
+			} else {
+				cast<false>(bytes, frag);
+			}
 		}
 
 		X17_DEVICE void load_fragment_trans(
 			usize step, usize m, usize k, Fragment_32x32<bf16> &frag
-		) {
+		) requires(std::is_same_v<Elem, bf16>) {
 			// Two transposed loads use Interleaved. Match Natural when the
 			// other operand uses load_fragment() followed by cast<false>().
 			usize lane = threadIdx.x % WARP_SIZE;
@@ -188,6 +222,12 @@ namespace b16 {
 
 	template<usize GN, usize M, usize K, usize GMEM_PRELOAD = 2, KOrder ORDER = KOrder::Interleaved>
 	using I8MatrixLoader = ByteMatrixLoader<i8, GN, M, K, GMEM_PRELOAD, ORDER>;
+
+	template<usize GN, usize M, usize K>
+	using E4m3F16MatrixLoader = ByteMatrixLoader<b8::E4m3, GN, M, K, 2, KOrder::Interleaved, f16>;
+
+	template<usize GN, usize M, usize K>
+	using I8F16MatrixLoader = ByteMatrixLoader<i8, GN, M, K, 2, KOrder::Interleaved, f16>;
 
 	template<typename Loader>
 	struct MatrixTransLoader {
@@ -510,8 +550,8 @@ namespace b16 {
 				async_load_commit();
 			}
 
-			Fragment_32x32<bf16> rA[M_TILES][K_TILES];
-			Fragment_32x32<bf16> rBT[K_TILES][N_TILES];
+			Fragment_32x32<typename ALoader::Elem> rA[M_TILES][K_TILES];
+			Fragment_32x32<typename BLoader::Elem> rBT[K_TILES][N_TILES];
 			b32::Fragment_32x32<f32> acc[M_TILES][N_TILES];
 			X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
 				X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {

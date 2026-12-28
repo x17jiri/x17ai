@@ -646,6 +646,15 @@ namespace b8 {
 		return rest < min ? 0 : (sign | clamped);
 	};
 
+	// Moving the E4M3 exponent and mantissa into FP16 without rebiasing
+	// gives x / 256 (bias 15 instead of 7). Zero maps directly to zero.
+	constexpr f32 E4M3_F16_SCALE = 256.0f;
+
+	X17_DEVICE f32 e4m3_to_f32(E4m3 x) {
+		u16 bits = ((x & 0x7fu) << 7) | ((x & 0x80u) << 8);
+		return __half2float(__ushort_as_half(bits)) * E4M3_F16_SCALE;
+	}
+
 	/// This function can only read values produced by `f32_to_e4m3()`. So:
 	/// - no nan, inf, sub-normals
 	/// - max value 0x7e

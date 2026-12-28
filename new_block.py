@@ -166,8 +166,8 @@ def run_ffn() -> None:
 	store_tensor(f_f8, "ffn_f_f8.bin")
 	store_tensor(f_f8, "ffn_f_f8.safetensors")
 	store_tensor(y, "ffn_y_bf16.bin")
-	store_tensor(y, "ffn_y_i8.bin")
-	store_tensor(y, "ffn_y_i8.safetensors")
+	store_tensor(y, "ffn_y_f8.bin")
+	store_tensor(y, "ffn_y_f8.safetensors")
 
 #---------------------------------------------------------------------------------------------------
 
@@ -354,8 +354,8 @@ def run_attn(run_full_attention: bool) -> None:
 
 	attn_y = attn_y_projection(attn_out_i8, y_weights)
 	store_tensor(attn_y, "attn_y_f32.bin")
-	store_tensor(attn_y, "attn_y_i8.bin")
-	store_tensor(attn_y, "attn_y_i8.safetensors")
+	store_tensor(attn_y, "attn_y_f8.bin")
+	store_tensor(attn_y, "attn_y_f8.safetensors")
 
 #---------------------------------------------------------------------------------------------------
 

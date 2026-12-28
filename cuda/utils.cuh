@@ -220,12 +220,15 @@ X17_DEVICE void cast(b32::Fragment_32x32<f32> const &src, b16::Fragment_32x32<bf
 
 //--------------------------------------------------------------------------------------------------
 
+template<typename T>
 X17_DEVICE void mma_a_bt(
-	b16::Fragment_16x16<bf16> const &a,
-	b16::Fragment_16x16<bf16> const &b,
+	b16::Fragment_16x16<T> const &a,
+	b16::Fragment_16x16<T> const &b,
 	b32::Fragment_16x16<f32> &c
 ) {
-	sm80::mma_bf16_f32(
+	static_assert(std::is_same_v<T, f16> || std::is_same_v<T, bf16>);
+	constexpr auto mma = std::is_same_v<T, f16> ? sm80::mma_f16_f32 : sm80::mma_bf16_f32;
+	mma(
 		c.v8x16[0].h8x8[0].data0, c.v8x16[0].h8x8[0].data1,
 		c.v8x16[1].h8x8[0].data0, c.v8x16[1].h8x8[0].data1,
 		a.sub[0][0].val, a.sub[1][0].val, a.sub[0][1].val, a.sub[1][1].val,
@@ -233,7 +236,7 @@ X17_DEVICE void mma_a_bt(
 		c.v8x16[0].h8x8[0].data0, c.v8x16[0].h8x8[0].data1,
 		c.v8x16[1].h8x8[0].data0, c.v8x16[1].h8x8[0].data1
 	);
-	sm80::mma_bf16_f32(
+	mma(
 		c.v8x16[0].h8x8[1].data0, c.v8x16[0].h8x8[1].data1,
 		c.v8x16[1].h8x8[1].data0, c.v8x16[1].h8x8[1].data1,
 		a.sub[0][0].val, a.sub[1][0].val, a.sub[0][1].val, a.sub[1][1].val,
@@ -243,9 +246,10 @@ X17_DEVICE void mma_a_bt(
 	);
 }
 
+template<typename T>
 X17_DEVICE void mma_a_bt(
-	b16::Fragment_32x32<bf16> const &a,
-	b16::Fragment_32x32<bf16> const &b,
+	b16::Fragment_32x32<T> const &a,
+	b16::Fragment_32x32<T> const &b,
 	b32::Fragment_32x32<f32> &c
 ) {
 	X17_UNROLL for (usize mi = 0; mi < 2; ++mi) {

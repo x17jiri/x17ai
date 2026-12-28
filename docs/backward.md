@@ -123,7 +123,7 @@ independent upstream gradients at every depth.
 
 Number sources from the embedding at 0 to the final FFN at 64. Query
 `j` mixes sources `0..j` inclusive. For one token, let `Y_i` be the
-decoded source, `r_i = 8 × rrms_i / log2(e)` and `K_i = r_i × Y_i`.
+decoded E4M3 source, `r_i = rrms_i / log2(e)` and `K_i = r_i × Y_i`.
 Using the [folded offset](design.md#folded-offset-for-replay), compute
 
 ```text
@@ -236,7 +236,7 @@ generate fresh inputs and references when needed. Run `cargo run` to
 regenerate the kernels and write outputs to `tmp/block_rust/`, then
 `./check.sh` to compare them with the references.
 
-- The [projection check](../verify_output_projections.py) compares both INT8
+- The [projection check](../verify_output_projections.py) compares both E4M3
   outputs with PyTorch using the actual projection inputs from CUDA.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then measures the combined error from both FP8 roundings.

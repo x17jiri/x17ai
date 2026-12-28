@@ -26,7 +26,7 @@ pub const QUERY_BLOCKS: usize = 512;
 pub struct AttnResBackwardArgs<'a> {
 	/// Complete FP32 query table. Keep it unchanged throughout the reverse sweep.
 	pub query: &'a Tensor,
-	/// INT8 ×8 sources 0..depth, followed by scaled INT8 projected gradients.
+	/// E4M3 sources 0..depth, followed by scaled INT8 projected gradients.
 	pub history: &'a Tensor,
 	/// Each retired source multiplier becomes the scale of its projected gradient.
 	pub rrms: &'a Tensor,
@@ -57,12 +57,14 @@ pub struct AttnResKernel {
 pub struct AttnResArgs<'a> {
 	/// FP32 queries [layers, D] indexed by depth - 1, or a single query vector.
 	pub query: &'a Tensor,
+	/// E4M3 history [capacity, tokens, D].
 	pub history: &'a Tensor,
 	/// Per-source FP32 score multiplier [capacity, tokens], including the base-2 conversion.
 	pub rrms: &'a Tensor,
 	/// Per-receiver FP32 log offsets [layers, tokens], indexed by depth - 1.
 	pub saved_m: &'a Tensor,
 	pub depth: usize,
+	/// INT8 ×8 layer input [tokens, D].
 	pub output: &'a Tensor,
 }
 
@@ -87,7 +89,7 @@ impl AttnResKernel {
 			diag.add_error("AttnRes requires a positive model dimension divisible by 2048".into());
 			return Err(KernelGeneratorError);
 		}
-		let dir = Path::new("cache/kernels").join(format!("attnres_fwd_i8_{model_dim}"));
+		let dir = Path::new("cache/kernels").join(format!("attnres_fwd_f8_{model_dim}"));
 		std::fs::create_dir_all(&dir).map_err(|err| {
 			diag.add_error(format!("failed to create {}: {err}", dir.display()));
 			KernelGeneratorError
@@ -128,7 +130,7 @@ impl AttnResKernel {
 				"{OP} invalid depth {depth}, history {:?} or cache {:?}", history.shape(), rrms.shape(),
 			)));
 		}
-		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::Int8)?;
+		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::E4m3)?;
 		let blocks = tokens.min(QUERY_BLOCKS);
 		for (name, tensor, rows, cols, dtype) in [
 			("query", query, count, dim, DType::F32),
@@ -174,7 +176,7 @@ impl AttnResKernel {
 		}
 	}
 
-	/// Read the first `depth` entries of INT8 ×8 history [capacity, tokens, D].
+	/// Read the first `depth` entries of E4M3 history [capacity, tokens, D].
 	/// The FP32 cache [capacity, tokens] must contain the score multipliers
 	/// for the earlier entries, computed with the same epsilon. This call
 	/// fills row `depth - 1` of both caches and writes INT8 ×8 output [tokens, D].
@@ -208,7 +210,7 @@ impl AttnResKernel {
 				"{OP} expected history [{capacity}, {tokens}, {}], got {:?}", self.model_dim, history.shape(),
 			)));
 		}
-		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::Int8)?;
+		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::E4m3)?;
 		tensor_check::matrix_shape(
 			OP, "output", output, [Some(tokens), Some(self.model_dim)], &self.device, DType::Int8,
 		)?;
@@ -321,9 +323,10 @@ mod tests {
 
 		// Each row is constant. The negative row at four times the magnitude
 		// must be normalized for the score, while keeping its full value.
-		let bytes = [8_i8, -8, -32, 8, -8, -8].map(|v| [v.cast_unsigned(); D]);
+		// E4M3 encodings of +1, -1, -4, +1, -1, -1.
+		let bytes = [0x38, 0xb8, 0xc8, 0x38, 0xb8, 0xb8].map(|v| [v; D]);
 		let view = safetensors::tensor::TensorView::new(
-			safetensors::Dtype::I8, vec![3, 2, D], bytes.as_flattened(),
+			safetensors::Dtype::F8_E4M3, vec![3, 2, D], bytes.as_flattened(),
 		)?;
 		let history = Tensor::from_safetensors_view(&view, device.clone())?;
 		let rrms = Tensor::new(&TensorLiteral2D::new(&[[f32::NAN; 2]; 3]), device.clone())?;
@@ -398,8 +401,7 @@ mod tests {
 		let cache = rrms.to_cpu()?;
 		// SAFETY: The CPU copy owns the six contiguous FP32 cache elements.
 		let values = unsafe { std::slice::from_raw_parts(cache.device_ptr().as_ptr::<f32>(), cache.elems()) };
-		for (&actual, row) in values.iter().zip(bytes.iter()) {
-			let code = f32::from(row[0].cast_signed());
+		for (&actual, code) in values.iter().zip([1.0_f32, -1.0, -4.0, 1.0, -1.0, -1.0]) {
 			let scaled = code / std::f32::consts::LOG2_E;
 			let expected = (scaled * scaled + EPS).sqrt().recip();
 			assert!((actual - expected).abs() < 2e-7, "expected {expected}, got {actual}");

@@ -28,10 +28,10 @@ namespace Attn_y_fwd {
 
 	static constexpr f64 OUTPUT_SCALE =
 		math::constexpr_inv_sqrt(f64(ATTN_WIDTH))
-		/ ATTN_OUT_I8_SCALE;
+		/ (ATTN_OUT_I8_SCALE * b8::FIXED_I8_SCALE);
 
 	using Writer = b8::ScaledMatrixWriter<
-		b8::I8Store,
+		b8::E4m3Store,
 		InputLoader::M,
 		WeightLoader::K,
 		OUTPUT_SCALE
@@ -43,7 +43,7 @@ namespace Attn_y_fwd {
 	void kernel(
 		b8::FixedI8 *w,
 		b8::FixedI8 *inp, usize n_inputs,
-		b8::FixedI8 *out
+		b8::E4m3 *out
 	) {
 		auto a = InputLoader(inp, n_inputs);
 		auto b = WeightLoader(w, MODEL_DIM);
@@ -81,15 +81,15 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	std::vector<b8::FixedI8> h_out(seq_len * MODEL_DIM);
+	std::vector<b8::E4m3> h_out(seq_len * MODEL_DIM);
 
 	b8::FixedI8 *d_weights = nullptr;
 	b8::FixedI8 *d_f = nullptr;
-	b8::FixedI8 *d_out = nullptr;
+	b8::E4m3 *d_out = nullptr;
 
 	cudaMalloc(&d_weights, h_weights_compact.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_f, h_f.size() * sizeof(b8::FixedI8));
-	cudaMalloc(&d_out, h_out.size() * sizeof(b8::FixedI8));
+	cudaMalloc(&d_out, h_out.size() * sizeof(b8::E4m3));
 
 	cudaMemcpy(d_weights, h_weights_compact.data(), h_weights_compact.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_f, h_f.data(), h_f.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
@@ -155,9 +155,9 @@ int main(int argc, char *argv[]) {
 	printf("Kernel time over %d runs: median %.3f ms  min %.3f ms\n", num_runs, median_ms, min_ms);
 	printf("TFLOPS: %.2f\n", tflops);
 
-	cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(b8::FixedI8), cudaMemcpyDeviceToHost);
+	cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(b8::E4m3), cudaMemcpyDeviceToHost);
 	std::filesystem::create_directories("tmp/block_cuda");
-	store_i8_tensor("tmp/block_cuda/attn_y_i8.bin", h_out, seq_len, MODEL_DIM);
+	store_f8_tensor("tmp/block_cuda/attn_y_f8.bin", h_out, seq_len, MODEL_DIM);
 
 	printf("Used SMEM per kernel: %u\n", Kernel::SMEM_BYTES);
 

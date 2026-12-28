@@ -93,11 +93,13 @@ impl AttnKernels {
 		let q = heads * HEAD_DIM;
 		let kv = q + ATTN_WIDTH;
 		Ok(Self {
-			q: create_i8_projection_kernel(device.clone(), "attn_q_fwd", dim, q, FIXED_I8_SCALE, diag)?,
+			q: create_i8_projection_kernel(
+				device.clone(), "attn_q_fwd", dim, q, FIXED_I8_SCALE, DType::Int8, diag,
+			)?,
 			kv: create_attn_kv_kernel(device.clone(), dim, kv, heads, diag)?,
 			attention: create_attn_kernel(device.clone(), q, kv, heads, diag)?,
 			y: create_i8_projection_kernel(
-				device.clone(), "attn_y_fwd", ATTN_WIDTH, dim, ATTN_OUT_I8_SCALE, diag,
+				device.clone(), "attn_y_fwd", ATTN_WIDTH, dim, ATTN_OUT_I8_SCALE, DType::E4m3, diag,
 			)?,
 		})
 	}

@@ -20,28 +20,29 @@ X (INT8 ×8)
 │   attn_fwd_i8   Attention (60 learned + 4 fixed heads) ◄────┘
 │                 └── A (per-head RMSNorm, INT8 ×16)
 │                     │
-│   attn_y_fwd        └── Output projection → Y_attn (INT8 ×8)
+│   attn_y_fwd        └── Output projection → Y_attn (FP8 E4M3)
 │
 └── ffn_f_fwd     FFN projection + GeGLU
                   └── F (FP8)
                       │
-    ffn_y_fwd_f8      └── Output projection → Y_ffn (INT8 ×8)
+    ffn_y_fwd_f8      └── Output projection → Y_ffn (FP8 E4M3)
 ```
 
 GeGLU multiplies the gate activation and the linear branch. E4M3
 accommodates the resulting tails and resolves small values near zero.
-Neither output projection applies RMSNorm to Y. Both write INT8 ×8
-history and can clip outside ±15.875.
+Both output projections write unnormalized E4M3 values to history.
+This retains precision near zero when a projection has small outputs.
 
-Both output weight matrices have `MODEL_DIM` rows. The attention projection uses
-the same scaled INT8 GEMM as Q. The FFN projection expands F and the
-weight codes to BF16 and accumulates in FP32. Its weight decoding and
-output encoding factors cancel. With integer codes and decoded F, the
-two projections compute
+Both output weight matrices have `MODEL_DIM` rows. The attention projection
+uses INT8 MMA with INT32 accumulation. The FFN projection unpacks pairs
+of F and weight codes into FP16 and accumulates in FP32. Moving E4M3
+bits into FP16 without adjusting the exponent bias gives F / 256, so
+the epilogue multiplies its scale by 256. With A and W expressed as
+integer codes and F decoded, the projections compute
 
 ```text
-Y_attn = round_clamp(A @ W_attnᵀ / (16 × sqrt(ATTN_WIDTH)))
-Y_ffn  = round_clamp(F @ W_ffnᵀ × GELU_VAR_FIX / sqrt(F_WIDTH))
+Y_attn = E4M3(A @ W_attnᵀ / (16 × 8 × sqrt(ATTN_WIDTH)))
+Y_ffn  = E4M3(F @ W_ffnᵀ × GELU_VAR_FIX / (8 × sqrt(F_WIDTH)))
 ```
 
 The KV projection writes FP32 multipliers for learned K and positional V.
@@ -127,23 +128,23 @@ produces `MODEL_DIM` channels. Append each result to the history
 before computing the next layer's input.
 
 ```text
-Token IDs (u16) → embedding lookup → history[0] (INT8 ×8)
+Token IDs (u16) → embedding lookup → history[0] (FP8 E4M3)
   │
   ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
   │    → Q/KV projections → attention → output projection
-  │    → append Y_attn (INT8) to history
+  │    → append Y_attn (FP8 E4M3) to history
   │
   └─ AttnRes(q_ffn)  → RMSNorm → X_ffn (INT8)
        → input projection + GeGLU (FP8) → output projection
-       → append Y_ffn (INT8) to history
+       → append Y_ffn (FP8 E4M3) to history
 ```
 
 For each token, score every earlier output and the embedding with the
 receiving layer's learned query. Apply RMSNorm to the keys and use the
 original vectors as values. A second RMSNorm acts on the weighted sum
 before quantization. Initialize the queries to zero for uniform weights
-as in [Section 5](https://arxiv.org/pdf/2603.15031#page=8). INT8 history
-and layer inputs are project choices. Validate their scales across depth.
+as in [Section 5](https://arxiv.org/pdf/2603.15031#page=8). E4M3 history
+and INT8 layer inputs are project choices. Validate their scales across depth.
 
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
 Row `depth - 1` selects the receiving layer's query for forward and replay.
@@ -160,12 +161,11 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
 
-The [embedding kernel](../cuda/embedding_fwd_i8.cu) copies the row for
-each token ID from a separate input table into history slot 0. A block
-of 128 threads copies 2,048 bytes with one 16-byte load and store per
-thread. Wider rows use additional blocks. The first AttnRes call handles
-normalization. Precomputed embeddings can also be uploaded directly into
-slot 0 for comparison.
+The [embedding kernel](../cuda/embedding_fwd_i8.cu) looks up each token
+in the separate INT8 ×8 table and converts its row to E4M3 in history
+slot 0. Each thread loads and stores 16 bytes. For precomputed INT8 ×8
+embeddings the graph uploads rows to the reusable X buffer and uses the
+same conversion in token order. The first AttnRes call normalizes them.
 
 Each output projection
 precedes the next AttnRes node, so the history prefix is complete before
@@ -190,11 +190,10 @@ each call. Starting at depth one, the kernel fills the FP32 `rrms` cache
 incrementally. Earlier rows must use the same epsilon.
 
 At depth `h`, each token reads cached values for entries 0 through
-`h - 2`. For entry `h - 1` it uses signed DP4A on the packed INT8 codes
-already loaded for the score and value. The history scale cancels between
-the dot product and RMS. Fold the base-2 conversion into the cached
-multiplier so each FP32 query uses `score = dot(query, code) × rrms`,
-where `rrms = rsqrt(mean(code²) / log2(e)² + eps)`. At depth one this
+`h - 2`. For entry `h - 1` it sums squares of the decoded E4M3
+values in FP32. The cached multiplier folds in the base-2 conversion,
+so each FP32 query uses `score = dot(query, Y) × rrms`, where
+`rrms = rsqrt(mean(Y²) / log2(e)² + eps)`. At depth one this
 initializes the embedding row without reading the cache. An output
 appended after the final AttnRes call has no cached multiplier until
 another call consumes it.
@@ -203,19 +202,19 @@ another call consumes it.
 
 Forward stores one FP32 offset per receiving layer and token in
 `saved_m[depth - 1, token]`. With base-2 scores, running maximum `m`
-and INT8 history codes `C_i` at ×8, compute
+and decoded E4M3 history values `Y_i`, compute
 
 ```text
-A       = sum(exp2(score_i - m) × C_i)
-scale   = rsqrt(mean(A²) / 8² + eps)
+A       = sum(exp2(score_i - m) × Y_i)
+scale   = rsqrt(mean(A²) + eps)
 saved_m = m - log2(scale)
 w_i     = exp2(score_i - saved_m)
-X_code  = round_clamp(sum(w_i × C_i))
+X_code  = round_clamp(8 × sum(w_i × Y_i))
 ```
 
 RMS normalization cancels the common softmax denominator. The kernel
-folds the output scale into the reciprocal square root and adds epsilon
-there to guard against a zero sum.
+adds epsilon to guard against a zero sum. Only the final store applies
+the INT8 scale of eight.
 
 Replay reads all source RRMS values and the saved offset, skips the running
 maximum and final RMS reduction, and rounds X to INT8. The different FP32
@@ -225,7 +224,7 @@ by their sum when needed.
 
 ### Training with history and cached statistics
 
-Keep the embedding and layer outputs in INT8 history, plus their per-token
+Keep the embedding and layer outputs in E4M3 history, plus their per-token
 FP32 score multipliers. At 16,384 tokens and width 2,048, 64 layers plus the
 embedding take 2,080 MiB of codes and about 4 MiB of source statistics.
 The 65 queries use another 4 MiB for their folded offsets. Reuse
@@ -273,13 +272,13 @@ For `L` layers, the paper estimates amortized traffic of
 `S = sqrt(L)` and benchmark the workspace and register cost on our GPU.
 This schedule preserves the full set of scores and quadratic arithmetic.
 
-Both schedules can reuse the same INT8 vector for key and value with
+Both schedules can reuse the same E4M3 vector for key and value with
 one cached score multiplier per token and history entry. Keep partial
-sums in FP32. For base-2 scores `s_i` and history codes `C_i`, track
+sums in FP32. For base-2 scores `s_i` and decoded history values `Y_i`, track
 
 ```text
 m = max(s_i)
-A = sum(exp2(s_i - m) * C_i)
+A = sum(exp2(s_i - m) * Y_i)
 ```
 
 When merging, rescale each partial `A` to the new maximum before adding.

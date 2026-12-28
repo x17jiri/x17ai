@@ -86,8 +86,8 @@ of the single-pair fixtures used by `cargo run` below.
 Run `cargo run -- --model model data/train/0000.bin` to process the first
 16,385 token IDs in a corpus file. The launcher checks all IDs against
 `VOCAB_SIZE`. The graph uploads 32 KiB each of input IDs and shifted
-target IDs and gathers the corresponding input
-INT8 rows directly into history slot 0. If an invalid ID reaches the GPU
+target IDs and converts the selected INT8 ×8
+embedding rows to E4M3 in history slot 0. If an invalid ID reaches the GPU
 during replay, a device assertion fails the launch at synchronization.
 Restart the process after a device assertion. Use
 `cargo test --bin x17ai benchmark_embedding -- --ignored --nocapture`
@@ -116,9 +116,9 @@ targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 256 kernel nodes,
+and builds one CUDA graph. The default stack has 256 layer kernels, one embedding conversion,
 32 attention downloads and one final FFN download. The corpus path
-adds token lookup, final AttnRes, vocabulary forward + dX, a loss
+fuses lookup with conversion and adds final AttnRes, vocabulary forward + dX, a loss
 download and optionally one Lion kernel and two AttnRes backward kernels.
 Each AttnRes node waits for the newest
 history slot. Q and KV can run concurrently once their input is ready.
@@ -134,7 +134,7 @@ The pre-projection INT8 attention outputs occupy 1 GiB of pinned host RAM
 at 16,384 tokens. GeGLU skips the backward factors. The timer measures one
 synchronized graph launch including all transfers. Kernel compilation, graph setup,
 weight loading and file I/O are outside the timer. The last FFN output goes to
-`tmp/block_rust/stack_y_i8.safetensors` as INT8 ×8.
+`tmp/block_rust/stack_y_f8.safetensors` as E4M3.
 
 With the initial zero queries, run
 `cargo test --bin x17ai stack_forward -- --ignored` to replay the same graph
@@ -258,10 +258,10 @@ tmp/bench_attnres
 ```
 
 Both forward variants use 128 threads per block. A assigns a block to
-each token and D assigns a warp. They share an FP32 query and INT8 history.
+each token and D assigns a warp. They share an FP32 query and E4M3 history.
 The timed query has Gaussian entries with standard deviation
 `1 / sqrt(MODEL_DIM)`. History entries are independent standard normal
-samples quantized to INT8 at ×8.
+samples quantized to E4M3.
 
 The reported time is the median of 21 shuffled CUDA event timings after
 three warmups. Forward includes the depth scan, final RMSNorm and INT8
@@ -327,9 +327,9 @@ python tensor_stats.py tmp/block_torch/attn_out_i8.bin tmp/block_torch/attn_out.
 ## Attn - Y Fwd
 
 ./nvcc.sh attn_y_fwd_i8.cu && tmp/attn_y_fwd_i8
-python verify_i8_tensor.py tmp/block_torch/attn_y_i8.bin tmp/block_cuda/attn_y_i8.bin
+python verify_tensor.py tmp/block_torch/attn_y_f8.bin tmp/block_cuda/attn_y_f8.bin
 
-python tensor_stats.py tmp/block_torch/attn_y_i8.bin
+python tensor_stats.py tmp/block_torch/attn_y_f8.bin
 
 ### Older attention projection experiment
 
@@ -348,9 +348,9 @@ python tensor_stats.py tmp/block_torch/ffn_f.bin tmp/block_torch/ffn_f.bin.var
 ## FFN - Y Fwd
 
 ./nvcc.sh ffn_y_fwd_f8.cu && tmp/ffn_y_fwd_f8
-python verify_i8_tensor.py tmp/block_torch/ffn_y_i8.bin tmp/block_cuda/ffn_y_i8.bin
+python verify_tensor.py tmp/block_torch/ffn_y_f8.bin tmp/block_cuda/ffn_y_f8.bin
 
-python tensor_stats.py tmp/block_torch/ffn_y_i8.bin
+python tensor_stats.py tmp/block_torch/ffn_y_f8.bin
 
 
 

@@ -107,11 +107,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let kv_rrms = Tensor::new_empty(&[n_inputs, N_HEADS], DType::F32, device.clone())?;
 	let attn_out = Tensor::new_empty(&[n_inputs, ATTN_WIDTH], DType::Int8, device.clone())?;
 	let attn_m = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
-	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::Int8, device.clone())?;
+	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
 	let ffn_f = Tensor::new_empty(&[n_inputs, F_WIDTH], DType::E4m3, device.clone())?;
 	let ffn_f_backvec = Tensor::new_empty(&[n_inputs, ffn_f_proj_outputs], DType::E4m3, device.clone())?;
 	let ffn_d_f_pregate = Tensor::new_empty(ffn_f_backvec.shape(), DType::E4m3, device.clone())?;
-	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::Int8, device.clone())?;
+	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
 	let attn_kernels = layers::AttnKernels::new(&device, model_dim, learned_heads, &mut diagnostics);
@@ -265,9 +265,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	kv_rrms.save_safetensors_file(output_path("kv_rrms_f32.safetensors"))?;
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
 	attn_m.save_safetensors_file(output_path("attn_m_f32.safetensors"))?;
-	attn_y.save_safetensors_file(output_path("attn_y_i8.safetensors"))?;
+	attn_y.save_safetensors_file(output_path("attn_y_f8.safetensors"))?;
 	ffn_f.save_safetensors_file(output_path("ffn_f_f8.safetensors"))?;
-	ffn_y.save_safetensors_file(output_path("ffn_y_i8.safetensors"))?;
+	ffn_y.save_safetensors_file(output_path("ffn_y_f8.safetensors"))?;
 	ffn_f_backvec.save_safetensors_file(output_path("ffn_f_backvec_f8.safetensors"))?;
 	ffn_d_f_pregate.save_safetensors_file(output_path("ffn_d_f_pregate_f8.safetensors"))?;
 	ffn_dw_y.save_safetensors_file(output_path("ffn_d_y_weights_f32.safetensors"))?;
@@ -385,9 +385,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("kv_rrms_f32.safetensors").display());
 	println!("\t{}", output_path("attn_out_i8.safetensors").display());
 	println!("\t{}", output_path("attn_m_f32.safetensors").display());
-	println!("\t{}", output_path("attn_y_i8.safetensors").display());
+	println!("\t{}", output_path("attn_y_f8.safetensors").display());
 	println!("\t{}", output_path("ffn_f_f8.safetensors").display());
-	println!("\t{}", output_path("ffn_y_i8.safetensors").display());
+	println!("\t{}", output_path("ffn_y_f8.safetensors").display());
 
 	Ok(())
 }
@@ -398,6 +398,7 @@ fn create_i8_projection_kernel(
 	input_width: usize,
 	output_width: usize,
 	input_scale: f64,
+	output_dtype: DType,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
 	let Some(output_width) = NonZeroUsize::new(output_width) else {
@@ -417,16 +418,17 @@ fn create_i8_projection_kernel(
 			rows: Some(output_width),
 			trans: true,
 		},
-		c_dtype: DType::Int8,
+		c_dtype: output_dtype,
 	};
 	let scale_config = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: f64::inv_sqrt(input_width as f64) / (input_scale * FIXED_I8_SCALE),
 			description: format!("inv_sqrt({input_width}) / ({input_scale} * FIXED_I8_SCALE)").into(),
 		},
-		out_scale: gemm::Scale {
-			value: FIXED_I8_SCALE,
-			description: "FIXED_I8_SCALE".into(),
+		out_scale: if output_dtype == DType::E4m3 {
+			gemm::Scale { value: 1.0, description: "E4M3".into() }
+		} else {
+			gemm::Scale { value: FIXED_I8_SCALE, description: "FIXED_I8_SCALE".into() }
 		},
 	};
 
@@ -692,7 +694,7 @@ fn create_ffn_y_kernel(
 			rows: Some(y_proj_outputs),
 			trans: true,
 		},
-		c_dtype: DType::Int8,
+		c_dtype: DType::E4m3,
 	};
 	let scale_config = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
@@ -700,8 +702,8 @@ fn create_ffn_y_kernel(
 			description: format!("sqrt(GELU_VAR_FIX_2 / {f_width}) / {FIXED_I8_SCALE}").into(),
 		},
 		out_scale: gemm::Scale {
-			value: FIXED_I8_SCALE,
-			description: "FIXED_I8_SCALE".into(),
+			value: 1.0,
+			description: "E4M3".into(),
 		},
 	};
 

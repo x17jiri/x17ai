@@ -2,7 +2,7 @@
 
 extern "C" X17_KERNEL(attnres::BLOCK)
 void kernel(
-	const f32 *query, const i8 *history, f32 *rrms, f32 *saved_m,
+	const f32 *query, const b8::E4m3 *history, f32 *rrms, f32 *saved_m,
 	usize depth, i8 *output, f32 eps
 ) {
 	attnres::forward<{{model_dim}}>(query, history, rrms, saved_m, depth, eps, output);
@@ -10,7 +10,7 @@ void kernel(
 
 extern "C" X17_KERNEL(attnres::BLOCK)
 void replay(
-	const f32 *query, const i8 *history, const f32 *rrms, const f32 *saved_m,
+	const f32 *query, const b8::E4m3 *history, const f32 *rrms, const f32 *saved_m,
 	usize depth, i8 *output
 ) {
 	attnres::replay<{{model_dim}}>(query, history, rrms, saved_m, depth, output);
@@ -20,7 +20,7 @@ void replay(
 
 extern "C" X17_KERNEL(attnres::BLOCK)
 void backward(
-	const f32 *queries, i8 *history, f32 *rrms, const f32 *saved_m,
+	const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
 	usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
 ) {
 	attnres::backward<{{model_dim}}>(queries, history, rrms, saved_m, tokens, count, i, grad, partials);

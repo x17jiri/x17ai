@@ -26,7 +26,7 @@ namespace attnres {
 				codes.packed = reinterpret_cast<const int4 *>(p)[threadIdx.x + j*BLOCK];
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
 					if constexpr (std::is_same_v<T, i8>) v[16*j+i] = f32(codes.bytes[i]);
-					else v[16*j+i] = f32(b8::e4m3_to_bf16(u8(codes.bytes[i])));
+					else v[16*j+i] = b8::e4m3_to_f32(codes.fp8[i]);
 				}
 			}
 		}
@@ -52,7 +52,7 @@ namespace attnres {
 			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
 				Codes codes;
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					codes.bytes[i] = i8(b8::f32_to_e4m3(v[16*j+i]));
+					codes.fp8[i] = b8::f32_to_e4m3(v[16*j+i]);
 				}
 				reinterpret_cast<int4 *>(p)[threadIdx.x + j*BLOCK] = codes.packed;
 			}
@@ -70,14 +70,13 @@ namespace attnres {
 	};
 
 	// Process receiver/source i in descending order. history[0..i] still
-	// contains INT8 codes, history[i+1..count) contains projected gradients.
+	// contains E4M3 values, history[i+1..count) contains projected gradients.
 	template<usize D>
 	X17_DEVICE void backward(
-		const f32 *queries, i8 *history, f32 *rrms, const f32 *saved_m,
+		const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
 		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
 	) {
 		using Row = Channels<D>;
-		constexpr f32 SCALE = b8::FIXED_I8_SCALE;
 		constexpr f32 INV_LOG2_E = f32(1.0 / math::fast::logb_e);
 		Row dq = {};
 		Row q;
@@ -93,7 +92,7 @@ namespace attnres {
 				Row y;
 				y.load(history + row*D);
 				f32 w = math::fast::expb(q.dot(y)*rrms[row] - m);
-				x.add(w/SCALE, y);
+				x.add(w, y);
 			}
 			Row g;
 			g.load(grad + size_t(t)*D);
@@ -108,7 +107,7 @@ namespace attnres {
 					y.load(history + row*D);
 					f32 r = rrms[row];
 					f32 w = math::fast::expb(q.dot(y)*r - m);
-					f32 ds = w * (g.dot(y)/SCALE);
+					f32 ds = w * g.dot(y);
 					dq.add(ds * r * INV_LOG2_E, y);
 				}
 			}
@@ -127,18 +126,18 @@ namespace attnres {
 					receiver_g = g;
 				} else {
 					receiver_q.load_query(queries + size_t(j)*D);
-					receiver_g.load(history + row*D);
+					receiver_g.load(reinterpret_cast<const i8 *>(history + row*D));
 					grad_scale = rrms[row];
 				}
 				f32 w = grad_scale * math::fast::expb(receiver_q.dot(y)*r - saved_m[row]);
 				dy.add(w, receiver_g);
-				if (j != 0) dk.add(w * (receiver_g.dot(y)/SCALE), receiver_q);
+				if (j != 0) dk.add(w * receiver_g.dot(y), receiver_q);
 			}
 			// Differentiate the source key RMSNorm once, after summing dK.
 			const f32 key_scale = r * INV_LOG2_E;
 			dk.add(-dk.dot(y) * (key_scale*key_scale/D), y);
-			dy.add(SCALE*key_scale, dk);
-			g.store_projected(history + slot*D, rrms + slot);
+			dy.add(key_scale, dk);
+			g.store_projected(reinterpret_cast<i8 *>(history + slot*D), rrms + slot);
 			dy.store(grad + size_t(t)*D);
 		}
 		X17_UNROLL for (usize k = 0; k < Row::N; ++k) {

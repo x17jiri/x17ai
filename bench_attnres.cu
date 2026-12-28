@@ -31,33 +31,39 @@ namespace {
 	}
 
 	// Generate once, outside timing. One warp per history row.
-	__global__ void init(i8 *history, f32 *rrms) {
+	__global__ void init(b8::E4m3 *history, f32 *rrms) {
 		usize tid = blockIdx.x * blockDim.x + threadIdx.x;
 		usize row = tid / WARP_SIZE;
 		if (row >= MAX_H*N) return;
 		curandStatePhilox4_32_10_t rng;
 		curand_init(42, tid, 0, &rng);
-		i32 sq = 0;
-		constexpr f32 SCALE = b8::FIXED_I8_SCALE;
+		f32 sq = 0;
 		for (usize col = tid % WARP_SIZE; col < D/4; col += WARP_SIZE) {
 			float4 v = curand_normal4(&rng);
-			char4 bytes = make_char4(b8::f32_to_fixedi8(v.x*SCALE), b8::f32_to_fixedi8(v.y*SCALE),
-				b8::f32_to_fixedi8(v.z*SCALE), b8::f32_to_fixedi8(v.w*SCALE));
-			reinterpret_cast<char4 *>(history)[size_t(row)*D/4 + col] = bytes;
-			sq += bytes.x*bytes.x + bytes.y*bytes.y + bytes.z*bytes.z + bytes.w*bytes.w;
+			uchar4 bytes = make_uchar4(b8::f32_to_e4m3(v.x), b8::f32_to_e4m3(v.y),
+				b8::f32_to_e4m3(v.z), b8::f32_to_e4m3(v.w));
+			reinterpret_cast<uchar4 *>(history)[size_t(row)*D/4 + col] = bytes;
+			for (u8 c : {bytes.x, bytes.y, bytes.z, bytes.w}) {
+				f32 x = b8::e4m3_to_f32(c);
+				sq += x*x;
+			}
 		}
 		f32 norm = attnres::sum_token<32>(f32(sq));
 		if (tid % WARP_SIZE == 0) rrms[row] = rsqrtf(norm / f32(D*math::fast::logb_e*math::fast::logb_e) + f32(EPS));
 	}
 
 	// FP64 reference with natural logits and a global score maximum.
-	void verify(const std::vector<i8> &rows, usize h, const f32 *q, const i8 *output, const f32 *saved_m) {
+	void verify(const std::vector<b8::E4m3> &rows, usize h, const f32 *q, const i8 *output, const f32 *saved_m) {
 		constexpr double SCALE = b8::FIXED_I8_SCALE;
+		auto decode = [](u8 c) {
+			if ((c & 127) == 0) return 0.0;
+			return std::ldexp((c & 128 ? -1.0 : 1.0) * (8 + (c & 7)), ((c >> 3) & 15) - 10);
+		};
 		std::vector<double> scores(h), y(D);
 		for (usize l = 0; l < h; ++l) {
 			double dot = 0, sq = 0;
 			for (usize i = 0; i < D; ++i) {
-				double v = rows[l*D+i];
+				double v = decode(rows[l*D+i]);
 				dot += v * q[i];
 				sq += v*v;
 			}
@@ -67,10 +73,10 @@ namespace {
 		for (double &s : scores) s = exp(s - m);
 		double sq = 0;
 		for (usize i = 0; i < D; ++i) {
-			for (usize l = 0; l < h; ++l) y[i] += scores[l] * rows[l*D+i];
+			for (usize l = 0; l < h; ++l) y[i] += scores[l] * decode(rows[l*D+i]);
 			sq += y[i]*y[i];
 		}
-		double scale = 1.0 / sqrt(sq/(D*SCALE*SCALE) + EPS);
+		double scale = 1.0 / sqrt(sq/D + EPS);
 		double offset = (m - log(scale)) * math::fast::logb_e;
 		f32 saved;
 		check(cudaMemcpy(&saved, saved_m, sizeof(saved), cudaMemcpyDeviceToHost));
@@ -81,7 +87,7 @@ namespace {
 		std::vector<i8> actual(D);
 		check(cudaMemcpy(actual.data(), output, D, cudaMemcpyDeviceToHost));
 		for (usize i = 0; i < D; ++i) {
-			double code = std::clamp(scale*y[i], -127., 127.);
+			double code = std::clamp(SCALE*scale*y[i], -127., 127.);
 			if (std::abs(code - actual[i]) > 0.501) {
 				fprintf(stderr, "H=%u col=%u expected %.7f got %d\n", h, i, code, int(actual[i]));
 				std::exit(1);
@@ -91,7 +97,7 @@ namespace {
 
 	template<usize THREADS, bool REPLAY = false>
 	__global__ void trial_kernel(
-		const f32 *query, const i8 *history, f32 *rrms, f32 *saved_m,
+		const f32 *query, const b8::E4m3 *history, f32 *rrms, f32 *saved_m,
 		usize tokens, usize depth, f32 eps, i8 *output
 	) {
 		if constexpr (REPLAY) {
@@ -133,7 +139,7 @@ int main() {
 		printf("%s %3u threads/token, FP32 query, %d regs, %zu local bytes, %d active warps/SM max\n",
 			t.name, t.threads, attr.numRegs, attr.localSizeBytes, blocks*4);
 	}
-	auto history = allocate<i8>(size_t(MAX_H)*N*D);
+	auto history = allocate<b8::E4m3>(size_t(MAX_H)*N*D);
 	auto rrms = allocate<f32>(MAX_H*N);
 	init<<<(MAX_H*N+3)/4, BLOCK>>>(history, rrms);
 	check(cudaGetLastError());
@@ -176,7 +182,7 @@ int main() {
 			}
 			for (usize token : {0u, 1u, 2u, 3u, N/2, N-1}) {
 				if (token >= N) continue;
-				std::vector<i8> rows(size_t(h)*D);
+				std::vector<b8::E4m3> rows(size_t(h)*D);
 				check(cudaMemcpy2D(rows.data(), D, history + token*D, N*D, D, h, cudaMemcpyDeviceToHost));
 				for (auto &t : trials) {
 					verify(rows, h, q.data(), t.output + token*D, t.saved_m + (h-1)*N + token);
