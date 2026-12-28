@@ -14,6 +14,7 @@ void kernel(
 	FixedI8 const *sink_k,
 	FixedI8 const *sink_v,
 	f32 const *attn_temperature,
+	bf16 const *gate_logits,
 	FixedI8 *out,
 	f32 *saved_m,
 	usize window_size
@@ -26,6 +27,7 @@ void kernel(
 		sink_k,
 		sink_v,
 		attn_temperature,
+		gate_logits,
 		out,
 		saved_m,
 		window_size

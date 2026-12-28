@@ -77,6 +77,11 @@ def create_inputs() -> None:
 	store_tensor(attn_q_weights, "attn_q_weights_f32.bin", expected_variance=1.0)
 	store_tensor(attn_q_weights, "attn_q_weights_i8.bin")
 	store_tensor(attn_q_weights, "attn_q_weights_i8.safetensors")
+	# A separate RNG preserves the ungated fixtures for precision comparisons.
+	gate_rng = torch.Generator(device=my_device).manual_seed(45)
+	gate_weights = new_randn(N_HEADS, MODEL_DIM, generator=gate_rng)
+	store_tensor(gate_weights, "attn_gate_weights_i8.bin")
+	store_tensor(gate_weights, "attn_gate_weights_i8.safetensors")
 	store_tensor(attn_k_weights, "attn_k_weights_f32.bin", expected_variance=1.0)
 	store_tensor(attn_v_weights, "attn_v_weights_f32.bin", expected_variance=1.0)
 	store_tensor(attn_kv_weights, "attn_kv_weights_f32.bin", expected_variance=1.0)
@@ -291,11 +296,15 @@ def run_attn(run_full_attention: bool) -> None:
 	sinks_v = load_tensor("sinks_v_i8.bin", N_HEADS, HEAD_DIM)
 	attn_temperature = load_tensor("attn_temperature_f32.bin", N_HEADS, 1)
 	q_weights = load_tensor("attn_q_weights_i8.bin", Q_WIDTH, MODEL_DIM)
+	gate_weights = load_tensor("attn_gate_weights_i8.bin", N_HEADS, MODEL_DIM)
 	kv_weights = load_tensor("attn_kv_weights_i8.bin", KV_WIDTH, MODEL_DIM)
 	y_weights = load_tensor("attn_y_weights_i8.bin", MODEL_DIM, ATTN_WIDTH)
 
 	scale = torch.rsqrt(torch.tensor(float(MODEL_DIM)))
 	q = torch.matmul(x, q_weights.transpose(0, 1)) * scale
+	logits = ((x @ gate_weights.T) * scale).float().bfloat16()
+	store_tensor(logits, "attn_gate_bf16.bin")
+	store_tensor(logits, "attn_gate_bf16.safetensors")
 	kv = torch.matmul(x, kv_weights.transpose(0, 1))
 
 	q = q.reshape(N_INPUTS, N_LEARNED_HEADS, HEAD_DIM)
@@ -321,8 +330,10 @@ def run_attn(run_full_attention: bool) -> None:
 
 	if run_full_attention:
 		attn_out, attn_m, attn_maxes, attn_maxes_i32 = attn(q_i8, k_i8, v_i8, sinks_k, sinks_v, attn_temperature)
-		attn_out_flat = attn_out.reshape(N_INPUTS, ATTN_WIDTH)
-		attn_out_i8 = quantize(attn_out_flat, ATTN_OUT_I8_SCALE)
+		# Include the positional heads and sink fallbacks, using the receiving token's gate.
+		store_tensor(attn_out, "attn_norm_f32.bin", expected_variance=1.0)
+		attn_out = attn_out * logits.double().sigmoid().unsqueeze(-1)
+		attn_out_i8 = quantize(attn_out.flatten(1), ATTN_OUT_I8_SCALE)
 
 	store_tensor(q, "q_f32.bin", expected_variance=1.0)
 	store_tensor(q_i8, "q_i8.bin")
@@ -342,7 +353,7 @@ def run_attn(run_full_attention: bool) -> None:
 		store_i32_tensor(attn_maxes_i32.transpose(0, 1), "attn_maxes_i32.bin")
 		store_tensor(attn_m.transpose(0, 1), "attn_m_f32.bin")
 		store_tensor(attn_m.transpose(0, 1), "attn_m_f32.safetensors")
-		store_tensor(attn_out, "attn_out_f32.bin", expected_variance=1.0)
+		store_tensor(attn_out, "attn_out_f32.bin")
 		store_tensor(attn_out_i8, "attn_out_i8.bin")
 		store_tensor(attn_out_i8, "attn_out_i8.safetensors")
 	else:

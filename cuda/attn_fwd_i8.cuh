@@ -15,7 +15,8 @@ using b8::FixedI8;
 //   - Scalable-Softmax (SSMax): per-query temperature = ln(e + n_tokens).
 //   - Running-max exponential weights and per-head output RMSNorm.
 //   - Strict causal masking for learned heads
-//   - Optional trailing heads that directly copy V at lags 0, 1, ...
+//   - Optional trailing heads that select V at lags 0, 1, ...
+//   - Sigmoid gating of all normalized heads using the current token.
 //
 // Grid: (seq_len / Q_PER_BLOCK, HEAD_GROUP_CNT)
 // Block: WARPS_PER_BLOCK * 32 threads
@@ -303,6 +304,7 @@ struct AttnForward {
 		usize q_start,
 		usize q_warp_idx,
 		GMatrix<FixedI8, Q_PER_BLOCK, HEAD_GROUP_DIM> gOut_block,
+		const bf16 *gate_logits,
 		f32 *saved_m,
 		usize seq_len,
 		usize i_head_base
@@ -323,8 +325,10 @@ struct AttnForward {
 			bot_m[h] = maxima[h][1] - math::fast::logb(bot_rrms);
 			// The accumulator uses V codes at ×8. Only the final store uses A's scale.
 			constexpr f32 TO_OUTPUT = f32(OUT_SCALE / (PROB_SCALE * b8::FIXED_I8_SCALE));
-			const f32 top_rescale = top_rrms * TO_OUTPUT;
-			const f32 bot_rescale = bot_rrms * TO_OUTPUT;
+			// Gate after RMSNorm. Keep the saved offset ungated for backward.
+			const bf16 *gate = gate_logits + (q_start + tid / 4) * N_HEADS + i_head_base + h;
+			const f32 top_rescale = top_rrms * TO_OUTPUT * math::fast::sigmoid(f32(gate[0]));
+			const f32 bot_rescale = bot_rrms * TO_OUTPUT * math::fast::sigmoid(f32(gate[8 * N_HEADS]));
 
 			X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
 				X17_UNROLL for (usize j = 0; j < 2; ++j) {
@@ -368,8 +372,8 @@ struct AttnForward {
 
 	// Each row ends with [V_0, V_1, ...] in lag order, after the learned KV pairs.
 	// Positional V and its fallback sink already use OUT_SCALE.
-	X17_DEVICE void copy_positional_heads(
-		usize head_base, FixedI8 const *kv, FixedI8 const *sink_v, FixedI8 *out
+	X17_DEVICE void gate_positional_heads(
+		usize head_base, FixedI8 const *kv, FixedI8 const *sink_v, const bf16 *gate_logits, FixedI8 *out
 	) {
 		constexpr usize VEC = sizeof(uint4) / sizeof(FixedI8);
 		constexpr usize VECS_PER_ROW = HEAD_GROUP_DIM / VEC;
@@ -380,7 +384,14 @@ struct AttnForward {
 			usize lag = col / HEAD_DIM - LEARNED_HEADS;
 			usize v_col = KV_PREFIX + (col - LEARNED_HEADS * HEAD_DIM);
 			const FixedI8 *src = row < lag ? sink_v + col : kv + (row - lag) * KV_STRIDE + v_col;
-			*reinterpret_cast<uint4 *>(out + row * O_STRIDE + col) = *reinterpret_cast<const uint4 *>(src);
+			// The receiver controls the gate even when the value comes from a sink.
+			f32 gate = math::fast::sigmoid(f32(gate_logits[row * N_HEADS + col / HEAD_DIM]));
+			union { uint4 packed; i8 codes[VEC]; } v;
+			v.packed = *reinterpret_cast<const uint4 *>(src);
+			X17_UNROLL for (usize j = 0; j < VEC; ++j) {
+				v.codes[j] = b8::f32_to_fixedi8(f32(v.codes[j]) * gate);
+			}
+			*reinterpret_cast<uint4 *>(out + row * O_STRIDE + col) = v.packed;
 		}
 	}
 
@@ -389,6 +400,7 @@ struct AttnForward {
 		FixedI8 const *gSinkK_ptr,
 		FixedI8 const *gSinkV_ptr,
 		f32 const *gAttnTemperature_ptr,
+		bf16 const *gate_logits,
 		FixedI8 *gOut_ptr,
 		f32 *saved_m,
 		usize window_size
@@ -398,7 +410,7 @@ struct AttnForward {
 		usize i_head_base = i_head_group * HEADS_PER_KERNEL;
 		if constexpr (LEARNED_HEADS < N_HEADS) {
 			if (i_head_base >= LEARNED_HEADS) {
-				copy_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gOut_ptr);
+				gate_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gate_logits, gOut_ptr);
 				return;
 			}
 		}
@@ -623,6 +635,7 @@ struct AttnForward {
 			q_start,
 			q_warp_idx,
 			gOut_block,
+			gate_logits,
 			saved_m,
 			seq_len,
 			i_head_base
@@ -638,10 +651,11 @@ attn_forward(
 	FixedI8 const *gSinkK_ptr,
 	FixedI8 const *gSinkV_ptr,
 	f32 const *gAttnTemperature_ptr,
+	bf16 const *gate_logits,
 	FixedI8 *gOut_ptr,
 	f32 *saved_m,
 	usize window_size
 ) {
 	AttnForward attn_forward = AttnForward();
-	attn_forward.run(seq_len, gQ_ptr, gKV_ptr, gSinkK_ptr, gSinkV_ptr, gAttnTemperature_ptr, gOut_ptr, saved_m, window_size);
+	attn_forward.run(seq_len, gQ_ptr, gKV_ptr, gSinkK_ptr, gSinkV_ptr, gAttnTemperature_ptr, gate_logits, gOut_ptr, saved_m, window_size);
 }

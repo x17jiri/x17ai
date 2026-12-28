@@ -2,6 +2,7 @@
 #include "utils2.cuh"
 #include "cuda/utils_b8.cuh"
 #include "cuda/gemm_b8.cuh"
+#include "cuda/gemm_b16.cuh"
 
 #include <algorithm>
 #include <filesystem>
@@ -47,6 +48,22 @@ namespace Attn_q_fwd {
 		auto o = Writer(out, Q_PROJ_OUTPUTS);
 		Kernel().run(a, b, o);
 	}
+
+	using GateWeightLoader = b8::MatrixTransLoader<b8::I8MatrixLoader<MODEL_DIM, 64, InputLoader::K>>;
+	using GateWriter = b16::Bf16MatrixWriter<
+		N_HEADS, InputLoader::M, GateWeightLoader::K,
+		math::constexpr_inv_sqrt(f64(MODEL_DIM)) / (b8::FIXED_I8_SCALE * b8::FIXED_I8_SCALE)
+	>;
+	using GateKernel = b8::Gemm<InputLoader, GateWeightLoader, GateWriter>;
+	static_assert(N_HEADS % GateKernel::N_PER_BLOCK == 0);
+
+	X17_KERNEL(GateKernel::THREADS_PER_BLOCK)
+	void gate_kernel(i8 *w, i8 *inp, usize n_inputs, bf16 *logits) {
+		auto a = InputLoader(inp, n_inputs);
+		auto b = GateWeightLoader(w, N_HEADS);
+		auto o = GateWriter(logits);
+		GateKernel().run(a, b, o);
+	}
 }
 
 using namespace Attn_q_fwd;
@@ -78,16 +95,23 @@ int main(int argc, char *argv[]) {
 		seq_len,
 		MODEL_DIM
 	);
-	if (h_weights.empty() || h_inputs.empty()) {
+	auto h_gate_weights = load_i8_tensor(torch_tensor_path("attn_gate_weights_i8.bin"), N_HEADS, MODEL_DIM);
+	if (h_gate_weights.empty() || h_weights.empty() || h_inputs.empty()) {
 		return 1;
 	}
 
+	std::vector<bf16> h_gate(seq_len * N_HEADS);
 	std::vector<b8::FixedI8> h_out(seq_len * Q_PROJ_OUTPUTS);
 
 	b8::FixedI8 *d_weights = nullptr;
 	b8::FixedI8 *d_inputs = nullptr;
 	b8::FixedI8 *d_out = nullptr;
 
+	i8 *d_gate_weights = nullptr;
+	bf16 *d_gate = nullptr;
+	cudaMalloc(&d_gate_weights, h_gate_weights.size());
+	cudaMalloc(&d_gate, h_gate.size() * sizeof(bf16));
+	cudaMemcpy(d_gate_weights, h_gate_weights.data(), h_gate_weights.size(), cudaMemcpyHostToDevice);
 	cudaMalloc(&d_weights, h_weights.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_inputs, h_inputs.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_out, h_out.size() * sizeof(b8::FixedI8));
@@ -97,17 +121,23 @@ int main(int argc, char *argv[]) {
 
 	cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Kernel::SMEM_BYTES);
 	cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+	cudaFuncSetAttribute(gate_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, GateKernel::SMEM_BYTES);
+	cudaFuncSetAttribute(gate_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 
 	dim3 grid = Kernel::output_grid(seq_len, Q_PROJ_OUTPUTS);
+	dim3 gate_grid = GateKernel::output_grid(seq_len, N_HEADS);
+	auto launch = [&]() {
+		kernel<<<grid, Kernel::THREADS_PER_BLOCK, Kernel::SMEM_BYTES>>>(
+			d_weights, d_inputs, seq_len, d_out
+		);
+		gate_kernel<<<gate_grid, GateKernel::THREADS_PER_BLOCK, GateKernel::SMEM_BYTES>>>(
+			d_gate_weights, d_inputs, seq_len, d_gate
+		);
+	};
 
 	int warmup = 50;
 	for (int i = 0; i < warmup; ++i) {
-		kernel<<<grid, Kernel::THREADS_PER_BLOCK, Kernel::SMEM_BYTES>>>(
-			d_weights,
-			d_inputs,
-			seq_len,
-			d_out
-		);
+		launch();
 	}
 
 	cudaDeviceSynchronize();
@@ -125,12 +155,7 @@ int main(int argc, char *argv[]) {
 	}
 	for (int i = 0; i < num_runs; ++i) {
 		cudaEventRecord(starts[i]);
-		kernel<<<grid, Kernel::THREADS_PER_BLOCK, Kernel::SMEM_BYTES>>>(
-			d_weights,
-			d_inputs,
-			seq_len,
-			d_out
-		);
+		launch();
 		cudaEventRecord(ends[i]);
 	}
 	cudaDeviceSynchronize();
@@ -151,16 +176,20 @@ int main(int argc, char *argv[]) {
 
 	float median_ms = times_ms[num_runs / 2];
 	float min_ms = times_ms[0];
-	double tflops = 2.0 * Q_PROJ_OUTPUTS * MODEL_DIM * seq_len / (median_ms * 1e-3) / 1e12;
-	printf("Kernel time over %d runs: median %.3f ms  min %.3f ms\n", num_runs, median_ms, min_ms);
+	double tflops = 2.0 * (Q_PROJ_OUTPUTS + N_HEADS) * MODEL_DIM * seq_len / (median_ms * 1e-3) / 1e12;
+	printf("Q and gate (sequential) over %d runs: median %.3f ms  min %.3f ms\n", num_runs, median_ms, min_ms);
 	printf("TFLOPS: %.2f\n", tflops);
 
 	cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(b8::FixedI8), cudaMemcpyDeviceToHost);
 	std::filesystem::create_directories("tmp/block_cuda");
+	cudaMemcpy(h_gate.data(), d_gate, h_gate.size() * sizeof(bf16), cudaMemcpyDeviceToHost);
+	store_tensor("tmp/block_cuda/attn_gate_bf16.bin", h_gate, seq_len, N_HEADS);
 	store_i8_tensor("tmp/block_cuda/q_i8.bin", h_out, seq_len, Q_PROJ_OUTPUTS);
 
-	printf("Used SMEM per kernel: %u\n", Kernel::SMEM_BYTES);
+	printf("SMEM per block: Q %u, gate %u\n", Kernel::SMEM_BYTES, GateKernel::SMEM_BYTES);
 
+	cudaFree(d_gate_weights);
+	cudaFree(d_gate);
 	cudaFree(d_weights);
 	cudaFree(d_inputs);
 	cudaFree(d_out);

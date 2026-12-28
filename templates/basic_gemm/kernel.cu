@@ -28,6 +28,8 @@ void kernel(
 	auto c_writer = Writer(c, residual, backvec, {{writer.c_stride_expr}});
 	{% else if writer.use_geglu %}
 	auto c_writer = Writer(c, backvec, {{writer.c_stride_expr}});
+	{% else if writer.c_type == "bf16" %}
+	auto c_writer = Writer(c);
 	{% else %}
 	auto c_writer = Writer(c, {{writer.c_stride_expr}}{% if writer.has_rrms_output %}, rrms{% endif %});
 	{% endif %}

@@ -337,6 +337,8 @@ impl AttnKernel {
 pub struct AttnKernelArgs<'a> {
 	/// Shape: `[seq_len, HEAD_DIM * learned_heads]`.
 	pub q: &'a Tensor,
+	/// BF16 logits [seq_len, n_heads] from the current input.
+	pub gate_logits: &'a Tensor,
 
 	/// Shape: `[seq_len, HEAD_DIM * (learned_heads + N_HEADS)]`.
 	pub kv: &'a Tensor,
@@ -409,6 +411,7 @@ impl AttnKernelLauncher {
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let AttnKernelArgs {
 			q,
+			gate_logits,
 			kv,
 			sink_k,
 			sink_v,
@@ -422,6 +425,10 @@ impl AttnKernelLauncher {
 		let [seq_len, _q_cols] = tensor_check::matrix_shape(
 			"attention", "q", q, [None, Some(config.q_stride)],
 			&self.device, config.dtype
+		)?;
+		tensor_check::matrix_shape(
+			"attention", "gate_logits", gate_logits, [Some(seq_len), Some(config.n_heads)],
+			&self.device, DType::Bf16,
 		)?;
 		tensor_check::matrix_shape(
 			"attention", "kv", kv, [Some(seq_len), Some(config.kv_stride)],
@@ -473,6 +480,7 @@ impl AttnKernelLauncher {
 		let mut attn_temperature_ptr = unsafe {
 			attn_temperature.device_ptr().as_ptr::<c_void>()
 		};
+		let mut gate_ptr = unsafe { gate_logits.device_ptr().as_ptr::<c_void>() };
 		let mut out_ptr = unsafe { out.device_ptr().as_ptr::<c_void>() };
 		let mut m_ptr = match saved_m {
 			Some(saved_m) => unsafe { saved_m.device_ptr().as_ptr::<c_void>() },
@@ -487,6 +495,7 @@ impl AttnKernelLauncher {
 			(&raw mut sink_k_ptr).cast::<c_void>(),
 			(&raw mut sink_v_ptr).cast::<c_void>(),
 			(&raw mut attn_temperature_ptr).cast::<c_void>(),
+			(&raw mut gate_ptr).cast::<c_void>(),
 			(&raw mut out_ptr).cast::<c_void>(),
 			(&raw mut m_ptr).cast::<c_void>(),
 			(&raw mut window_size_arg).cast::<c_void>(),

@@ -307,6 +307,7 @@ impl ForwardState {
 			x: new_matrix(tokens, dim, DType::Int8)?,
 			attn_scratch: AttnScratch {
 				q: new_matrix(tokens, heads * HEAD_DIM, DType::Int8)?,
+				gate_logits: new_matrix(tokens, N_HEADS, DType::Bf16)?,
 				kv: new_matrix(tokens, heads * HEAD_DIM + ATTN_WIDTH, DType::Int8)?,
 				out: new_matrix(tokens, ATTN_WIDTH, DType::Int8)?,
 			},

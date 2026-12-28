@@ -62,6 +62,7 @@ int main(int argc, char *argv[]) {
 		N_HEADS,
 		HEAD_DIM
 	);
+	auto h_gate = load_tensor(tensor_path(cli.input_dir, "attn_gate_bf16.bin"), seq_len, N_HEADS);
 	std::vector<f32> h_attn_temperature = load_f32_tensor(
 		torch_tensor_path("attn_temperature_f32.bin"),
 		N_HEADS,
@@ -77,7 +78,7 @@ int main(int argc, char *argv[]) {
 	} else if (cli.use_torch_maxes) {
 		printf("Torch attention maxes requested but %s does not exist\n", torch_tensor_path("attn_maxes_i32.bin").c_str());
 	}
-	if (h_Q.empty() || h_KV.empty() || h_sink_k.empty() || h_sink_v.empty() || h_attn_temperature.empty()) {
+	if (h_gate.empty() || h_Q.empty() || h_KV.empty() || h_sink_k.empty() || h_sink_v.empty() || h_attn_temperature.empty()) {
 		return 1;
 	}
 
@@ -89,6 +90,7 @@ int main(int argc, char *argv[]) {
 	b8::FixedI8 *d_KV = nullptr;
 	b8::FixedI8 *d_sink_k = nullptr;
 	b8::FixedI8 *d_sink_v = nullptr;
+	bf16 *d_gate = nullptr;
 	f32 *d_attn_temperature = nullptr;
 	i32 *d_maxes = nullptr;
 	b8::FixedI8 *d_out = nullptr;
@@ -98,6 +100,7 @@ int main(int argc, char *argv[]) {
 	cudaMalloc(&d_KV, h_KV.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_sink_k, h_sink_k.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_sink_v, h_sink_v.size() * sizeof(b8::FixedI8));
+	cudaMalloc(&d_gate, h_gate.size() * sizeof(bf16));
 	cudaMalloc(&d_attn_temperature, h_attn_temperature.size() * sizeof(f32));
 	if (!h_maxes.empty()) {
 		cudaMalloc(&d_maxes, h_maxes.size() * sizeof(i32));
@@ -109,6 +112,7 @@ int main(int argc, char *argv[]) {
 	cudaMemcpy(d_KV, h_KV.data(), h_KV.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_sink_k, h_sink_k.data(), h_sink_k.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_sink_v, h_sink_v.data(), h_sink_v.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(bf16), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_attn_temperature, h_attn_temperature.data(), h_attn_temperature.size() * sizeof(f32), cudaMemcpyHostToDevice);
 	if (d_maxes != nullptr) {
 		cudaMemcpy(d_maxes, h_maxes.data(), h_maxes.size() * sizeof(i32), cudaMemcpyHostToDevice);
@@ -129,6 +133,7 @@ int main(int argc, char *argv[]) {
 				d_sink_k,
 				d_sink_v,
 				d_attn_temperature,
+				d_gate,
 				d_out,
 				d_m,
 				WINDOW_SIZE
@@ -158,6 +163,7 @@ int main(int argc, char *argv[]) {
 				d_sink_k,
 				d_sink_v,
 				d_attn_temperature,
+				d_gate,
 				d_out,
 				d_m,
 				WINDOW_SIZE
@@ -205,6 +211,7 @@ int main(int argc, char *argv[]) {
 	cudaFree(d_KV);
 	cudaFree(d_sink_k);
 	cudaFree(d_sink_v);
+	cudaFree(d_gate);
 	cudaFree(d_attn_temperature);
 	cudaFree(d_maxes);
 	cudaFree(d_out);

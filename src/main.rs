@@ -63,6 +63,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		tensor_path("attn_q_weights_i8.safetensors"),
 		device.clone(),
 	)?;
+	let gate_weights = Tensor::from_safetensors_file(
+		tensor_path("attn_gate_weights_i8.safetensors"), device.clone(),
+	)?;
 	let kv_weights = Tensor::from_safetensors_file(
 		tensor_path("attn_kv_weights_i8.safetensors"),
 		device.clone(),
@@ -103,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let kv_weights = kv_weights.reshape(&[kv_proj_outputs, model_dim])?;
 
 	let q = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
+	let gate_logits = Tensor::new_empty(&[n_inputs, N_HEADS], DType::Bf16, device.clone())?;
 	let kv = Tensor::new_empty(&[n_inputs, kv_proj_outputs], DType::Int8, device.clone())?;
 	let kv_rrms = Tensor::new_empty(&[n_inputs, N_HEADS], DType::F32, device.clone())?;
 	let attn_out = Tensor::new_empty(&[n_inputs, ATTN_WIDTH], DType::Int8, device.clone())?;
@@ -117,7 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_kernels = layers::AttnKernels::new(&device, model_dim, learned_heads, &mut diagnostics);
 	print_diagnostics(&diagnostics);
 	let layers::AttnKernels {
-		q: attn_q_kernel, kv: attn_kv_kernel, attention: attn_kernel, y: attn_y_kernel,
+		q: attn_q_kernel, gate: attn_gate_kernel, kv: attn_kv_kernel,
+		attention: attn_kernel, y: attn_y_kernel,
 	} = attn_kernels?;
 
 	let mut diagnostics = Diagnostics::new();
@@ -152,6 +157,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	})?;
 	q_timer.stop()?;
 
+	let gate_timer = CudaTimer::new(device.as_ref())?;
+	gate_timer.start()?;
+	attn_gate_kernel.launch(gemm::GemmArgs {
+		a: &x,
+		b: &gate_weights,
+		c: &gate_logits,
+		extra: gemm::NoExtraArgs::new(),
+	})?;
+	gate_timer.stop()?;
+
 	let kv_timer = CudaTimer::new(device.as_ref())?;
 	kv_timer.start()?;
 	attn_kv_kernel.launch(gemm::GemmArgs {
@@ -166,6 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_timer.start()?;
 	attn_kernel.launch(attn::AttnKernelArgs {
 		q: &q,
+		gate_logits: &gate_logits,
 		kv: &kv,
 		sink_k: &sinks_k,
 		sink_v: &sinks_v,
@@ -245,6 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_f_backvec = ffn_f_backvec.to_cpu()?;
 	let ffn_d_f_pregate = ffn_d_f_pregate.to_cpu()?;
 	let q = q.to_cpu()?;
+	let gate_logits = gate_logits.to_cpu()?;
 	let kv = kv.to_cpu()?;
 	let kv_rrms = kv_rrms.to_cpu()?;
 	let attn_out = attn_out.to_cpu()?;
@@ -254,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_y = ffn_y.to_cpu()?;
 	device.synchronize()?;
 	let q_kernel_seconds = q_timer.elapsed_seconds()?;
+	let gate_kernel_seconds = gate_timer.elapsed_seconds()?;
 	let kv_kernel_seconds = kv_timer.elapsed_seconds()?;
 	let attn_kernel_seconds = attn_timer.elapsed_seconds()?;
 	let attn_y_kernel_seconds = attn_y_timer.elapsed_seconds()?;
@@ -261,6 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_y_kernel_seconds = ffn_y_timer.elapsed_seconds()?;
 
 	q.save_safetensors_file(output_path("q_i8.safetensors"))?;
+	gate_logits.save_safetensors_file(output_path("attn_gate_bf16.safetensors"))?;
 	kv.save_safetensors_file(output_path("kv_i8.safetensors"))?;
 	kv_rrms.save_safetensors_file(output_path("kv_rrms_f32.safetensors"))?;
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
@@ -280,6 +299,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		q_weights.shape(),
 		q_weights.dtype(),
 		q_weights.bytes()
+	);
+	println!(
+		"\tattn_gate_weights: {:?} {:?}, {} bytes",
+		gate_weights.shape(),
+		gate_weights.dtype(),
+		gate_weights.bytes()
 	);
 	println!(
 		"\tattn_kv_weights: {:?} {:?}, {} bytes",
@@ -328,6 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!(
 		"\tattn_q: n_inputs={n_inputs}, model_dim={model_dim}, q_proj_outputs={q_proj_outputs}"
 	);
+	println!("\tattn_gate: n_inputs={n_inputs}, model_dim={model_dim}, heads={N_HEADS}");
 	println!(
 		"\tattn_kv: n_inputs={n_inputs}, model_dim={model_dim}, kv_proj_outputs={kv_proj_outputs}"
 	);
@@ -341,7 +367,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		"\tattn_y: n_inputs={n_inputs}, attn_width={ATTN_WIDTH}, model_dim={model_dim}"
 	);
 	println!("generated:");
-	println!("\tGEMM kernel files in {}", attn_q_kernel.dir_path.display());
+	println!("\tQ GEMM kernel files in {}", attn_q_kernel.dir_path.display());
+	println!("\tGate GEMM kernel files in {}", attn_gate_kernel.dir_path.display());
 	println!("\tKV GEMM kernel files in {}", attn_kv_kernel.dir_path.display());
 	println!("\tFFN F GEMM kernel files in {}", ffn_f_kernel.dir_path.display());
 	println!("\tFFN Y GEMM kernel files in {}", ffn_y_kernel.dir_path.display());
@@ -354,6 +381,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let q_kernel_ms = q_kernel_seconds * 1000.0;
 	let q_kernel_tflops = attn_q_kernel.n_ops(&x, &q_weights) / q_kernel_seconds / 1.0e12;
 	println!("\tattn_q_fwd in {q_kernel_ms:.4} ms, {q_kernel_tflops:.3} TFLOPS");
+	let gate_kernel_ms = gate_kernel_seconds * 1000.0;
+	let gate_kernel_tflops = attn_gate_kernel.n_ops(&x, &gate_weights) / gate_kernel_seconds / 1.0e12;
+	println!("\tattn_gate_fwd in {gate_kernel_ms:.4} ms, {gate_kernel_tflops:.3} TFLOPS");
 	let kv_kernel_ms = kv_kernel_seconds * 1000.0;
 	let kv_kernel_tflops = attn_kv_kernel.n_ops(&x, &kv_weights) / kv_kernel_seconds / 1.0e12;
 	println!("\tattn_kv_fwd in {kv_kernel_ms:.4} ms, {kv_kernel_tflops:.3} TFLOPS");
@@ -381,6 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("ffn_d_f_pregate_f8.safetensors").display());
 	println!("\t{}", output_path("ffn_d_y_weights_f32.safetensors").display());
 	println!("\t{}", output_path("q_i8.safetensors").display());
+	println!("\t{}", output_path("attn_gate_bf16.safetensors").display());
 	println!("\t{}", output_path("kv_i8.safetensors").display());
 	println!("\t{}", output_path("kv_rrms_f32.safetensors").display());
 	println!("\t{}", output_path("attn_out_i8.safetensors").display());
@@ -425,10 +456,10 @@ fn create_i8_projection_kernel(
 			value: f64::inv_sqrt(input_width as f64) / (input_scale * FIXED_I8_SCALE),
 			description: format!("inv_sqrt({input_width}) / ({input_scale} * FIXED_I8_SCALE)").into(),
 		},
-		out_scale: if output_dtype == DType::E4m3 {
-			gemm::Scale { value: 1.0, description: "E4M3".into() }
-		} else {
+		out_scale: if output_dtype == DType::Int8 {
 			gemm::Scale { value: FIXED_I8_SCALE, description: "FIXED_I8_SCALE".into() }
+		} else {
+			gemm::Scale { value: 1.0, description: output_dtype.to_string().into() }
 		},
 	};
 
@@ -930,6 +961,7 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 	let load = |name| Tensor::from_safetensors_file(tensor_path(name), device.clone());
 	let x = load("x_i8.safetensors")?;
 	let q = load("q_i8.safetensors")?;
+	let gate_logits = load("attn_gate_bf16.safetensors")?;
 	let sk = load("sinks_k_i8.safetensors")?;
 	let sv = load("sinks_v_i8.safetensors")?;
 	let temp = load("attn_temperature_f32.safetensors")?;
@@ -958,7 +990,7 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 			a: &x, b: &wk, c: &kv, extra: gemm::RMSNormExtraArgs { rrms: rrms.as_ref() },
 		};
 		let attn_args = attn::AttnKernelArgs {
-			q: &q, kv: &kv, sink_k: &sk, sink_v: &sv, attn_temperature: &temp,
+			q: &q, gate_logits: &gate_logits, kv: &kv, sink_k: &sk, sink_v: &sv, attn_temperature: &temp,
 			out: &a, saved_m: saved_m.as_ref(), window_size: WINDOW_SIZE,
 		};
 		let ffn_args = gemm::GemmArgs {

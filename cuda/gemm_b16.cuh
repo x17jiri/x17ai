@@ -321,6 +321,20 @@ namespace b16 {
 		template<const usize M_TILES, const usize N_TILES>
 		X17_DEVICE void write(
 			usize row, usize col,
+			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
+		) {
+			b32::Fragment_32x32<f32> values[M_TILES][N_TILES];
+			X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
+				X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {
+					b32::cast<1.0>(acc[mi][ni], values[mi][ni]);
+				}
+			}
+			write(row, col, values);
+		}
+
+		template<const usize M_TILES, const usize N_TILES>
+		X17_DEVICE void write(
+			usize row, usize col,
 			b32::Fragment_32x32<f32> (&acc)[M_TILES][N_TILES]
 		) {
 			Fragment_32x32<bf16> t[M_TILES][N_TILES];

@@ -41,6 +41,9 @@ namespace {
 		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
 	>;
 	{% else %}
+	static constexpr usize B_ROWS = {{b_rows.unwrap()}};
+	static constexpr usize N_TILE = B_ROWS % 128 == 0 ? 128 : 64;
+
 	using InputLoader =
 		gemm_namespace::{{a_loader}}<
 			A_COLS,
@@ -51,7 +54,7 @@ namespace {
 		gemm_namespace::MatrixTransLoader<
 			gemm_namespace::{{b_loader}}<
 				B_COLS,
-				128, K_STEP
+				N_TILE, K_STEP
 			>
 		>;
 
@@ -68,8 +71,7 @@ namespace {
 		WeightLoader::K, // N_PER_BLOCK
 		{{writer.n_heads}} // N_HEADS
 	>;
-	{% else %}
-	{% if writer.use_geglu %}
+	{% else if writer.use_geglu %}
 	using Writer = b8::GeGluMatrixWriter<
 		{{writer.store_type}},
 		InputLoader::M, // M_PER_BLOCK
@@ -77,8 +79,7 @@ namespace {
 		{{writer.inp_scale_val}}, // INP_SCALE = {{writer.inp_scale_dscr}}
 		{{writer.out_scale_val}} // OUT_SCALE = {{writer.out_scale_dscr}}
 	>;
-	{% else %}
-	{% if writer.use_residual %}
+	{% else if writer.use_residual %}
 	using Writer = b8::ResidualMatrixWriter<
 		{{writer.store_type}},
 		InputLoader::M, // M_PER_BLOCK
@@ -87,8 +88,13 @@ namespace {
 		{{writer.out_scale_val}} // OUT_SCALE = {{writer.out_scale_dscr}}
 	>;
 	{% else %}
+	{% if writer.c_type == "bf16" %}
+	using Writer = b16::Bf16MatrixWriter<
+		B_ROWS,
+	{% else %}
 	using Writer = b8::ScaledMatrixWriter<
 		{{writer.store_type}},
+	{% endif %}
 		InputLoader::M, // M_PER_BLOCK
 		WeightLoader::K, // N_PER_BLOCK
 		(
@@ -99,8 +105,6 @@ namespace {
 			{% endif %}
 		)
 	>;
-	{% endif %}
-	{% endif %}
 	{% endif %}
 
 	{% endif %}

@@ -169,12 +169,12 @@ from the [saved history and statistics](design.md#training-with-history-and-cach
 | FFN input gradient | **On hold** pending the output precision decision. Compute `dZ @ (W_f_i8 / 8) / sqrt(D)` and pass the result to input RMSNorm backward. |
 | Attention output projection | **Pending.** Use attention `dY` with the recomputed INT8 attention output `A` for `dW_y`, and with INT8 `W_y` for `dA`. The existing FP8 × INT8 weight GEMM supports the first operation. |
 | Learned attention heads | **Pending.** Propagate `dA` to Q, K and V. Account for sinks, per-head temperature, SSMax, the strict causal mask and per-head output RMSNorm. [Check weight quantization](#attention-backward-precision) before choosing the backward formats. |
-| Fixed positional heads | **Pending.** Route gradients to the copied V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
-| Q and KV projections | **Pending.** Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute both weight gradients and sum the two input contributions. |
+| Fixed positional heads | **Pending.** Multiply by the receiving gate and route gradients to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
+| Q, gate and KV projections | **Pending.** Compute gate weight and input gradients from the BF16 logits and the normalized heads. Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute Q and KV weight gradients and sum all three input contributions. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
-K and positional V ×16), plus two FP32 tensors. `attn_m[head, token]` stores the folded
+K and positional V ×16), BF16 gate logits, and two FP32 tensors. `attn_m[head, token]` stores the folded
 offset for learned heads. `kv_rrms[token, head]` stores the multiplier
 from raw INT32 projection to normalized code for each learned K (×16)
 and positional V (×16). The latter is indexed by the **source** token.
@@ -192,12 +192,25 @@ activation gradient with the old weights before overwriting them.
 ### Attention backward precision
 
 The [attention kernel](../cuda/attn_fwd_i8.cuh) normalizes each learned
-output before INT8 rounding. Let `A` be the normalized vector decoded at ×16,
-`G` its incoming gradient, `S` the natural logits, and `s = S × log2(e)`.
+output before applying the gate and rounding to INT8. Let `H` be the
+normalized head before gating, `z` the BF16 gate logit, and `G` the
+gradient of the gated vector. For both learned and positional heads,
+compute the gate gradient over channels and scale the value gradient.
+
+```text
+g  = sigmoid(z)
+dz = dot(G, H) × g × (1 - g)
+dH = g × G
+```
+
+Recompute logits in a separate GEMM alongside Q and reconstruct H for backward. Dividing a rounded
+INT8 output by a nearly closed gate can erase most of the signal. For
+positional heads, H comes from the selected V or fallback sink. For
+learned heads, let `S` be the natural attention logits and `s = S × log2(e)`.
 Ignoring rounding and the tiny effect of epsilon on the max shift, use
 
 ```text
-G' = G - A × mean(G × A)
+G' = dH - H × mean(dH × H)
 W  = exp2(s - attn_m)
 dV = Wᵀ @ G'
 dS = W × (G' @ Vᵀ)
@@ -214,7 +227,7 @@ Forward rounds real-token weights at ×255 against each tile's running
 maximum. A final offset cannot recover that rounding exactly. Compare
 reconstructed and replayed weights against autograd before choosing a
 backward quantization scale. Check diffuse attention, nearly cancelling
-values and the error in `G'` from using the stored INT8 output. Account
+values and the error in `G'` from reconstructing H. Account
 for any per-query scale inside the reduction over queries in `dV`.
 
 ## Verification

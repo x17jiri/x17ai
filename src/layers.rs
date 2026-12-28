@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct AttnLayer {
 	q: Tensor,
+	gate: Tensor,
 	kv: Tensor,
 	y: Tensor,
 	sinks_k: Tensor,
@@ -33,6 +34,7 @@ pub struct FfnLayer {
 
 pub struct AttnKernels {
 	pub q: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	pub gate: gemm::GemmKernel<gemm::ScaleEpilogue>,
 	pub kv: gemm::GemmKernel<gemm::RMSNormEpilogue>,
 	pub attention: attn::AttnKernel,
 	pub y: gemm::GemmKernel<gemm::ScaleEpilogue>,
@@ -45,6 +47,7 @@ pub struct FfnKernels {
 
 pub struct AttnScratch {
 	pub q: Tensor,
+	pub gate_logits: Tensor,
 	pub kv: Tensor,
 	pub out: Tensor, // attn output before final projection
 }
@@ -96,6 +99,9 @@ impl AttnKernels {
 			q: create_i8_projection_kernel(
 				device.clone(), "attn_q_fwd", dim, q, FIXED_I8_SCALE, DType::Int8, diag,
 			)?,
+			gate: create_i8_projection_kernel(
+				device.clone(), "attn_gate_fwd", dim, N_HEADS, FIXED_I8_SCALE, DType::Bf16, diag,
+			)?,
 			kv: create_attn_kv_kernel(device.clone(), dim, kv, heads, diag)?,
 			attention: create_attn_kernel(device.clone(), q, kv, heads, diag)?,
 			y: create_i8_projection_kernel(
@@ -115,12 +121,13 @@ impl FfnKernels {
 }
 
 impl AttnLayer {
-	/// Load the six files in layer_N/attn. Only learned heads have Q and K.
+	/// Load the seven files in layer_N/attn. Only learned heads have Q and K.
 	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize) -> Result<Self> {
 		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
 		let q_width = heads * HEAD_DIM;
 		Ok(Self {
 			q: i8("q", [q_width, dim])?,
+			gate: i8("gate", [N_HEADS, dim])?,
 			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
 			y: i8("y", [dim, ATTN_WIDTH])?,
 			sinks_k: i8("sinks_k", [heads, HEAD_DIM])?,
@@ -129,7 +136,7 @@ impl AttnLayer {
 		})
 	}
 
-	/// Q and KV read the same input and write disjoint buffers.
+	/// Q, gate and KV read the same input and write disjoint buffers.
 	pub fn add_forward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
@@ -151,6 +158,16 @@ impl AttnLayer {
 			},
 			deps,
 		)?;
+		let gate = graph.add_kernel(
+			&kernels.gate,
+			gemm::GemmArgs {
+				a: x,
+				b: &self.gate,
+				c: &scratch.gate_logits,
+				extra: gemm::NoExtraArgs::new(),
+			},
+			deps,
+		)?;
 		let kv = graph.add_kernel(
 			&kernels.kv,
 			gemm::GemmArgs {
@@ -161,12 +178,13 @@ impl AttnLayer {
 			},
 			deps,
 		)?;
-		let mut wait_for = vec![q, kv];
+		let mut wait_for = vec![q, gate, kv];
 		wait_for.extend(previous_download);
 		let attention = graph.add_kernel(
 			&kernels.attention,
 			attn::AttnKernelArgs {
 				q: &scratch.q,
+				gate_logits: &scratch.gate_logits,
 				kv: &scratch.kv,
 				sink_k: &self.sinks_k,
 				sink_v: &self.sinks_v,
@@ -175,7 +193,7 @@ impl AttnLayer {
 				saved_m: Some(&cache.saved_m),
 				window_size: WINDOW_SIZE,
 			},
-			// Only attention overwrites scratch.out. Q and KV can start earlier.
+			// Only attention overwrites scratch.out. All three projections can start earlier.
 			&wait_for,
 		)?;
 		let projected = self.add_output_projection(graph, kernels, &scratch.out, y, attention)?;

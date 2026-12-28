@@ -6,19 +6,20 @@ the two branches independently with the same X.
 
 ## Current forward kernels
 
-The six kernels use INT8 projection weights at ×8. Q and K use different
+The seven kernels use INT8 projection weights at ×8. Q and K use different
 scales to limit INT8 overflow. FP8 uses the E4M3 format.
 
 ```text
 X (INT8 ×8)
 │
-├── attn_q_fwd    Q projection ─────────────── Q (INT8 ×8) ───┐
+├── attn_q_fwd    Q projection ─── Q (INT8 ×8) ───────────────┐
+├── attn_gate_fwd Gate projection ─ Gate logits (BF16) ───────┤
 ├── attn_kv_fwd   KV projection ┬─ K RMSNorm ─ K (INT8 ×16) ──┤
 │                               ├─ Learned V (INT8 ×8) ───────┤
 │                               └─ Pos V RMSNorm (INT8 ×16) ──┤
 │                                                             │
 │   attn_fwd_i8   Attention (60 learned + 4 fixed heads) ◄────┘
-│                 └── A (per-head RMSNorm, INT8 ×16)
+│                 └── Per-head RMSNorm → sigmoid gate → A (INT8 ×16)
 │                     │
 │   attn_y_fwd        └── Output projection → Y_attn (FP8 E4M3)
 │
@@ -131,7 +132,7 @@ before computing the next layer's input.
 Token IDs (u16) → embedding lookup → history[0] (FP8 E4M3)
   │
   ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
-  │    → Q/KV projections → attention → output projection
+  │    → Q, gate and KV projections → gated attention → output projection
   │    → append Y_attn (FP8 E4M3) to history
   │
   └─ AttnRes(q_ffn)  → RMSNorm → X_ffn (INT8)
@@ -169,12 +170,13 @@ same conversion in token order. The first AttnRes call normalizes them.
 
 Each output projection
 precedes the next AttnRes node, so the history prefix is complete before
-the next layer reuses X and scratch space. Q and KV share an input and
-write separate buffers. They can overlap, and attention waits for both.
+the next layer reuses X and scratch space. The Q, gate and KV projections
+all depend on the same AttnRes node and write separate buffers. They can
+overlap, and attention waits for all three.
 Each attention kernel feeds both its output projection and a download of
 the pre-projection INT8 result A to pinned host RAM. The next attention
-kernel waits for this download before overwriting A. The projection, FFN
-and next Q and KV projections can overlap the transfer. Graph completion
+kernel waits for this download before overwriting A. The output projection,
+FFN and next layer's Q, gate and KV projections can overlap the transfer. Graph completion
 waits for all downloads, including the final FFN output.
 
 ### Single-query forward
@@ -233,17 +235,20 @@ one workspace across layers for the normalized input and branch tensors.
 | Forward kernel | Initial pass | Recompute before backward |
 |---|---|---|
 | AttnRes | Cache newest history RRMS and save the folded offset | Replay X from both caches |
+| Q and gate projections | Write Q and BF16 gate logits to scratch | Recompute both from X |
 | KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
 | Attention | Download A to pinned RAM and keep folded attention offsets on GPU | Restore A from RAM or recompute it |
 | FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
-| Ungated output projection | Append Y to history | Skip this projection |
+| Output projection | Append Y to history | Skip this projection |
 
 At 16,384 tokens and width 2,048, each A occupies 32 MiB. The 32 attention
 layers share one GPU buffer and use 1 GiB total on the host. Restoring A
 for backward is pending. Pass `None` for the GeGLU factors on the initial pass.
 
 During backward, replay AttnRes on the original history prefix and rerun
-just the active branch up to A or F, skipping attention if A is restored.
+just the active branch. Restoring A supplies the input for the output
+projection's weight gradient. The [gate gradient](backward.md#attention-backward-precision)
+still needs the normalized head values before gating and INT8 rounding.
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
@@ -295,6 +300,25 @@ integer Q·K scores by 128 as part of temperature scaling. Both sink
 tables are RMS-normalized per head before INT8 conversion. This
 [constrains the magnitude of learned sink V](../notes.md#sink-v-magnitude-and-training).
 
+### Per-head output gates
+
+Each token controls all 64 heads with one sigmoid per head. The
+[layer graph](../src/layers.rs) projects X into 1,920 query channels
+and 64 gate logits using two independent [GEMMs](../templates/basic_gemm/common.cuh).
+Q uses 15 tiles of 128 columns per 64 tokens. The gate uses one tile
+of 64 columns and writes BF16 logits to a `[tokens, 64]` buffer.
+All layers reuse this 2 MiB buffer at 16,384 tokens.
+
+```text
+z[t,h] = BF16(dot(X[t], W_gate[h]) / sqrt(MODEL_DIM))
+g[t,h] = sigmoid(z[t,h])
+```
+
+X and W here denote decoded INT8 ×8 values. Initialize the gate weights
+independently with unit variance. Keeping the logit allows backward to
+recompute the sigmoid. The gate multiplies the normalized head so RMSNorm
+cannot cancel its effect. The saved offset excludes the gate.
+
 ### Learned head output RMSNorm
 
 Each learned head normalizes its weighted sum across 32 channels.
@@ -306,14 +330,14 @@ final maximum `m`, the equations before U8 rounding are
 U       = sum(exp2(s - m) × V)
 r       = rsqrt(mean(U²) + eps)
 saved_m = m - log2(r)
-A_code  = round_clamp(16 × U × r)
+A_code  = round_clamp(16 × g × U × r)
 ```
 
 The sink seeds the maximum and accumulator. Real-token weights are
 rounded to U8 at ×255 against the running maximum of each 16-key tile.
 When the maximum rises, the previous sum is rescaled in FP32. The final
 accumulator represents `U` at ×(255 × 8). Four lanes reduce the squared
-norm, account for that scale and apply RMSNorm before INT8 rounding.
+norm, account for that scale and apply RMSNorm and the gate before INT8 rounding.
 The ×16 output scale affects only the final store. The saved offset
 continues to use the RMS multiplier for decoded values.
 The [backward pass](backward.md#attention-backward-precision) can recover
@@ -321,17 +345,18 @@ the unrounded weight including `r` with `exp2(s - saved_m)`.
 
 ### Fixed positional heads
 
-The last four heads provide local context without RoPE. Head 60 copies its
-own V at the current position. Heads 61–63 copy their respective V vectors
+The last four heads provide local context without RoPE. Head 60 selects its
+own V at the current position. Heads 61–63 select their respective V vectors
 from one, two and three tokens back. When a token has insufficient history,
-the attention kernel copies the head's normalized ×16 sink V codes unchanged.
+the attention kernel selects the head's normalized ×16 sink V codes.
 This path handles six missing positions across the four heads.
 
 Each token has one contiguous KV row. The first 3,840 bytes hold 60
 interleaved K/V pairs and the last 128 bytes hold four V vectors.
 The [KV writer](../cuda/gemm_b8.cuh) normalizes each trailing V directly
 from its INT32 projection before rounding to INT8 ×16. The attention
-kernel copies those codes unchanged. Learned V uses the original linear
+kernel multiplies the selected V or sink codes by the **receiving** token's
+gate, then rounds to INT8 again. Learned V uses the original linear
 projection scale. Only learned heads need Q, K, sink K and folded offsets.
 The temperature tensor has one FP32 value per head, with zeros in the
 unused positional slots.

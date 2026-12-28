@@ -61,6 +61,16 @@ def add_vocab(output: Path) -> None:
 		(root / "vocab").rename(output / "vocab")
 
 
+def init_gates(root: Path, pairs: int, seed: int, heads: int, dim: int) -> None:
+	"""Add missing gate weights without changing Q or advancing the other parameter RNG."""
+	rng = torch.Generator(device="cpu").manual_seed(seed + 3)
+	for i in range(pairs):
+		path = root / f"layer_{i}/attn/gate.safetensors"
+		weights = torch.randn(heads, dim, generator=rng, dtype=torch.float32)
+		if not path.exists():
+			save_file({"gate": quantize_i8_codes(weights).to(torch.int8)}, str(path))
+
+
 def init_pair(directory: Path, rng: torch.Generator) -> None:
 	def save(name: str, tensor: torch.Tensor) -> None:
 		path = directory / f"{name}.safetensors"
@@ -83,7 +93,7 @@ def init_pair(directory: Path, rng: torch.Generator) -> None:
 	save("attn/sinks_k", quantize_i8_codes(keys, K_I8_SCALE).to(torch.int8))
 	values = torch.randn(N_HEADS, HEAD_DIM, generator=rng, dtype=torch.float32)
 	values, _ = rms_norm(values)
-	# Learned sinks enter the weighted sum. Positional sinks are copied directly into A.
+	# Learned sinks enter the weighted sum. Positional sinks are gated at the receiving token.
 	sink_v = quantize_i8_codes(values)
 	sink_v[N_LEARNED_HEADS:] = quantize_i8_codes(values[N_LEARNED_HEADS:], ATTN_OUT_I8_SCALE)
 	save("attn/sinks_v", sink_v.to(torch.int8))
@@ -123,6 +133,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		for i in range(pairs):
 			init_pair(root / f"layer_{i}", rng)
+		init_gates(root, pairs, seed, N_HEADS, MODEL_DIM)
 		(root / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 		root.rename(output)
 
@@ -132,9 +143,16 @@ if __name__ == "__main__":
 	parser.add_argument("--output", type=Path, default=ROOT / "model")
 	parser.add_argument("--layers", type=int, default=64, help="Attention and FFN each count as one layer")
 	parser.add_argument("--seed", type=int, default=42)
-	parser.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
+	extend = parser.add_mutually_exclusive_group()
+	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
+	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
+		if args.add_gates:
+			config = json.loads((args.output / "config.json").read_text())
+			init_gates(args.output, config["pairs"], config["seed"], config["N_HEADS"], config["MODEL_DIM"])
+			print(f"Initialized missing attention gates in {args.output}")
+			raise SystemExit(0)
 		if args.add_vocab:
 			add_vocab(args.output)
 			print(f"Added vocabulary head and final query to {args.output}")

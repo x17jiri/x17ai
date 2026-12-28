@@ -122,7 +122,7 @@ def scale_i8(data: torch.Tensor, path: str | Path, *, encode: bool) -> torch.Ten
 	scales = i8_scales(path)
 	if len(scales) == 1:
 		return data * scales[0] if encode else data / scales[0]
-	# The positional suffix is copied directly into A, including sink fallbacks.
+	# Positional V and its sink fallbacks share the output scale before gating.
 	width = KV_WIDTH if len(scales) == 3 else ATTN_WIDTH
 	scale = data.new_full((width,), scales[-2])
 	if width == KV_WIDTH:

@@ -82,7 +82,7 @@ pub trait EpilogueConfig {
 
 impl EpilogueConfig for ScaleConfig {
 	fn is_c_dtype_allowed(&self, c_dtype: DType) -> bool {
-		matches!(c_dtype, DType::Int8 | DType::E4m3 | DType::F32)
+		matches!(c_dtype, DType::Int8 | DType::E4m3 | DType::Bf16 | DType::F32)
 	}
 
 	fn writer_template(&self, _c_cols: Option<NonZeroUsize>, c_dtype: DType) -> BasicGemmWriterTemplate {
@@ -96,6 +96,7 @@ impl EpilogueConfig for ScaleConfig {
 			use_residual: false,
 			c_type: match c_dtype {
 				DType::F32 => "f32",
+				DType::Bf16 => "bf16",
 				DType::E4m3 => "b8::E4m3",
 				_ => "i8",
 			},

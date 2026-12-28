@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check per-head RMSNorm and exact positional routing after INT8 rounding."""
+"""Check BF16 gate logits, per-head RMSNorm and gated positional routing."""
 
 from pathlib import Path
 
@@ -21,13 +21,18 @@ def verify(root: Path, sinks: torch.Tensor, reference_rrms: torch.Tensor, values
 	torch.testing.assert_close(rrms, reference_rrms, rtol=5e-7, atol=0)
 	offsets = load_safetensor(root / "attn_m_f32.safetensors")
 	assert offsets.shape == (N_LEARNED_HEADS, N_INPUTS) and offsets.isfinite().all()
-	# Rounding each normalized component introduces at most half a code of RMS error.
-	rms = out.float().square().mean(-1).sqrt()
-	if (rms - ATTN_OUT_I8_SCALE).abs().max() > 0.501:
-		raise ValueError(f"{root} attention output is not normalized per head")
+	logits = load_safetensor(root / "attn_gate_bf16.safetensors")
+	assert logits.shape == (N_INPUTS, N_HEADS) and logits.dtype == torch.bfloat16
+	torch.testing.assert_close(logits, load_safetensor("tmp/block_torch/attn_gate_bf16.safetensors"), atol=0, rtol=0)
+	gates = logits.float().sigmoid()
+	# Learned heads round only after gating. Positional V already rounded in KV.
+	learned = out[:, :N_LEARNED_HEADS].float()
+	rms = learned.square().mean(-1).sqrt()
+	if (rms - gates[:, :N_LEARNED_HEADS] * ATTN_OUT_I8_SCALE).abs().max() > 0.501:
+		raise ValueError(f"{root} learned head RMS differs from its gate")
 	suffix = kv[:, 2*Q_WIDTH:].reshape(N_INPUTS, N_POSITIONAL_HEADS, HEAD_DIM)
 	# CUDA and the FP64 reference can round opposite ways at a half-code.
-	# Check the unrounded projection here, then require bit-exact copies below.
+	# Check the unrounded projection here, then gate the routed codes below.
 	expected_v = values[:, N_LEARNED_HEADS:] * ATTN_OUT_I8_SCALE
 	if not (suffix.float() - expected_v).abs().max() <= 0.50001:
 		raise ValueError(f"{root} positional KV suffix exceeds INT8 rounding tolerance")
@@ -35,15 +40,16 @@ def verify(root: Path, sinks: torch.Tensor, reference_rrms: torch.Tensor, values
 	learned = sinks[:N_LEARNED_HEADS].double()
 	scale = (learned / FIXED_I8_SCALE).square().mean(-1, keepdim=True).add(L2_NORM_EPS).rsqrt()
 	expected = learned * scale * (ATTN_OUT_I8_SCALE / FIXED_I8_SCALE)
+	expected *= gates[0, :N_LEARNED_HEADS, None]
 	if not torch.equal(out[0, :N_LEARNED_HEADS], expected.round().to(torch.int8)):
 		raise ValueError(f"{root} first learned output differs from normalized sink V")
 	for lag in range(N_POSITIONAL_HEADS):
 		head = N_LEARNED_HEADS + lag
 		prefix = min(lag, N_INPUTS)
-		if not torch.equal(out[:prefix, head], sinks[head].expand(prefix, -1)):
-			raise ValueError(f"{root} head {head} did not copy its fallback sink unchanged")
-		if not torch.equal(out[prefix:, head], suffix[:N_INPUTS-prefix, lag]):
-			raise ValueError(f"{root} head {head} did not copy V at lag {lag}")
+		source = torch.cat((sinks[head].expand(prefix, -1), suffix[:N_INPUTS-prefix, lag]))
+		expected = source.float() * gates[:, head, None]
+		if (out[:, head].float() - expected).abs().max() > 0.50001:
+			raise ValueError(f"{root} incorrect gated V or sink for head {head}, lag {lag}")
 
 
 if __name__ == "__main__":
@@ -61,4 +67,4 @@ if __name__ == "__main__":
 	rrms = load_safetensor(ref / "kv_rrms_f32.safetensors")
 	for root in (ref, Path("tmp/block_rust")):
 		verify(root, sinks, rrms, values)
-	print(f"OK: checked {N_HEADS} normalized heads and {N_POSITIONAL_HEADS} positional lags including sinks")
+	print(f"OK: checked {N_HEADS} gated heads and {N_POSITIONAL_HEADS} positional lags including sinks")

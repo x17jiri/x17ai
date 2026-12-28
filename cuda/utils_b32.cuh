@@ -214,12 +214,8 @@ namespace b32 {
 
 	template<const f64 SCALE = 1.0>
 	X17_DEVICE void cast(Fragment_8x8<i32> const &src, Fragment_8x8<f32> &dst) {
-		if constexpr (SCALE == 1.0) {
-			dst.data0 = src.data0;
-			dst.data1 = src.data1;
-		} else {
-			dst.set(src.get0() * f32(SCALE), src.get1() * f32(SCALE));
-		}
+		// data0/data1 hold raw bits. Convert numerically even at unit scale.
+		dst.set(src.get0() * f32(SCALE), src.get1() * f32(SCALE));
 	}
 
 	template<const f64 SCALE = 1.0>

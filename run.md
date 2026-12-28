@@ -60,9 +60,15 @@ To extend an older stack with an embedding table, run
 all existing query rows and creates `model/vocab/`. A stack without that
 directory still runs through the last FFN.
 
+Run `python init_model.py --add-gates` on an existing stack to add missing
+`attn/gate.safetensors` files. It preserves existing weights. New stacks
+include these weights automatically, using a separate generator seeded
+with seed + 3.
+
 | File under `layer_N/` | Shape | Storage |
 |---|---|---|
 | `attn/q.safetensors` | [1920, 2048] | INT8 ×8 |
+| `attn/gate.safetensors` | [64, 2048] | INT8 ×8 |
 | `attn/kv.safetensors` | [3968, 2048] | INT8 ×8 |
 | `attn/y.safetensors` | [2048, 2048] | INT8 ×8 |
 | `attn/sinks_k.safetensors` | [60, 32] | INT8 ×16, normalized per head |
@@ -73,7 +79,7 @@ directory still runs through the last FFN.
 
 Attention assumes both sink tables were normalized before quantization.
 Positional V and its fallback sinks use `ATTN_OUT_I8_SCALE` (16) because
-the kernel copies their codes directly into A. For older models with ×8
+attention applies the current token's gate directly to their codes. For older models with ×8
 positional sinks, regenerate those rows from the normalized floating-point
 values and record the new scale in `model/config.json`. Regenerate the
 standalone fixtures with `python new_block.py --create-inputs` as well.
@@ -116,13 +122,13 @@ targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 256 layer kernels, one embedding conversion,
+and builds one CUDA graph. The default stack has 288 layer kernels, one embedding conversion,
 32 attention downloads and one final FFN download. The corpus path
 fuses lookup with conversion and adds final AttnRes, vocabulary forward + dX, a loss
 download and optionally one Lion kernel and two AttnRes backward kernels.
 Each AttnRes node waits for the newest
-history slot. Q and KV can run concurrently once their input is ready.
-Attention waits for both projections and the preceding attention download
+history slot. Q, gate and KV can run concurrently once their input is ready.
+Attention waits for all three projections and the preceding attention download
 before overwriting the shared buffer. Each download can overlap the output
 projection and subsequent work. The attention and FFN output projections write
 directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
@@ -278,7 +284,7 @@ allow one code of rounding difference.
 
 # Attn i8
 
-Regenerate old fixtures once without `--skip-attn` for per-head RMSNorm.
+Regenerate old fixtures with `python new_block.py --create-inputs` for gated attention.
 The saved statistics now include `kv_rrms_f32` of shape `[16384, 64]`
 and `attn_m_f32` of shape `[60, 16384]`. Each learned head saves the
 base-2 maximum minus log2 of its output RMS multiplier.
@@ -301,12 +307,17 @@ cargo run
 
 `expected.txt` covers the default configuration. For other head counts,
 `python verify_positional_heads.py` checks per-head normalization, the packed V
-suffix, lagged copies and sink fallback independently of the default numerical report.
+suffix, BF16 logits, gated lagged values and sink fallback independently of
+the default numerical report. Run `python verify_attn_gates.py` to measure
+BF16 logit error and INT8 rounding loss on the same normalized values.
 
 ## Attn - QKV Fwd
 
+The standalone Q benchmark runs the Q and gate kernels sequentially and reports their combined time.
+
 ./nvcc.sh attn_q_fwd_i8.cu && tmp/attn_q_fwd_i8
 python verify_i8_tensor.py tmp/block_torch/q_i8.bin tmp/block_cuda/q_i8.bin --shape 16384 60 32
+cmp tmp/block_torch/attn_gate_bf16.bin tmp/block_cuda/attn_gate_bf16.bin
 
 python tensor_stats.py tmp/block_torch/q_i8.bin
 
