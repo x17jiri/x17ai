@@ -62,6 +62,34 @@ def init_vocab(directory: Path, seed: int) -> None:
 	save_file({"momentum": momentum}, str(directory / "momentum.safetensors"))
 
 
+def load_queries(path: Path, receivers: int, dim: int) -> tuple[torch.Tensor, bool]:
+	"""Return the active queries and whether the file had an unused first row."""
+	table = load_file(str(path))
+	if table.keys() != {"attnres_q"}:
+		raise ValueError("expected one attnres_q tensor")
+	q = table["attnres_q"]
+	if q.dtype != torch.float32 or q.ndim != 2 or q.shape[1] != dim:
+		raise ValueError(f"expected FP32 AttnRes queries of width {dim}")
+	if len(q) == receivers:
+		return q[1:], True
+	if len(q) != receivers - 1:
+		raise ValueError(f"unexpected AttnRes query count for {receivers} receivers")
+	return q, False
+
+
+def compact_queries(output: Path) -> None:
+	config = json.loads((output / "config.json").read_text())
+	path = output / "attnres/attnres_q.safetensors"
+	receivers = config["layers"] + int((output / "vocab").is_dir())
+	queries, legacy = load_queries(path, receivers, config["MODEL_DIM"])
+	if not legacy:
+		return
+	with TemporaryDirectory(dir=path.parent) as tmp:
+		converted = Path(tmp) / path.name
+		save_file({"attnres_q": queries}, str(converted))
+		converted.replace(path)
+
+
 def add_vocab(output: Path) -> None:
 	"""Extend a stack initialized before the vocabulary projection was added."""
 	config = json.loads((output / "config.json").read_text())
@@ -70,9 +98,7 @@ def add_vocab(output: Path) -> None:
 	if (output / "vocab").exists():
 		raise FileExistsError(f"{output}/vocab already exists")
 	path = output / "attnres/attnres_q.safetensors"
-	queries = load_file(str(path))["attnres_q"]
-	if queries.shape != (config["layers"], MODEL_DIM) or queries.dtype != torch.float32:
-		raise ValueError("expected one FP32 query per existing stack layer")
+	queries, _ = load_queries(path, config["layers"], MODEL_DIM)
 	with TemporaryDirectory(dir=output) as tmp:
 		root = Path(tmp)
 		init_vocab(root / "vocab", config["seed"])
@@ -148,9 +174,10 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		root = Path(tmp)
 		init_embedding(root, seed)
 		init_vocab(root / "vocab", seed)
-		# Each pair uses row 2*i for attention and row 2*i+1 for FFN.
+		# First attention needs no query. FFN i uses row 2*i, then attention
+		# i+1 uses row 2*i+1. The final row feeds the vocabulary head.
 		(root / "attnres").mkdir()
-		queries = torch.zeros(layers + 1, MODEL_DIM, dtype=torch.float32)
+		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		for i in range(pairs):
 			init_pair(root / f"layer_{i}", rng)
@@ -165,11 +192,16 @@ if __name__ == "__main__":
 	parser.add_argument("--layers", type=int, default=64, help="Attention and FFN each count as one layer")
 	parser.add_argument("--seed", type=int, default=42)
 	extend = parser.add_mutually_exclusive_group()
+	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
+		if args.compact_queries:
+			compact_queries(args.output)
+			print(f"AttnRes query table in {args.output} uses the compact layout")
+			raise SystemExit(0)
 		if args.convert_embedding:
 			convert_embedding(args.output)
 			print(f"Embedding table in {args.output} is E4M3")

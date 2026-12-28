@@ -14,6 +14,13 @@ namespace attnres {
 
 	constexpr usize BLOCK = 128;
 
+	template<usize D>
+	constexpr f64 RMS_FACTOR = 1.0 / D;
+	template<usize D>
+	constexpr f64 SCORE_RMS_FACTOR = 1.0 / (D * math::fast::logb_e * math::fast::logb_e);
+	template<usize D>
+	constexpr f64 OUTPUT_FACTOR = math::constexpr_inv_sqrt(RMS_FACTOR<D> / SCORE_RMS_FACTOR<D>);
+
 	template<usize THREADS, bool MAXIMUM>
 	X17_DEVICE f32 reduce_token(f32 x) {
 		auto combine = [](f32 a, f32 b) { return MAXIMUM ? fmaxf(a, b) : a+b; };
@@ -54,24 +61,8 @@ namespace attnres {
 		if (t >= tokens) return;
 		usize lane = threadIdx.x % THREADS;
 
-		f32 q[VECTORS][16];
-		f32 acc[VECTORS][16] = {};
-		X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-			usize index = lane + j * THREADS;
-			X17_UNROLL for (usize i = 0; i < 16; i += 4) {
-				load_gmem_4x32b(query + 16*index + i, q[j][i], q[j][i+1], q[j][i+2], q[j][i+3]);
-			}
-		}
-
-		constexpr f32 RMS_FACTOR = 1.0f / D;
-		constexpr f32 SCORE_RMS_FACTOR = f32(1.0 / (D*math::fast::logb_e*math::fast::logb_e));
-		size_t slot = size_t(depth - 1) * tokens + t;
-		f32 m = REPLAY ? saved_m[slot] : -INFINITY;
-		auto attend = [&](usize h, auto newest) {
-			size_t row = size_t(h) * tokens + t;
-			f32 inv_rms;
-			if constexpr (!decltype(newest)::value) inv_rms = rrms[row];
-			f32 y[VECTORS][16];
+		using Row = f32[VECTORS][16];
+		auto load = [&](size_t row, Row &y) {
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
 				Codes codes;
 				codes.packed = reinterpret_cast<const int4 *>(history + row * D)[lane + j * THREADS];
@@ -79,66 +70,104 @@ namespace attnres {
 					y[j][i] = b8::e4m3_to_f32(codes.fp8[i]);
 				}
 			}
-
-			f32 sums[4] = {};
+		};
+		auto squared_norm = [&](const Row &y) {
+			f32 sq = 0;
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					sums[i%4] += q[j][i] * y[j][i];
-				}
+				X17_UNROLL for (usize i = 0; i < 16; ++i) sq += y[j][i] * y[j][i];
 			}
-			f32 dot = (sums[0]+sums[1]) + (sums[2]+sums[3]);
-
-			if constexpr (decltype(newest)::value) {
-				// Cache the multiplier for base-b scores computed from decoded values.
-				f32 sq = 0;
-				X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-					X17_UNROLL for (usize i = 0; i < 16; ++i) sq += y[j][i] * y[j][i];
-				}
-				inv_rms = math::fast::rsqrt(
-					math::fma(sum_token<THREADS>(sq), SCORE_RMS_FACTOR, eps)
-				);
-				if (lane == 0) rrms[row] = inv_rms;
-			}
-			f32 score = sum_token<THREADS>(dot) * inv_rms;
-			f32 a = 1.0f, b;
-			if constexpr (REPLAY) {
-				b = math::fast::expb(score - m);
-			} else {
-				f32 next = fmaxf(m, score);
-				a = math::fast::expb(m - next);
-				b = math::fast::expb(score - next);
-				m = next;
-			}
+			return sum_token<THREADS>(sq);
+		};
+		auto store = [&](const Row &y, f32 scale) {
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
+				Codes out;
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					acc[j][i] = a*acc[j][i] + b*y[j][i];
+					out.bytes[i] = b8::f32_to_fixedi8(y[j][i] * (scale * b8::FIXED_I8_SCALE));
 				}
+				reinterpret_cast<int4 *>(output + size_t(t) * D)[lane + j * THREADS] = out.packed;
 			}
 		};
 
-		// Replay reads the complete cache, including the newest history entry.
-		const usize cached = REPLAY ? depth : depth - 1;
-		for (usize h = 0; h < cached; ++h) attend(h, std::false_type{});
-		f32 scale = 1.0f;
-		if constexpr (!REPLAY) {
-			attend(depth - 1, std::true_type{});
+		Row acc = {};
+		f32 scale = 1.0f; // Multi-source replay already folds the scale into its weights.
 
-			// Normalize the weighted sum directly. Epsilon guards a zero sum.
-			f32 sq = 0;
+		if (depth == 1) {
+			// The normalized embedding is also the first key. Undo the
+			// base-2 score factor for the output, including during replay.
+			load(t, acc);
+			f32 r;
+			if constexpr (REPLAY) {
+				r = rrms[t];
+			} else {
+				r = math::fast::rsqrt(math::fma(squared_norm(acc), f32(SCORE_RMS_FACTOR<D>), eps));
+				if (lane == 0) rrms[t] = r;
+			}
+			scale = r * f32(OUTPUT_FACTOR<D>);
+		} else {
+			// We need real attention
+
+			Row q = {};
 			X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-				X17_UNROLL for (usize i = 0; i < 16; ++i) sq += acc[j][i] * acc[j][i];
+				usize index = lane + j * THREADS;
+				X17_UNROLL for (usize i = 0; i < 16; i += 4) {
+					load_gmem_4x32b(query + 16*index + i, q[j][i], q[j][i+1], q[j][i+2], q[j][i+3]);
+				}
 			}
-			scale = math::fast::rsqrt(math::fma(sum_token<THREADS>(sq), RMS_FACTOR, eps));
-			// expb(score - saved_m) = expb(score - m) * scale.
-			if (lane == 0) saved_m[slot] = m - math::fast::logb(scale);
-		}
-		X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
-			Codes out;
-			X17_UNROLL for (usize i = 0; i < 16; ++i) {
-				out.bytes[i] = b8::f32_to_fixedi8(acc[j][i] * (scale * b8::FIXED_I8_SCALE));
+
+			size_t slot = size_t(depth - 2) * tokens + t;
+			f32 m = REPLAY ? saved_m[slot] : -INFINITY;
+			auto attend = [&](usize h, auto newest) {
+				size_t row = size_t(h) * tokens + t;
+				f32 inv_rms;
+				if constexpr (!decltype(newest)::value) inv_rms = rrms[row];
+				Row y;
+				load(row, y);
+
+				f32 sums[4] = {};
+				X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
+					X17_UNROLL for (usize i = 0; i < 16; ++i) {
+						sums[i%4] += q[j][i] * y[j][i];
+					}
+				}
+				f32 dot = (sums[0]+sums[1]) + (sums[2]+sums[3]);
+
+				if constexpr (decltype(newest)::value) {
+					// Cache the multiplier for base-b scores computed from decoded values.
+					inv_rms = math::fast::rsqrt(
+						math::fma(squared_norm(y), f32(SCORE_RMS_FACTOR<D>), eps)
+					);
+					if (lane == 0) rrms[row] = inv_rms;
+				}
+				f32 score = sum_token<THREADS>(dot) * inv_rms;
+				f32 a = 1.0f, b;
+				if constexpr (REPLAY) {
+					b = math::fast::expb(score - m);
+				} else {
+					f32 next = fmaxf(m, score);
+					a = math::fast::expb(m - next);
+					b = math::fast::expb(score - next);
+					m = next;
+				}
+				X17_UNROLL for (usize j = 0; j < VECTORS; ++j) {
+					X17_UNROLL for (usize i = 0; i < 16; ++i) {
+						acc[j][i] = a*acc[j][i] + b*y[j][i];
+					}
+				}
+			};
+
+			// Replay reads the complete cache, including the newest history entry.
+			const usize cached = REPLAY ? depth : depth - 1;
+			for (usize h = 0; h < cached; ++h) attend(h, std::false_type{});
+			if constexpr (!REPLAY) {
+				attend(depth - 1, std::true_type{});
+
+				// Normalize the weighted sum directly. Epsilon guards a zero sum.
+				scale = math::fast::rsqrt(math::fma(squared_norm(acc), f32(RMS_FACTOR<D>), eps));
+				// expb(score - saved_m) = expb(score - m) * scale.
+				if (lane == 0) saved_m[slot] = m - math::fast::logb(scale);
 			}
-			reinterpret_cast<int4 *>(output + size_t(t) * D)[lane + j * THREADS] = out.packed;
 		}
+		store(acc, scale);
 	}
 
 	// Variant A. Launch one 128-thread block per token. The FP32 query [D]

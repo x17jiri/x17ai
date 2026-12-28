@@ -77,47 +77,50 @@ namespace attnres {
 		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
 	) {
 		using Row = Channels<D>;
-		constexpr f32 INV_LOG2_E = f32(1.0 / math::fast::logb_e);
 		Row dq = {};
+		// Receiver zero has no query. Receiver i > 0 uses query row i - 1.
 		Row q;
-		q.load_query(queries + size_t(i)*D);
+		if (i != 0) q.load_query(queries + size_t(i-1)*D);
 		for (usize t = blockIdx.x; t < tokens; t += gridDim.x) {
 			const size_t slot = size_t(i)*tokens + t;
-			const f32 m = saved_m[slot];
-			// Replay X in FP32 before rounding. The output RMS multiplier
-			// is already folded into exp2(score - m).
+			const f32 r = rrms[slot];
+			const f32 key_scale = r * f32(OUTPUT_FACTOR<D>);
+			// Only receivers with a query have a folded offset.
+			const f32 m = i == 0 ? 0.0f : saved_m[slot - tokens];
 			Row x = {};
-			for (usize h = 0; h <= i; ++h) {
-				size_t row = size_t(h)*tokens + t;
-				Row y;
-				y.load(history + row*D);
-				f32 w = math::fast::expb(q.dot(y)*rrms[row] - m);
-				x.add(w, y);
+			Row y;
+			if (i == 0) {
+				y.load(history + slot*D);
+				x.add(key_scale, y);
+			} else {
+				for (usize h = 0; h <= i; ++h) {
+					size_t row = size_t(h)*tokens + t;
+					y.load(history + row*D);
+					f32 w = math::fast::expb(q.dot(y)*rrms[row] - m);
+					x.add(w, y);
+				}
 			}
 			Row g;
 			g.load(grad + size_t(t)*D);
-			g.add(-g.dot(x)/D, x);
+			g.add(-g.dot(x) * f32(RMS_FACTOR<D>), x);
 
-			// dQ_i sums the contributions of all visible normalized keys.
-			// A single source has no dependence on its query.
+			// Sum the contributions of all visible normalized keys to dQ.
 			if (i != 0) {
 				for (usize h = 0; h <= i; ++h) {
 					size_t row = size_t(h)*tokens + t;
-					Row y;
 					y.load(history + row*D);
-					f32 r = rrms[row];
-					f32 w = math::fast::expb(q.dot(y)*r - m);
+					f32 inv_rms = rrms[row];
+					f32 w = math::fast::expb(q.dot(y)*inv_rms - m);
 					f32 ds = w * g.dot(y);
-					dq.add(ds * r * INV_LOG2_E, y);
+					dq.add(ds * inv_rms * f32(OUTPUT_FACTOR<D>), y);
 				}
 			}
 
-			// Gather dY_i along the other axis of the causal triangle.
-			// Use the current G in registers and read later Gs from history.
-			Row y, dy = {}, dk = {};
-			y.load(history + slot*D);
-			const f32 r = rrms[slot];
-			for (usize j = i; j < count; ++j) {
+			// The last row loaded above is Y_i. The embedding gets a direct
+			// RMSNorm gradient plus the key and value gradients of later receivers.
+			Row dy = {}, dk = {};
+			if (i == 0) dy.add(key_scale, g);
+			for (usize j = i == 0 ? 1 : i; j < count; ++j) {
 				size_t row = size_t(j)*tokens + t;
 				Row receiver_q, receiver_g;
 				f32 grad_scale = 1.0f;
@@ -125,21 +128,21 @@ namespace attnres {
 					receiver_q = q;
 					receiver_g = g;
 				} else {
-					receiver_q.load_query(queries + size_t(j)*D);
+					receiver_q.load_query(queries + size_t(j-1)*D);
 					receiver_g.load(reinterpret_cast<const i8 *>(history + row*D));
 					grad_scale = rrms[row];
 				}
-				f32 w = grad_scale * math::fast::expb(receiver_q.dot(y)*r - saved_m[row]);
+				f32 w = grad_scale * math::fast::expb(receiver_q.dot(y)*r - saved_m[row - tokens]);
 				dy.add(w, receiver_g);
-				if (j != 0) dk.add(w * receiver_g.dot(y), receiver_q);
+				dk.add(w * receiver_g.dot(y), receiver_q);
 			}
 			// Differentiate the source key RMSNorm once, after summing dK.
-			const f32 key_scale = r * INV_LOG2_E;
-			dk.add(-dk.dot(y) * (key_scale*key_scale/D), y);
+			dk.add(-dk.dot(y) * (key_scale * key_scale * f32(RMS_FACTOR<D>)), y);
 			dy.add(key_scale, dk);
 			g.store_projected(reinterpret_cast<i8 *>(history + slot*D), rrms + slot);
 			dy.store(grad + size_t(t)*D);
 		}
+		if (i == 0) return;
 		X17_UNROLL for (usize k = 0; k < Row::N; ++k) {
 			partials[size_t(blockIdx.x)*D + 16*threadIdx.x + (k/16)*16*BLOCK + k%16] = dq.v[k];
 		}

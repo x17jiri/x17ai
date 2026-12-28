@@ -15,8 +15,8 @@ def create_inputs(path, count, tokens):
 	# Exercise different key RMS values, including some well below one.
 	scale = torch.linspace(0.35, 1.8, count).view(count, 1, 1)
 	y = e4m3_ftz(torch.randn(shape) * scale).to(F8_DTYPE)
-	q = torch.randn(count, MODEL_DIM) / MODEL_DIM**0.5
-	q[1::3] = 0  # Uniform weights, as at initialization.
+	q = torch.randn(count - 1, MODEL_DIM) / MODEL_DIM**0.5
+	q[::3] = 0  # Uniform weights, as at initialization.
 	dx = torch.randn(shape)
 	dx[-1, 0].zero_()
 	dx = e4m3_ftz(dx).to(F8_DTYPE)
@@ -34,8 +34,9 @@ def verify(path):
 	# Differentiate ordinary softmax + RMSNorm in PyTorch independently of
 	# the kernel's folded base-2 offsets and reverse traversal.
 	keys = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + L2_NORM_EPS)
-	x = []
-	for i, query in enumerate(q):
+	assert q.shape == (len(y) - 1, MODEL_DIM)
+	x = [keys[0]]  # The first receiver is just RMSNorm of the embedding.
+	for i, query in enumerate(q, start=1):
 		logits = (keys[:i+1] * query).sum(-1)
 		mix = (logits.softmax(0).unsqueeze(-1) * y[:i+1]).sum(0)
 		x.append(mix * torch.rsqrt(mix.square().mean(-1, keepdim=True) + L2_NORM_EPS))
@@ -49,8 +50,8 @@ def verify(path):
 			raise ValueError(f"{name} exceeds {tolerance}")
 
 	actual_q = read("dq")
-	assert torch.count_nonzero(actual_q[0]) == 0
-	compare("dQ", actual_q[1:], dq[1:], 2e-5)
+	assert actual_q.shape == dq.shape
+	compare("dQ", actual_q, dq, 2e-5)
 	compare("dY", read("dy").float(), dy, 0.06)
 	# History now holds the projected gradients in the original byte storage.
 	x = torch.stack(x).detach()

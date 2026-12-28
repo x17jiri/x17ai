@@ -58,11 +58,14 @@ the old lookup kernel's rounding rule, preserving the bytes in history.
 Fresh models round the original floating-point samples directly to E4M3.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
-FP32 tensor of shape `[65, 2048]`. For `layer_N`, row `2*N` feeds attention
-and row `2*N + 1` feeds the FFN. Row 64 feeds the vocabulary projection.
+FP32 tensor of shape `[64, 2048]`. The first attention layer just normalizes
+the embedding. For `layer_N`, row `2*N - 1` feeds attention when `N > 0`
+and row `2*N` feeds the FFN. Row 63 feeds the vocabulary projection.
+Run `python init_model.py --compact-queries` to drop the unused first
+row of a legacy query table. This preserves the order of the remaining rows.
 To extend an older stack with an embedding table, run
-`python3 init_model.py --add-vocab`. This appends one zero query, preserves
-all existing query rows and creates `model/vocab/`. A stack without that
+`python3 init_model.py --add-vocab`. This also handles legacy query tables,
+appends one zero query and creates `model/vocab/`. A stack without that
 directory still runs through the last FFN.
 
 Run `python init_model.py --add-gates` on an existing stack to add missing
@@ -250,11 +253,13 @@ FP32 query and one 128-thread block per token. Run its GPU test with
 `cargo test --lib attnres_history_prefix -- --ignored`. It checks sequential
 depths from empty caches, reverse-order replay, a zero mixture, and bounds.
 Pass `AttnResArgs` with distinct FP32 `rrms[capacity, tokens]` and
-`saved_m[layers, tokens]` tensors. Both forward and replay read row
-`depth - 1` of the query matrix or accept a single query vector.
-Call `launch(args, eps)` to populate row
-`depth - 1` of both caches. Call `replay(args)` with the original query and
-history prefix to reconstruct the normalized input.
+`saved_m[queries, tokens]` tensors. Each `launch(args, eps)` fills row
+`depth - 1` of `rrms`. At depth one, forward and replay normalize the
+embedding with `rrms[0] / log2(e)` and skip the query and `saved_m`.
+Later depths read row `depth - 2` of the query matrix or accept a single
+query vector. Forward saves the folded offset in `saved_m[depth - 2]`.
+Call `replay(args)` with the original query and history prefix to
+reconstruct the normalized input.
 
 ## Benchmark
 
@@ -281,14 +286,15 @@ The reported time is the median of 21 shuffled CUDA event timings after
 three warmups. Forward includes the depth scan, final RMSNorm and INT8
 store. It computes the newest history score multiplier and stores it in
 `rrms` with the base-2 conversion folded in. Older rows are precomputed.
-The [kernel](cuda/attnres_fwd_i8.cuh) also saves the folded offset.
-The Replay column times reconstruction using A's offset and cached RRMS.
+The [kernel](cuda/attnres_fwd_i8.cuh) also saves a folded offset at depths
+two and above. Replay uses A's cached RRMS and any saved offset.
 
 Before timing, the benchmark fills the newest RRMS row with NaNs and
 checks each forward variant's writes for every token against the initialization
 kernel. It checks sampled offsets and outputs against FP64, including a zero
 query at depth 7. A/D and A/Replay mismatch counts cover all tokens and
-allow one code of rounding difference.
+allow one code of rounding difference. At depth one, A and Replay must
+match exactly.
 
 # Attn i8
 

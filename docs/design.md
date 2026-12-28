@@ -131,7 +131,7 @@ before computing the next layer's input.
 ```text
 history[0] (FP8 E4M3) ← token lookup (u16 IDs) or direct E4M3 upload
   │
-  ├─ AttnRes(q_attn) → RMSNorm → X_attn (INT8)
+  ├─ AttnRes (skip mixing at depth one) → RMSNorm → X_attn (INT8)
   │    → Q, gate and KV projections → gated attention → output projection
   │    → append Y_attn (FP8 E4M3) to history
   │
@@ -140,7 +140,8 @@ history[0] (FP8 E4M3) ← token lookup (u16 IDs) or direct E4M3 upload
        → append Y_ffn (FP8 E4M3) to history
 ```
 
-For each token, score every earlier output and the embedding with the
+The first attention layer just normalizes the embedding. For each token
+at later depths, score every earlier output and the embedding with the
 receiving layer's learned query. Apply RMSNorm to the keys and use the
 original vectors as values. A second RMSNorm acts on the weighted sum
 before quantization. Initialize the queries to zero for uniform weights
@@ -148,16 +149,17 @@ as in [Section 5](https://arxiv.org/pdf/2603.15031#page=8). E4M3 history
 and INT8 layer inputs are project choices. Validate their scales across depth.
 
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
-Row `depth - 1` selects the receiving layer's query for forward and replay.
-The last row mixes the embedding and all 64 layer outputs for the
-[vocabulary head](../src/vocab.rs). This final mixture reuses the X
+Depth one has no query. Starting at depth two, forward and replay use
+row `depth - 2`. Row 0 feeds the first FFN. Row 63 mixes the embedding
+and all 64 layer outputs for the [vocabulary head](../src/vocab.rs).
+This final mixture reuses the X
 workspace and needs no additional history slot.
 
 ```text
 History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
     └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (FP8 E4M3)
-         ├─ optional AttnRes backward → final FFN dY (FP8), dQ[64] (FP32)
+         ├─ optional AttnRes backward → final FFN dY (FP8), dQ[63] (FP32)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -197,14 +199,18 @@ At depth `h`, each token reads cached values for entries 0 through
 values in FP32. The cached multiplier folds in the base-2 conversion,
 so each FP32 query uses `score = dot(query, Y) × rrms`, where
 `rrms = rsqrt(mean(Y²) / log2(e)² + eps)`. At depth one this
-initializes the embedding row without reading the cache. An output
+initializes the embedding row without reading the cache. Forward, replay
+and backward all use `rrms[0, token] / log2(e)` to normalize the embedding.
+Reusing this multiplier gives the embedding RMSNorm an effective epsilon of
+`eps × log2(e)²`. Depth one skips the query, softmax and folded offset. An output
 appended after the final AttnRes call has no cached multiplier until
 another call consumes it.
 
 ### Folded offset for replay
 
-Forward stores one FP32 offset per receiving layer and token in
-`saved_m[depth - 1, token]`. With base-2 scores, running maximum `m`
+Starting at depth two, forward stores one FP32 value per query and token in
+`saved_m[depth - 2, token]`. Row 0 belongs to the first FFN and row 63 to
+the vocabulary head in the 64-layer stack. With base-2 scores, running maximum `m`
 and decoded E4M3 history values `Y_i`, compute
 
 ```text
@@ -219,7 +225,7 @@ RMS normalization cancels the common softmax denominator. The kernel
 adds epsilon to guard against a zero sum. Only the final store applies
 the INT8 scale of eight.
 
-Replay reads all source RRMS values and the saved offset, skips the running
+At depths two and above, replay reads all source RRMS values and the saved offset, skips the running
 maximum and final RMS reduction, and rounds X to INT8. The different FP32
 operation order can change rounding near a quantization boundary.
 Backward can recover softmax probabilities by dividing the folded weights
@@ -230,12 +236,12 @@ by their sum when needed.
 Keep the embedding and layer outputs in E4M3 history, plus their per-token
 FP32 score multipliers. At 16,384 tokens and width 2,048, 64 layers plus the
 embedding take 2,080 MiB of codes and about 4 MiB of source statistics.
-The 65 queries use another 4 MiB for their folded offsets. Reuse
+The 64 rows of folded offsets use another 4 MiB. Reuse
 one workspace across layers for the normalized input and branch tensors.
 
 | Forward kernel | Initial pass | Recompute before backward |
 |---|---|---|
-| AttnRes | Cache newest history RRMS and save the folded offset | Replay X from both caches |
+| AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Replay X using the cached statistics |
 | Q and gate projections | Write Q and BF16 gate logits to scratch | Recompute both from X |
 | KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
 | Attention | Download A to pinned RAM and keep folded attention offsets on GPU | Restore A from RAM or recompute it |

@@ -76,13 +76,15 @@ namespace {
 			for (usize l = 0; l < h; ++l) y[i] += scores[l] * decode(rows[l*D+i]);
 			sq += y[i]*y[i];
 		}
-		double scale = 1.0 / sqrt(sq/D + EPS);
-		double offset = (m - log(scale)) * math::fast::logb_e;
-		f32 saved;
-		check(cudaMemcpy(&saved, saved_m, sizeof(saved), cudaMemcpyDeviceToHost));
-		if (!(std::abs(saved - offset) < 1e-5)) {
-			fprintf(stderr, "H=%u expected offset %.9g got %.9g\n", h, offset, saved);
-			std::exit(1);
+		double scale = 1.0 / sqrt(sq/D + (h == 1 ? EPS*math::fast::logb_e*math::fast::logb_e : EPS));
+		if (h > 1) {
+			double offset = (m - log(scale)) * math::fast::logb_e;
+			f32 saved;
+			check(cudaMemcpy(&saved, saved_m, sizeof(saved), cudaMemcpyDeviceToHost));
+			if (!(std::abs(saved - offset) < 1e-5)) {
+				fprintf(stderr, "H=%u expected offset %.9g got %.9g\n", h, offset, saved);
+				std::exit(1);
+			}
 		}
 		std::vector<i8> actual(D);
 		check(cudaMemcpy(actual.data(), output, D, cudaMemcpyDeviceToHost));
@@ -114,6 +116,7 @@ namespace {
 		usize threads;
 		const void *kernel;
 		i8 *output;
+		f32 *rrms;
 		f32 *saved_m;
 		f32 times[ROUNDS];
 	};
@@ -130,7 +133,8 @@ int main() {
 	};
 	auto &[block, warp, replay] = trials;
 	for (auto &t : trials) {
-		t.saved_m = &t == &replay ? block.saved_m : allocate<f32>(MAX_H*N);
+		t.rrms = &t == &replay ? block.rrms : allocate<f32>(MAX_H*N);
+		t.saved_m = &t == &replay ? block.saved_m : allocate<f32>((MAX_H-1)*N);
 		t.output = allocate<i8>(N*D);
 		cudaFuncAttributes attr;
 		check(cudaFuncGetAttributes(&attr, t.kernel));
@@ -140,9 +144,10 @@ int main() {
 			t.name, t.threads, attr.numRegs, attr.localSizeBytes, blocks*4);
 	}
 	auto history = allocate<b8::E4m3>(size_t(MAX_H)*N*D);
-	auto rrms = allocate<f32>(MAX_H*N);
-	init<<<(MAX_H*N+3)/4, BLOCK>>>(history, rrms);
+	init<<<(MAX_H*N+3)/4, BLOCK>>>(history, block.rrms);
 	check(cudaGetLastError());
+	// Replay must see A's embedding multiplier even if D runs between the two.
+	check(cudaMemcpy(warp.rrms, block.rrms, MAX_H*N*sizeof(f32), cudaMemcpyDeviceToDevice));
 
 	std::mt19937 gen(123);
 	std::normal_distribution<f32> dist(0, 1/sqrtf(D));
@@ -151,7 +156,9 @@ int main() {
 	auto run = [&](Trial &t, usize h) {
 		usize tokens = N;
 		f32 eps = EPS;
-		void *args[] = {&dq, &history, &rrms, &t.saved_m, &tokens, &h, &eps, &t.output};
+		auto query = h == 1 ? nullptr : dq;
+		auto offsets = h == 1 ? nullptr : t.saved_m;
+		void *args[] = {&query, &history, &t.rrms, &offsets, &tokens, &h, &eps, &t.output};
 		check(cudaLaunchKernel(t.kernel, (N*t.threads+BLOCK-1)/BLOCK, BLOCK, args));
 	};
 
@@ -162,13 +169,13 @@ int main() {
 		for (usize h : depths) {
 			if (zero && h != 7) continue;
 			// Each trial must produce the newest RRMS without a valid cache entry.
-			auto last = rrms + (h-1)*N;
 			std::vector<f32> expected(N), actual(N);
-			check(cudaMemcpy(expected.data(), last, N*sizeof(f32), cudaMemcpyDeviceToHost));
+			check(cudaMemcpy(expected.data(), block.rrms + (h-1)*N, N*sizeof(f32), cudaMemcpyDeviceToHost));
 			for (auto &t : trials) {
+				auto last = t.rrms + (h-1)*N;
 				if (&t != &replay) {
 					check(cudaMemset(last, 0xff, N*sizeof(f32)));
-					check(cudaMemset(t.saved_m + (h-1)*N, 0xff, N*sizeof(f32)));
+					if (h > 1) check(cudaMemset(t.saved_m + (h-2)*N, 0xff, N*sizeof(f32)));
 				}
 				run(t,h);
 				check(cudaMemcpy(actual.data(), last, N*sizeof(f32), cudaMemcpyDeviceToHost));
@@ -185,7 +192,8 @@ int main() {
 				std::vector<b8::E4m3> rows(size_t(h)*D);
 				check(cudaMemcpy2D(rows.data(), D, history + token*D, N*D, D, h, cudaMemcpyDeviceToHost));
 				for (auto &t : trials) {
-					verify(rows, h, q.data(), t.output + token*D, t.saved_m + (h-1)*N + token);
+					auto offset = h == 1 ? nullptr : t.saved_m + (h-2)*N + token;
+					verify(rows, h, q.data(), t.output + token*D, offset);
 				}
 			}
 		}
@@ -228,6 +236,10 @@ int main() {
 			ar += a[i] != r[i];
 			ad += a[i] != d[i];
 		}
+		if (h == 1 && ar != 0) {
+			fprintf(stderr, "Depth-one replay changed %u codes\n", ar);
+			return 1;
+		}
 		printf("  %14u  %8u\n", ad, ar);
 		fflush(stdout);
 	}
@@ -235,9 +247,11 @@ int main() {
 	check(cudaEventDestroy(stop));
 	for (auto &t : trials) {
 		check(cudaFree(t.output));
-		if (&t != &replay) check(cudaFree(t.saved_m));
+		if (&t != &replay) {
+			check(cudaFree(t.saved_m));
+			check(cudaFree(t.rrms));
+		}
 	}
 	check(cudaFree(history));
-	check(cudaFree(rrms));
 	check(cudaFree(dq));
 }

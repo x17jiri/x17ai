@@ -86,7 +86,8 @@ impl Model {
 			&dir.join("attnres"),
 			"attnres_q",
 			device,
-			[config.layers + usize::from(dir.join("vocab").is_dir()), dim],
+			// The first attention input only needs RMSNorm. The vocabulary adds one query.
+			[config.layers - 1 + usize::from(dir.join("vocab").is_dir()), dim],
 			DType::F32,
 		)?;
 		let mut pairs = Vec::new();
@@ -287,7 +288,7 @@ impl ForwardState {
 		}
 		let backward = if input.head().is_some_and(VocabHead::training) {
 			Some(AttnResBackward {
-				dq: new_matrix(count, dim, DType::F32)?,
+				dq: new_matrix(count - 1, dim, DType::F32)?,
 				partials: new_matrix(tokens.min(QUERY_BLOCKS), dim, DType::F32)?,
 			})
 		} else {
@@ -299,7 +300,7 @@ impl ForwardState {
 			history_slots,
 			cache,
 			rrms: new_matrix(count, tokens, DType::F32)?,
-			saved_m: new_matrix(count, tokens, DType::F32)?,
+			saved_m: new_matrix(count - 1, tokens, DType::F32)?,
 			x: new_matrix(tokens, dim, DType::Int8)?,
 			attn_scratch: AttnScratch {
 				q: new_matrix(tokens, heads * HEAD_DIM, DType::Int8)?,
@@ -521,7 +522,7 @@ fn stack_forward() -> Result<()> {
 	let last_x = state.x.to_cpu()?;
 	let recomputed = y.to_cpu()?;
 	device.synchronize()?;
-	// SAFETY: saved_m contains one FP32 offset for each layer and token.
+	// SAFETY: saved_m contains one FP32 offset per query and token.
 	let offsets = unsafe {
 		std::slice::from_raw_parts(offsets.device_ptr().as_ptr::<f32>(), offsets.elems())
 	};
@@ -553,7 +554,9 @@ fn stack_forward() -> Result<()> {
 			*acc += decode_e4m3(v);
 		}
 		let rms = (sum.iter().map(|v| v * v).sum::<f64>() / dim as f64).sqrt();
-		assert!((f64::from(offsets[i * tokens]) - rms.log2()).abs() < 1e-5, "query {i}");
+		if i > 0 {
+			assert!((f64::from(offsets[(i - 1) * tokens]) - rms.log2()).abs() < 1e-5, "receiver {i}");
+		}
 		if i + 1 == model.config.layers {
 			for (&acc, &code) in sum.iter().zip(codes(&last_x)) {
 				assert!((acc * FIXED_I8_SCALE / rms - f64::from(code)).abs() <= 0.501);
@@ -693,7 +696,7 @@ fn vocab_fixture() -> Result<()> {
 	drop(exec);
 
 	// Only the final query gradient is available until the FFN produces dX.
-	let dq = state.backward.as_ref().unwrap().dq.select(model.config.layers)?.to_cpu()?;
+	let dq = state.backward.as_ref().unwrap().dq.select(model.config.layers - 1)?.to_cpu()?;
 	let dy = head.grad.select(0)?.to_cpu()?;
 	device.synchronize()?;
 	// SAFETY: Both tensors are synchronized contiguous CPU rows.

@@ -117,30 +117,34 @@ when choosing the end of the learning rate schedule.
 The [CUDA kernel](../cuda/attnres_bwd_f8.cuh) processes one depth per
 call. The [stack graph](../src/stack.rs) runs the last step with `--lion`.
 The vocabulary head supplies FP8 `dX[64]`, and the step produces FP8
-`dY[64]` for the final FFN and FP32 `dQ[64]` for the vocabulary query.
+`dY[64]` for the final FFN and FP32 `dQ[63]` for the vocabulary query.
 Going further requires the FFN input gradient. The isolated test supplies
 independent upstream gradients at every depth.
 
-Number sources from the embedding at 0 to the final FFN at 64. Query
-`j` mixes sources `0..j` inclusive. For one token, let `Y_i` be the
+Number sources from the embedding at 0 to the final FFN at 64. Receiver
+`j > 0` uses query row `j - 1` to mix sources `0..j` inclusive.
+Receiver 0 uses only the embedding. For one token, let `Y_i` be the
 decoded E4M3 source, `r_i = rrms_i / log2(e)` and `K_i = r_i × Y_i`.
 Using the [folded offset](design.md#folded-offset-for-replay), compute
 
 ```text
-w_ji = exp2(dot(Q_j, K_i) × log2(e) - saved_m_j)
+w_00 = r_0
+w_ji = exp2(dot(Q[j-1], K_i) × log2(e) - saved_m[j-1])  for j > 0
 X_j  = sum(i <= j, w_ji × Y_i)
 G_j  = dX_j - X_j × mean(dX_j × X_j)
-dS_ji = w_ji × dot(G_j, Y_i)
-dQ_j = sum(tokens, i <= j, dS_ji × K_i)
-dK_i = sum(j >= i, dS_ji × Q_j)
+dS_ji = w_ji × dot(G_j, Y_i)                             for j > 0
+dQ[j-1] = sum(tokens, i <= j, dS_ji × K_i)              for j > 0
+dK_i = sum(j >= max(1,i), dS_ji × Q[j-1])
 dY_i = sum(j >= i, w_ji × G_j) + r_i × (dK_i - K_i × mean(dK_i × K_i))
 ```
 
 Means are over channels. The kernel reconstructs X in FP32 before
 rounding and treats quantization as straight-through. The folded weights
 already carry the output RMS multiplier. As in attention, ignore the tiny
-dependence of epsilon on the maximum shift. The single-source query has
-zero gradient. Keep all queries unchanged until the sweep finishes.
+dependence of epsilon on the maximum shift. At depth one, the embedding
+receives the direct RMSNorm gradient `w_00 × G_0` plus key and value
+contributions from all later receivers. Skip the query reduction at this
+depth. Keep all queries unchanged until the sweep finishes.
 
 At step `i`, one block owns all channels of a token. It reads the live
 prefix twice, first to reconstruct X and then to compute the query
@@ -155,7 +159,7 @@ correction with the same storage.
 
 At width 2,048, up to 512 blocks accumulate FP32 partial query gradients
 in 4 MiB of reusable scratch. A second kernel sums them in a fixed order
-into the 65 × 2,048 FP32 query gradient table (520 KiB). No additional
+into the 64 × 2,048 FP32 query gradient table (512 KiB). No additional
 history allocation is needed.
 
 ## Remaining work for Full AttnRes

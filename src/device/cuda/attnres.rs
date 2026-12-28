@@ -24,26 +24,27 @@ pub const QUERY_BLOCKS: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct AttnResBackwardArgs<'a> {
-	/// Complete FP32 query table. Keep it unchanged throughout the reverse sweep.
+	/// FP32 [count - 1, D]. Keep it unchanged throughout the reverse sweep.
 	pub query: &'a Tensor,
 	/// E4M3 sources 0..depth, followed by scaled INT8 projected gradients.
 	pub history: &'a Tensor,
 	/// Each retired source multiplier becomes the scale of its projected gradient.
 	pub rrms: &'a Tensor,
+	/// FP32 [count - 1, tokens], one folded offset per query and token.
 	pub saved_m: &'a Tensor,
 	pub depth: usize,
 	/// FP8 [tokens, D], overwritten with the gathered dY.
 	pub grad: &'a Tensor,
 	/// FP32 [min(tokens, QUERY_BLOCKS), D], shared across depths.
 	pub partials: &'a Tensor,
-	/// FP32 [count, D]. Only row depth - 1 is written.
+	/// FP32 [count - 1, D]. Depth one skips dQ, later depths write row depth - 2.
 	pub dq: &'a Tensor,
 }
 
 // Existing forward-only callers can keep their original import.
 pub use AttnResKernel as AttnResForwardKernel;
 
-/// Full AttnRes with one FP32 query per receiver.
+/// Full AttnRes with one FP32 query per receiver after the first.
 pub struct AttnResKernel {
 	device: Rc<CudaDevice>,
 	kernel: CudaKernel,
@@ -55,13 +56,13 @@ pub struct AttnResKernel {
 
 #[derive(Clone, Copy)]
 pub struct AttnResArgs<'a> {
-	/// FP32 queries [layers, D] indexed by depth - 1, or a single query vector.
+	/// FP32 queries indexed by depth - 2, or a single vector. Unused at depth one.
 	pub query: &'a Tensor,
 	/// E4M3 history [capacity, tokens, D].
 	pub history: &'a Tensor,
 	/// Per-source FP32 score multiplier [capacity, tokens], including the base-2 conversion.
 	pub rrms: &'a Tensor,
-	/// Per-receiver FP32 log offsets [layers, tokens], indexed by depth - 1.
+	/// FP32 [queries, tokens], indexed by depth - 2. Unused at depth one.
 	pub saved_m: &'a Tensor,
 	pub depth: usize,
 	/// INT8 ×8 layer input [tokens, D].
@@ -113,7 +114,7 @@ impl AttnResKernel {
 
 	/// Run from depth = count down to 1. Wait for all other readers of the
 	/// newest source before this step replaces it with the projected dX.
-	/// The returned node covers both dY and the reduction into dQ.
+	/// The returned node covers dY and, after depth one, the reduction into dQ.
 	pub fn add_backward<'a>(
 		&'a self, graph: &mut CudaGraph<'a>, args: AttnResBackwardArgs<'a>, deps: &[Node],
 	) -> Result<Node, ErrPack<TensorOpError>> {
@@ -133,11 +134,11 @@ impl AttnResKernel {
 		tensor_check::tensor_dtype_and_device(OP, "history", history, &self.device, DType::E4m3)?;
 		let blocks = tokens.min(QUERY_BLOCKS);
 		for (name, tensor, rows, cols, dtype) in [
-			("query", query, count, dim, DType::F32),
-			("saved_m", saved_m, count, tokens, DType::F32),
+			("query", query, count - 1, dim, DType::F32),
+			("saved_m", saved_m, count - 1, tokens, DType::F32),
 			("grad", grad, tokens, dim, DType::E4m3),
 			("partials", partials, blocks, dim, DType::F32),
-			("dq", dq, count, dim, DType::F32),
+			("dq", dq, count - 1, dim, DType::F32),
 		] {
 			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
 		}
@@ -158,9 +159,8 @@ impl AttnResKernel {
 		let mut i = dim32(depth - 1)?;
 		let mut rows = dim32(blocks)?;
 		// SAFETY: Types and dimensions match templates/attnres/kernel.cu.
-		// i selects an in-bounds dQ row and each block produces one partial.
+		// Only receivers with a query produce partials and select a dQ row.
 		unsafe {
-			let mut out = dq.device_ptr().as_ptr::<f32>().add((depth - 1)*dim);
 			let ready = (&mut *graph, deps).launch(
 				&self.device, &self.backward_kernel, [blocks, 1, 1], [THREADS, 1, 1], 0,
 				&mut [
@@ -169,6 +169,10 @@ impl AttnResKernel {
 					(&raw mut i).cast(), (&raw mut g).cast(), (&raw mut p).cast(),
 				],
 			)?;
+			if depth == 1 {
+				return Ok(ready);
+			}
+			let mut out = dq.device_ptr().as_ptr::<f32>().add((depth - 2)*dim);
 			(graph, &[ready][..]).launch(
 				&self.device, &self.reduce_kernel, [dim / (THREADS / 32), 1, 1], [THREADS, 1, 1], 0,
 				&mut [(&raw mut p).cast(), (&raw mut rows).cast(), (&raw mut out).cast()],
@@ -179,14 +183,14 @@ impl AttnResKernel {
 	/// Read the first `depth` entries of E4M3 history [capacity, tokens, D].
 	/// The FP32 cache [capacity, tokens] must contain the score multipliers
 	/// for the earlier entries, computed with the same epsilon. This call
-	/// fills row `depth - 1` of both caches and writes INT8 ×8 output [tokens, D].
-	/// At depth one the cache needs no initialization.
+	/// fills rrms row `depth - 1` and writes INT8 ×8 output [tokens, D].
+	/// Depths above one also fill saved_m row `depth - 2`.
 	pub fn launch(&self, args: AttnResArgs<'_>, eps: f32) -> Result<(), ErrPack<TensorOpError>> {
 		self.submit((args, eps), Direct)
 	}
 
-	/// Reconstruct X with the original query, history and both caches from
-	/// `launch`. The folded offset already includes the RMSNorm epsilon.
+	/// Reconstruct X with the original history and cached multipliers.
+	/// Depth one needs only the embedding and its rrms.
 	pub fn replay(&self, args: AttnResArgs<'_>) -> Result<(), ErrPack<TensorOpError>> {
 		self.run(args, None, Direct)
 	}
@@ -198,9 +202,6 @@ impl AttnResKernel {
 		const OP: &str = "Full AttnRes";
 		let [capacity, tokens] = tensor_check::matrix_shape(
 			OP, "rrms", rrms, [None, None], &self.device, DType::F32,
-		)?;
-		let [layers, _] = tensor_check::matrix_shape(
-			OP, "saved_m", saved_m, [None, Some(tokens)], &self.device, DType::F32,
 		)?;
 		if rrms.device_ptr() == saved_m.device_ptr() {
 			return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires distinct rrms and saved_m caches")));
@@ -214,28 +215,36 @@ impl AttnResKernel {
 		tensor_check::matrix_shape(
 			OP, "output", output, [Some(tokens), Some(self.model_dim)], &self.device, DType::Int8,
 		)?;
-		if !(1..=capacity.min(layers)).contains(&depth) || tokens > i32::MAX as usize {
+		if !(1..=capacity).contains(&depth) || tokens > i32::MAX as usize {
 			return Err(ErrPack::new(TensorOpError::Other, format!(
-				"{OP} invalid depth {depth}, capacity {capacity}, layers {layers} or tokens {tokens}",
+				"{OP} invalid depth {depth}, capacity {capacity} or tokens {tokens}",
 			)));
 		}
-		let query_row = match query.shape() {
-			&[rows, cols] if cols == self.model_dim => {
+		let mut q = std::ptr::null_mut::<f32>();
+		if depth > 1 {
+			let [offset_rows, _] = tensor_check::matrix_shape(
+				OP, "saved_m", saved_m, [None, Some(tokens)], &self.device, DType::F32,
+			)?;
+			if depth - 2 >= offset_rows {
+				return Err(ErrPack::new(TensorOpError::Other, format!(
+					"{OP} saved_m has {offset_rows} rows for depth {depth}",
+				)));
+			}
+			let row = if let &[rows, cols] = query.shape() && cols == self.model_dim {
 				tensor_check::tensor_dtype_and_device(OP, "query", query, &self.device, DType::F32)?;
-				if depth > rows {
+				if depth - 2 >= rows {
 					return Err(ErrPack::new(TensorOpError::Other, format!(
 						"{OP} query has {rows} rows for depth {depth}",
 					)));
 				}
-				depth - 1
-			},
-			_ => {
+				depth - 2
+			} else {
 				tensor_check::vector_shape(OP, "query", query, self.model_dim, &self.device, DType::F32)?;
 				0
-			},
-		};
-		// SAFETY: The selected FP32 row is in bounds on this CUDA device.
-		let mut q = unsafe { query.device_ptr().as_ptr::<f32>() }.wrapping_add(query_row * self.model_dim);
+			};
+			// SAFETY: The selected FP32 row is in bounds on this CUDA device.
+			q = unsafe { query.device_ptr().as_ptr::<f32>().add(row * self.model_dim) };
+		}
 		let mut depth = u32::try_from(depth).map_err(|_| {
 			ErrPack::new(TensorOpError::Other, format!("{OP} depth exceeds u32"))
 		})?;
@@ -281,8 +290,8 @@ mod tests {
 			let tokens = history.size(1);
 			let alloc = |shape: &[usize]| Tensor::new_empty(shape, DType::F32, device.clone());
 			let rrms = alloc(&[count, tokens])?;
-			let saved_m = alloc(&[count, tokens])?;
-			let dq = alloc(&[count, D])?;
+			let saved_m = alloc(&[count - 1, tokens])?;
+			let dq = alloc(&[count - 1, D])?;
 			let partials = alloc(&[tokens.min(QUERY_BLOCKS), D])?;
 			let output = Tensor::new_empty(&[tokens, D], DType::Int8, device.clone())?;
 			let grads = (0..count).map(|i| grad.select(i)).collect::<Result<Vec<_>, _>>()?;
@@ -332,10 +341,10 @@ mod tests {
 		let rrms = Tensor::new(&TensorLiteral2D::new(&[[f32::NAN; 2]; 3]), device.clone())?;
 		let mut q = [0.0; D];
 		q[0] = std::f32::consts::LN_2; // Positive rows receive 4x the weight of negative rows.
-		let queries = Tensor::new(&TensorLiteral2D::new(&[[0.0; D], [0.0; D], q]), device.clone())?;
+		let queries = Tensor::new(&TensorLiteral2D::new(&[[0.0; D], q]), device.clone())?;
 		let learned = Tensor::new(&TensorLiteral1D::new(&q), device.clone())?;
 		const EPS: f32 = 1e-6;
-		let saved_m = Tensor::new(&TensorLiteral2D::new(&[[f32::NAN; 2]; 3]), device.clone())?;
+		let saved_m = Tensor::new(&TensorLiteral2D::new(&[[f32::NAN; 2]; 2]), device.clone())?;
 		let output = Tensor::new_empty(&[2, D], DType::Int8, device.clone())?;
 		let args = AttnResArgs {
 			query: &queries, history: &history, rrms: &rrms, saved_m: &saved_m, depth: 1, output: &output,
@@ -350,6 +359,12 @@ mod tests {
 			let out = Tensor::new_empty(&[2, D], DType::Int8, device.clone())?;
 			kernel.launch(AttnResArgs { output: &out, ..case }, EPS)?;
 			check_output(out.to_cpu()?, expected);
+			if case.depth == 1 {
+				let untouched = saved_m.select(0usize)?.to_cpu()?;
+				// SAFETY: the CPU copy owns both FP32 offsets of the first row.
+				let values = unsafe { std::slice::from_raw_parts(untouched.device_ptr().as_ptr::<f32>(), untouched.elems()) };
+				assert!(values.iter().all(|v| v.is_nan()), "depth one wrote an offset");
+			}
 		}
 		for (case, expected) in cases.into_iter().rev() {
 			let out = Tensor::new_empty(&[2, D], DType::Int8, device.clone())?;
@@ -364,8 +379,8 @@ mod tests {
 			}
 		}
 
-		let offsets = Tensor::new_empty(&[2, 2], DType::F32, device.clone())?;
-		let short = Tensor::new_empty(&[2, D], DType::F32, device.clone())?;
+		let offsets = Tensor::new_empty(&[1, 2], DType::F32, device.clone())?;
+		let short = Tensor::new_empty(&[1, D], DType::F32, device.clone())?;
 		assert!(kernel.replay(AttnResArgs { depth: 3, query: &short, ..args }).is_err());
 		assert!(kernel.replay(AttnResArgs { depth: 3, saved_m: &offsets, ..args }).is_err());
 		assert!(kernel.launch(AttnResArgs { saved_m: &rrms, ..args }, EPS).is_err());
@@ -378,6 +393,10 @@ mod tests {
 		let probe = Tensor::new(&TensorLiteral2D::new(&[
 			[2.0, 3.0], [f32::NAN; 2], [4.0, 5.0],
 		]), device.clone())?;
+		// Depth one must use rrms / log2(e), independent of later offsets.
+		let probe_out = Tensor::new_empty(&[2, D], DType::Int8, device.clone())?;
+		kernel.replay(AttnResArgs { rrms: &probe, output: &probe_out, ..args })?;
+		check_output(probe_out.to_cpu()?, [11, -17]);
 		kernel.launch(AttnResArgs {
 			query: &learned, rrms: &probe, saved_m: &offsets, depth: 2, ..args
 		}, EPS)?;
@@ -392,11 +411,11 @@ mod tests {
 		// Equal and opposite values at depth two give an exactly zero mixture.
 		// The epsilon term keeps the saved offset finite even in this case.
 		let saved = saved_m.to_cpu()?;
-		// SAFETY: This CPU copy contains three rows of two FP32 offsets.
+		// SAFETY: This CPU copy contains two rows of two FP32 offsets.
 		let offsets = unsafe { std::slice::from_raw_parts(saved.device_ptr().as_ptr::<f32>(), saved.elems()) };
 		assert!(offsets.iter().all(|x| x.is_finite()));
 		// With m = 0 and zero accumulator, the output scale is 1 / sqrt(eps).
-		assert!((offsets[3] - EPS.sqrt().log2()).abs() < 2e-6);
+		assert!((offsets[1] - EPS.sqrt().log2()).abs() < 2e-6);
 
 		let cache = rrms.to_cpu()?;
 		// SAFETY: The CPU copy owns the six contiguous FP32 cache elements.
