@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Check learned-head dQ and temperature gradients through the quantized forward."""
+
+import argparse
+import math
+from pathlib import Path
+
+import torch
+
+from block_utils import (
+	FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS, N_HEADS, N_INPUTS,
+	N_LEARNED_HEADS, Q_WIDTH, WINDOW_SIZE,
+)
+from verify_tensor import ffn_grad_scale, load_safetensor
+
+
+def reference(q, k, v, temperature, gate, grad, rows):
+	# Column zero is the sink. Real key j occupies column j+1.
+	cols = torch.arange(len(k), device=q.device)[None, :]
+	length = rows.clamp(max=WINDOW_SIZE or N_INPUTS)
+	mask = (cols > rows[:, None]) | ((cols > 0) & (cols <= (rows - length)[:, None]))
+	a = (length.float() + 4).log() / math.sqrt(HEAD_DIM)
+	score = ((q @ k.T) * (a[:, None] * temperature)).masked_fill(mask, -torch.inf)
+
+	# Reproduce the 16-key online scan. Treat maximum shifts as constants
+	# and use the straight-through derivative for the U8 rounding.
+	tiles = score[:, 1:].reshape(len(rows), -1, 16)
+	running = torch.maximum(tiles.detach().amax(2).cummax(1).values, score.detach()[:, :1])
+	final = running[:, -1:]
+	p = (tiles - running[:, :, None]).exp()
+	p = p + ((255*p).round()/255 - p).detach()
+	weights = torch.cat([
+		(score[:, :1] - final).exp(),
+		(p * (running - final).exp()[:, :, None]).flatten(1),
+	], dim=1)
+	u = weights @ v
+	out = u * torch.rsqrt(u.square().mean(1, keepdim=True) + L2_NORM_EPS) * gate[:, None]
+	return torch.autograd.grad(out, (q, temperature), grad)
+
+
+def check(name, actual, expected, tolerance):
+	error = ((actual - expected).norm() / expected.norm()).item()
+	print(f"Attention {name} relative error {error:.6g}")
+	if not error < tolerance:
+		raise ValueError(f"{name} exceeds {tolerance} relative error")
+
+
+def verify(full=False):
+	torch.set_default_dtype(torch.float32)
+	torch.set_num_threads(min(6, torch.get_num_threads()))
+	device = "cuda" if full and torch.cuda.is_available() else "cpu"
+	torch.backends.cuda.matmul.allow_tf32 = False
+	n, h, d = N_INPUTS, N_LEARNED_HEADS, HEAD_DIM
+
+	def load(name, source="rust"):
+		return load_safetensor(Path(f"tmp/block_{source}/{name}.safetensors")).to(device)
+
+	q = load("q_i8").view(n, h, d).float() / FIXED_I8_SCALE
+	kv = load("kv_i8")[:, :2*Q_WIDTH].reshape(n, h, 2, d)
+	k = torch.cat([load("sinks_k_i8", "torch")[None], kv[:, :, 0]]).float() / K_I8_SCALE
+	v = torch.cat([load("sinks_v_i8", "torch")[None, :h], kv[:, :, 1]]).float() / FIXED_I8_SCALE
+	temperature = load("attn_temperature_f32", "torch").flatten()[:h]
+	gate = load("attn_gate_bf16")[:, :h].float().sigmoid()
+	grad = load("attn_d_a_f8").view(n, N_HEADS, d)[:, :h].float()
+	grad *= ffn_grad_scale(n).to(device)[:, :, None]
+	dq = load("attn_d_q_f16")
+	dt = load("attn_d_temperature_f32").flatten()
+	if dq.shape != (n, Q_WIDTH) or dq.dtype != torch.float16 or dt.shape != (N_HEADS,) or dt.dtype != torch.float32:
+		raise ValueError("unexpected attention gradient shape or dtype")
+	if dq[0].count_nonzero() or dt[h:].count_nonzero():
+		raise ValueError("sink-only dQ and positional temperature gradients must be zero")
+	dq = dq.view(n, h, d).float()
+	# This identity checks the reduction over ALL receivers even in sampled
+	# mode. The kernel uses R before rounding dQ and never divides by theta.
+	check("temperature × dTemperature", temperature * dt[:h], (q * dq).sum((0, 2)), 0.02)
+
+	if full:
+		rows = torch.arange(n, device=device)
+	else:
+		generator = torch.Generator().manual_seed(420)
+		edges = torch.tensor([0, 1, 15, 16, 63, 64, n-1])
+		rows = torch.cat([edges, torch.randperm(n, generator=generator)[:256]]).unique()
+	expected = torch.empty((len(rows), h, d), device=device)
+	expected_dt = torch.zeros_like(temperature)
+	for head in range(h):
+		keys, values = k[:, head].contiguous(), v[:, head].contiguous()
+		for start in range(0, len(rows), 512):
+			idx = rows[start:start+512]
+			local_q, local_dt = reference(
+				q[idx, head].requires_grad_(), keys, values, temperature[head].requires_grad_(),
+				gate[idx, head], grad[idx, head], idx,
+			)
+			expected[start:start+len(idx), head] = local_q
+			expected_dt[head] += local_dt
+	check(f"dQ ({len(rows)} tokens, {h} heads)", dq[rows], expected, 0.002)
+	if full:
+		check("dTemperature", dt[:h], expected_dt, 0.04)
+
+
+if __name__ == "__main__":
+	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument("--full", action="store_true", help="differentiate every row using CUDA when available")
+	verify(parser.parse_args().full)

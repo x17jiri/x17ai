@@ -33,3 +33,41 @@ void kernel(
 		window_size
 	);
 }
+
+extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
+void replay(
+	usize seq_len,
+	FixedI8 *q,
+	FixedI8 *kv,
+	FixedI8 const *sink_k,
+	FixedI8 const *sink_v,
+	f32 const *attn_temperature,
+	bf16 const *gate_logits,
+	FixedI8 *out,
+	Kernel::Replay gradients,
+	usize window_size
+) {
+	Kernel().run<true>(seq_len, q, kv, sink_k, sink_v, attn_temperature,
+		gate_logits, out, nullptr, window_size, gradients);
+}
+
+extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
+void attn_dq(
+	usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
+	const f32 *temperature, const f32 *saved_m, const f16 *g, const f32 *scale,
+	f16 *dq, f32 *partials, usize window
+) {
+	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, scale, dq, partials, window);
+}
+
+// One warp per head, with one partial per 16 receivers.
+extern "C" X17_KERNEL(32)
+void reduce_temperature(usize count, const f32 *partials, f32 *dt) {
+	usize h = blockIdx.x;
+	f32 sum = 0;
+	if (h < LEARNED_HEADS) {
+		for (usize i = threadIdx.x; i < count; i += WARP_SIZE) sum += partials[h*count + i];
+		X17_UNROLL for (usize d = 16; d > 0; d >>= 1) sum += shuffle_xor_sync(sum, d);
+	}
+	if (threadIdx.x == 0) dt[h] = sum;
+}

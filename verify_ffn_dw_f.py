@@ -5,7 +5,7 @@ from pathlib import Path
 
 from block_utils import F8_DTYPE, FFN_DZ_SCALE, F_WIDTH, MODEL_DIM, N_INPUTS, load_tensor
 from new_block import ffn_f_projection
-from verify_tensor import check_ffn_weight_gradient, load_safetensor
+from verify_tensor import check_weight_gradient, load_safetensor
 
 
 def verify() -> None:
@@ -18,7 +18,7 @@ def verify() -> None:
 	weights.requires_grad_()
 	pairs = ffn_f_projection(x, weights)
 	actual = load_safetensor(root / "ffn_d_f_weights_f32.safetensors")
-	check_ffn_weight_gradient("FFN dW_f", actual, pairs, weights, dz.float() / FFN_DZ_SCALE)
+	check_weight_gradient("FFN dW_f", actual, pairs, weights, dz.float() / FFN_DZ_SCALE)
 
 
 if __name__ == "__main__":

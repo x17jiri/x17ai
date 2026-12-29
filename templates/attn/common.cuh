@@ -5,9 +5,11 @@
 //------------------------------------------------------------------------------
 
 #include "../../../cuda/attn_fwd_i8.cuh"
+#include "../../../cuda/attn_d_q_i8.cuh"
 
 namespace {
 	static constexpr usize N_HEADS = {{n_heads}};
+	static constexpr usize LEARNED_HEADS = {{learned_heads}};
 	static constexpr usize HEADS_PER_KERNEL = {{heads_per_kernel}};
 	static constexpr usize HEAD_DIM = {{head_dim}};
 	static constexpr usize Q_STRIDE = {{q_stride}};
@@ -27,6 +29,8 @@ namespace {
 		QK_SCALE,
 		OUT_SCALE,
 		RMS_EPS,
-		{{learned_heads}} // LEARNED_HEADS
+		LEARNED_HEADS
 	>;
+	static constexpr usize DQ_HEADS = HEADS_PER_KERNEL > 2 ? 2 : HEADS_PER_KERNEL;
+	using DQ = AttnDQ<Kernel, DQ_HEADS, Q_STRIDE, KV_STRIDE, O_STRIDE, QK_SCALE>;
 }

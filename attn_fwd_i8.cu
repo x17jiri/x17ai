@@ -7,7 +7,7 @@
 
 using namespace config;
 
-constexpr usize HEADS_PER_KERNEL = 4;
+constexpr usize HEADS_PER_KERNEL = 2;
 constexpr usize SCORE_DUMP_HEAD = 22;
 constexpr usize PACKED_DIM = N_HEADS * HEAD_DIM;
 constexpr usize KV_PACKED_DIM = KV_WIDTH;

@@ -27,7 +27,7 @@ namespace {
 	{% if weight_grad %}
 	using InputLoader = b16::MatrixTransLoader<b16::GradientMatrixLoader<A_COLS, K_STEP, 64>>;
 	using WeightLoader = b16::{{b_loader}}<B_COLS, K_STEP, 128>;
-	using Writer = b32::ScaledMatrixWriter<
+	using Writer = b32::{% if lion %}LionMatrixWriter{% else %}ScaledMatrixWriter{% endif %}<
 		InputLoader::M, WeightLoader::K,
 		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
 	>;

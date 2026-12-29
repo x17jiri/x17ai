@@ -118,28 +118,77 @@ def init_gates(root: Path, pairs: int, seed: int, heads: int, dim: int) -> None:
 			save_file({"gate": quantize_i8_codes(weights).to(torch.int8)}, str(path))
 
 
-def init_pair(directory: Path, rng: torch.Generator) -> None:
+def pair_samples(rng: torch.Generator) -> dict[str, torch.Tensor]:
+	# Keep the draw order stable so existing INT8 models can recover their remainders.
+	def sample(rows: int, cols: int) -> torch.Tensor:
+		return torch.randn(rows, cols, generator=rng, dtype=torch.float32)
+
+	return {
+		"attn/q": sample(Q_WIDTH, MODEL_DIM),
+		"attn/kv": sample(KV_WIDTH, MODEL_DIM),
+		"attn/y": sample(MODEL_DIM, ATTN_WIDTH),
+		"attn/sinks_k": sample(N_LEARNED_HEADS, HEAD_DIM),
+		"attn/sinks_v": sample(N_HEADS, HEAD_DIM),
+		"ffn/f": sample(2 * F_WIDTH, MODEL_DIM),
+		"ffn/y": sample(MODEL_DIM, F_WIDTH),
+	}
+
+
+def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) -> None:
+	"""Add state without changing the existing projection weight codes."""
+	directory = pair / branch
+	names = {"ffn": ("f", "y"), "attn": ("y",)}[branch]
+	state = directory / "lion"
+	if state.exists():
+		raise FileExistsError(f"{state} already exists")
+	with TemporaryDirectory(dir=directory) as tmp:
+		for name in names:
+			values = samples[f"{branch}/{name}"]
+			codes = load_file(str(directory / f"{name}.safetensors"))[name]
+			if codes.dtype != torch.int8 or codes.shape != values.shape:
+				raise ValueError(f"unexpected {branch} {name} codes")
+			if torch.equal(codes, quantize_i8_codes(values).to(torch.int8)):
+				# Preserve the original nearest-even codes, including half-step ties.
+				diff = values.mul(FIXED_I8_SCALE).clamp_(-127, 127).sub_(codes)
+				remainder = diff.mul_(65536).round_().clamp_(-32768, 32767).short()
+			else:
+				print(f"{branch} {name} differs from the seed. Starting from the decoded INT8 weights.")
+				remainder = torch.zeros_like(codes, dtype=torch.int16)
+			momentum = torch.zeros_like(codes, dtype=torch.bfloat16)
+			for kind, tensor in (("remainder", remainder), ("momentum", momentum)):
+				key = f"{name}_{kind}"
+				save_file({key: tensor}, str(Path(tmp) / f"{key}.safetensors"))
+		Path(tmp).rename(state)
+
+
+def add_projection_lion(output: Path, branch: str) -> None:
+	config = json.loads((output / "config.json").read_text())
+	if config["FIXED_I8_SCALE"] != FIXED_I8_SCALE or config["pairs"] < 1:
+		raise ValueError("incompatible projection configuration")
+	last = output / f"layer_{config['pairs'] - 1}"
+	state = last / branch / "lion"
+	if state.exists():
+		raise FileExistsError(f"{state} already exists")
+	rng = torch.Generator(device="cpu").manual_seed(config["seed"])
+	for _ in range(config["pairs"] - 1):
+		pair_samples(rng)
+	init_branch_lion(last, branch, pair_samples(rng))
+
+
+def init_pair(directory: Path, rng: torch.Generator, *, train: bool = False) -> None:
 	def save(name: str, tensor: torch.Tensor) -> None:
 		path = directory / f"{name}.safetensors"
 		save_file({path.stem: tensor}, str(path))
 
-	def weights(rows: int, cols: int) -> torch.Tensor:
-		# Projection scaling is applied in the GEMM epilogue.
-		values = torch.randn(rows, cols, generator=rng, dtype=torch.float32)
-		return quantize_i8_codes(values).to(torch.int8)
-
 	for branch in ("attn", "ffn"):
 		(directory / branch).mkdir(parents=True)
-
-	save("attn/q", weights(Q_WIDTH, MODEL_DIM))
-	# Rows are independent. Draw in packed order: learned K/V pairs, then fixed V.
-	save("attn/kv", weights(KV_WIDTH, MODEL_DIM))
-	save("attn/y", weights(MODEL_DIM, ATTN_WIDTH))
-	keys = torch.randn(N_LEARNED_HEADS, HEAD_DIM, generator=rng, dtype=torch.float32)
-	keys, _ = rms_norm(keys)
+	samples = pair_samples(rng)
+	# KV uses learned K/V pairs followed by fixed V. GeGLU interleaves gate and linear rows.
+	for name in ("attn/q", "attn/kv", "attn/y", "ffn/f", "ffn/y"):
+		save(name, quantize_i8_codes(samples[name]).to(torch.int8))
+	keys, _ = rms_norm(samples["attn/sinks_k"])
 	save("attn/sinks_k", quantize_i8_codes(keys, K_I8_SCALE).to(torch.int8))
-	values = torch.randn(N_HEADS, HEAD_DIM, generator=rng, dtype=torch.float32)
-	values, _ = rms_norm(values)
+	values, _ = rms_norm(samples["attn/sinks_v"])
 	# Learned sinks enter the weighted sum. Positional sinks are gated at the receiving token.
 	sink_v = quantize_i8_codes(values)
 	sink_v[N_LEARNED_HEADS:] = quantize_i8_codes(values[N_LEARNED_HEADS:], ATTN_OUT_I8_SCALE)
@@ -147,10 +196,9 @@ def init_pair(directory: Path, rng: torch.Generator) -> None:
 	temperature = torch.zeros(N_HEADS, 1, dtype=torch.float32)
 	temperature[:N_LEARNED_HEADS] = 1.0
 	save("attn/temperature", temperature)
-
-	# The GeGLU projection has interleaved gate and linear rows.
-	save("ffn/f", weights(2 * F_WIDTH, MODEL_DIM))
-	save("ffn/y", weights(MODEL_DIM, F_WIDTH))
+	if train:
+		init_branch_lion(directory, "ffn", samples)
+		init_branch_lion(directory, "attn", samples)
 
 
 def init_model(output: Path, layers: int, seed: int) -> None:
@@ -180,7 +228,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		for i in range(pairs):
-			init_pair(root / f"layer_{i}", rng)
+			init_pair(root / f"layer_{i}", rng, train=i == pairs - 1)
 		init_gates(root, pairs, seed, N_HEADS, MODEL_DIM)
 		(root / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 		root.rename(output)
@@ -195,6 +243,8 @@ if __name__ == "__main__":
 	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
+	extend.add_argument("--add-attn-lion", action="store_true", help="Add Lion state for the final attention output projection")
+	extend.add_argument("--add-ffn-lion", action="store_true", help="Add Lion state for the final FFN of an existing stack")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
@@ -210,6 +260,11 @@ if __name__ == "__main__":
 			config = json.loads((args.output / "config.json").read_text())
 			init_gates(args.output, config["pairs"], config["seed"], config["N_HEADS"], config["MODEL_DIM"])
 			print(f"Initialized missing attention gates in {args.output}")
+			raise SystemExit(0)
+		if args.add_ffn_lion or args.add_attn_lion:
+			branch = "ffn" if args.add_ffn_lion else "attn"
+			add_projection_lion(args.output, branch)
+			print(f"Added Lion state for the final {branch} projections to {args.output}")
 			raise SystemExit(0)
 		if args.add_vocab:
 			add_vocab(args.output)

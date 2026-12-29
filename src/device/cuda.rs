@@ -20,6 +20,7 @@ pub mod embedding;
 pub mod gemm;
 pub mod gemm_templates;
 pub mod graph;
+pub mod lion;
 pub mod residual;
 pub mod vocab;
 mod kernel_build;

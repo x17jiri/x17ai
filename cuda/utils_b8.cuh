@@ -9,6 +9,17 @@ namespace b8 {
 	constexpr i32 FIXED_I8_FRAC_BITS = 3;
 	constexpr i32 FIXED_I8_SCALE = 1 << FIXED_I8_FRAC_BITS;
 
+	// Expand two selected signed bytes into FP16 lanes. 0x64xx represents
+	// 1024 + xx. Bias the bytes by 128, then subtract 1152 in both lanes.
+	template<usize LO, usize HI>
+	X17_DEVICE u32 unpack_i8_f16(u32 bytes) {
+		static_assert(LO < 4 && HI < 4);
+		u32 x = __byte_perm(bytes ^ 0x80808080u, 0x64646464u, 0x4040 | (HI << 8) | LO);
+		u32 result;
+		asm("sub.f16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(0x64806480u));
+		return result;
+	}
+
 	template<typename T>
 	requires(sizeof(T) == 1)
 	union Fragment_8x16 {

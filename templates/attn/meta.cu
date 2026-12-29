@@ -11,6 +11,8 @@ int main() {
 	printf("{\n");
 	printf("\t\"THREADS_PER_BLOCK\": %zu,\n", usize(Kernel::THREADS_PER_BLOCK));
 	printf("\t\"SMEM_BYTES\": %zu,\n", usize(Kernel::SMEM_BYTES));
+	printf("\t\"DQ_HEADS\": %zu,\n", usize(DQ_HEADS));
+	printf("\t\"DQ_SMEM_BYTES\": %zu,\n", usize(DQ::SMEM_BYTES));
 	printf("\t\"Q_PER_BLOCK\": %zu\n", usize(Kernel::Q_PER_BLOCK));
 	printf("}\n");
 }

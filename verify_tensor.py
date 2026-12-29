@@ -135,7 +135,7 @@ def ffn_grad_scale(tokens: int) -> torch.Tensor:
 	return scale[:, None]
 
 
-def check_ffn_weight_gradient(
+def check_weight_gradient(
 	name: str, actual: torch.Tensor, output: torch.Tensor, weights: torch.Tensor, codes: torch.Tensor,
 ) -> None:
 	if actual.shape != weights.shape or actual.dtype != torch.float32:

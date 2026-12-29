@@ -23,14 +23,7 @@ pub struct VocabKernel {
 	backward_lion: CudaKernel,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Lion {
-	pub lr: f32,
-	pub beta1: f32,
-	pub beta2: f32,
-	pub decay: f32,
-}
+pub use super::lion::Lion;
 
 pub enum VocabOp<'a> {
 	/// Writes FP32 loss in nats, base-2 L, E4M3 dX at RMS 8 and its FP32 decode scale.
@@ -146,14 +139,7 @@ impl<'a> GraphKernel<'a> for VocabKernel {
 					DType::Int16,
 				)?;
 				tensor_check::matrix_shape(OP, "momentum", momentum, shape, device, DType::Bf16)?;
-				if !tokens.is_multiple_of(16)
-					|| !params.lr.is_finite()
-					|| params.lr < 0.0
-					|| !params.decay.is_finite()
-					|| params.decay < 0.0
-					|| !(0.0..1.0).contains(&params.beta1)
-					|| !(0.0..1.0).contains(&params.beta2)
-				{
+				if !tokens.is_multiple_of(16) || !params.valid() {
 					return Err(ErrPack::new(
 						TensorOpError::Other,
 						"backward_lion requires 16-token tiles and valid Lion parameters",

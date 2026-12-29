@@ -113,19 +113,40 @@ its FP32 per-token scale on the GPU and downloads 64 KiB of FP32 cross-entropy v
 The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
-Append `--lion` to the token command to run one fused vocabulary weight
-update after dX, using the benchmark settings (learning rate 0.0001,
-β₁ 0.9, β₂ 0.99, decay 0.1). Loss is measured before the update.
-The same flag runs [AttnRes backward](docs/backward.md#full-attnres-backward)
-through the final two queries. The graph replays the final FFN input
-and GeGLU, computes both weight gradients and dX, then runs the next
-AttnRes step to gather the last attention dY. These steps reuse the
-32 MiB gradient buffer and its 64 KiB scale buffer. Projected gradients
-and scales stay in the retired history and key multiplier slots. The factors share 64 MiB
-with the preactivation gradient. The two FP32 weight gradients take
-another 48 MiB. The FFN weights remain frozen.
-Updated vocabulary weights and optimizer state live only
-in the graph's GPU buffers and are discarded when the process exits.
+Append `--lion` to update the vocabulary matrix, both matrices of the
+final FFN and the last attention output projection. Each launch applies
+one step per sequence with learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
+decay 0.1. Loss is measured before the update.
+The updated weights and optimizer state live in GPU memory and
+are discarded when the process exits.
+
+New models include optimizer state for the last pair. In the default
+stack, `layer_31/ffn/lion/` holds `f_remainder.safetensors`,
+`f_momentum.safetensors` and the corresponding `y_*` files.
+`layer_31/attn/lion/` holds the two `y_*` files for the attention projection.
+For older models, run `python init_model.py --add-attn-lion` and
+`python init_model.py --add-ffn-lion` only for missing directories.
+Use `--output PATH` for a non-default model directory. Each command keeps
+the current INT8 files and recovers the signed remainder if the weights
+match the original seed. For a changed matrix it initializes the master
+from the current codes with zero remainder. Momentum starts at zero.
+
+The graph runs [AttnRes backward](docs/backward.md#full-attnres-backward)
+through the final two queries. It replays the final FFN input and GeGLU,
+then runs the four FFN backward GEMMs with Lion fused into the two weight
+gradients. The last attention dY reuses the 32 MiB gradient buffer and
+64 KiB scale buffer. The graph computes dA using the old weights, replays
+the last attention scan and updates the attention output projection.
+Replay regenerates the gated INT8 output A and writes FP16 G at the
+incoming scale and a decoded FP32 gate logit gradient dz. In parallel with
+the output weight update, the graph computes the last attention layer's
+FP16 query gradient (60 MiB) and FP32 per-head temperature gradients.
+The query and temperature parameters remain unchanged.
+Earlier layers remain frozen. A and dA reuse the FFN replay input and
+activation buffers. G reuses the 64 MiB GeGLU factor and preactivation
+gradient buffer. At the default dimensions dz reuses the 4 MiB AttnRes
+query reduction buffer. The FFN optimizer takes 48 MiB and the attention projection
+optimizer takes 16 MiB. The graph keeps no FP32 weight-gradient buffers.
 
 Run `cargo run -- --model model` to upload `tmp/block_torch/x_f8.safetensors`
 directly into history slot 0. Generate this random fixture with
@@ -139,23 +160,24 @@ targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 288 layer kernels,
-32 attention downloads and one final FFN download. The corpus path
+and builds one CUDA graph. The default stack has 288 layer kernels
+and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
-download and optionally one Lion kernel, two AttnRes backward steps
-(two kernels each), two replay kernels and four FFN backward GEMMs.
-Each AttnRes node waits for the newest
-history slot. Q, gate and KV can run concurrently once their input is ready.
-Attention waits for all three projections and the preceding attention download
-before overwriting the shared buffer. Each download can overlap the output
-projection and subsequent work. The attention and FFN output projections write
+download and optionally one vocabulary Lion kernel, two AttnRes backward steps
+(two kernels each), three replay kernels, four FFN backward GEMMs and
+two attention projection backward GEMMs, dQ and the temperature reduction.
+Each AttnRes node waits for the newest history slot. Q, gate and KV can
+run concurrently once their input is ready. Attention waits for all three
+projections before overwriting the shared buffer.
+The attention and FFN output projections write
 directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
 
 The forward pass reuses scratch buffers and retains history, AttnRes
 score multipliers and offsets, KV normalization multipliers and folded
 attention offsets on the GPU.
-The pre-projection INT8 attention outputs occupy 1 GiB of pinned host RAM
-at 16,384 tokens. GeGLU skips the backward factors. The timer measures one
+The normal graph skips the 1 GiB pinned attention cache and all transfers
+of the pre-projection head values. GeGLU skips the backward factors during
+the initial pass. The timer measures one
 synchronized graph launch including all transfers. Kernel compilation, graph setup,
 weight loading and file I/O are outside the timer. The last FFN output goes to
 `tmp/block_rust/stack_y_f8.safetensors` as E4M3.
@@ -164,8 +186,8 @@ With the initial zero queries, run
 `cargo test --bin x17ai stack_forward -- --ignored` to replay the same graph
 with changed and restored inputs. It also checks history, the first token's
 AttnRes offsets at every depth and the last FFN projection with and without
-saved GeGLU factors. It projects each downloaded attention output again
-and checks it against the corresponding history slot.
+saved GeGLU factors. This test enables attention downloads, projects each
+downloaded output again and checks it against the corresponding history slot.
 
 Run `cargo test --bin x17ai benchmark_attention_downloads -- --ignored --nocapture`
 to compare synchronized graph times with and without the attention downloads
@@ -187,8 +209,11 @@ python3 bench_vocab.py
 ```
 
 The fixture runs the graph twice on the same tokens, checks that the
-in-memory Lion step changes the next loss, and exports the initial loss
-and the final AttnRes input to the vocabulary projection
+in-memory Lion step changes the next loss and verifies both FFN updates
+and the attention output update against the standalone gradients. It checks
+the regenerated A, both replay gradients, dQ and dTemperature against direct CUDA launches.
+It exports the initial loss and the
+corresponding first-launch AttnRes input to the vocabulary projection
 (`tmp/block_rust/vocab_x_i8.safetensors`). The benchmark loads the same
 model weights and compares every loss against the Rust graph. The model
 files stay unchanged.
@@ -310,9 +335,18 @@ The saved statistics now include `kv_rrms_f32` of shape `[16384, 64]`
 and `attn_m_f32` of shape `[60, 16384]`. Each learned head saves the
 base-2 maximum minus log2 of its output RMS multiplier.
 The test uses random temperatures for learned heads and zeros for positional heads.
-Both output matrices now have MODEL_DIM rows, and FFN backward reads
+Both output matrices have MODEL_DIM rows. The standalone attention and FFN
+projection backward checks share the fixture in
 `ffn_d_y_f8.safetensors` and `ffn_d_y_scale_f32.safetensors`. To regenerate
 just this pair, run `python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
+After `cargo run`, `python verify_attn_replay.py` compares `attn_replay_i8`
+byte for byte with `attn_out_i8` and checks `attn_g_f16` and
+`attn_d_gate_f32` against PyTorch. The check uses `attn_norm_f32.bin`
+from a full `new_block.py` run and is part of `check.sh`.
+The [dQ check](verify_attn_dq.py) uses `attn_d_q_f16` and
+`attn_d_temperature_f32`. The default check samples queries from every
+learned head. Run `python verify_attn_dq.py --full` to differentiate every
+receiver and compare the full temperature gradient using CUDA when available.
 If the attention inputs and configuration are
 unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
 the saved attention activation and recompute its output projection.

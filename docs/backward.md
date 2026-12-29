@@ -7,10 +7,12 @@ gradients and the input gradient of the final FFN. It replays the FFN
 input from the live history prefix, then runs the input projection and
 GeGLU with the factor cache enabled. It skips the output projection.
 AttnRes consumes the FFN input gradient and produces the last attention
-layer's output gradient. Only the vocabulary weights receive an optimizer update.
+layer's output gradient. Lion updates the vocabulary matrix, both
+projections of the final FFN and the final attention output projection
+in GPU memory.
 
 The [standalone runner](../src/main.rs) tests the two branches with the
-same input `X`. Its FFN reads `ffn_d_y_f8.safetensors` and per-token FP32
+same input `X`. Both projections read `ffn_d_y_f8.safetensors` and per-token FP32
 multipliers from `ffn_d_y_scale_f32.safetensors`.
 
 ### Implemented and checked
@@ -44,15 +46,94 @@ The `dF` matmul and GeGLU backward operate within each token. The graph
 shares the `dY` scale buffer with `dZ` and stores `dZ` at half magnitude
 for E4M3 headroom. The `dF` writer folds ×0.5 into its constant. The
 `dW_f` and `dX` writers both fold ×2 into their projection constants.
-After `dF` and `dW_y` finish reading `dY`, `dX` can overwrite it while
-`dW_f` runs. AttnRes waits for both kernels before reusing the scale buffer.
+The two FP32 weight-gradient outputs in the table are available in the
+standalone runner. The stack uses fused updates in this order.
+
+```text
+GeGLU replay → dF + GeGLU backward → dW_y + Lion → dX → dW_f + Lion → AttnRes backward
+```
+
+`dF` needs the old `W_y`. Its update must finish reading `dY` before `dX`
+overwrites that buffer. The `W_f` update waits for `dX` to consume the old
+weights. AttnRes can then reuse the scale buffer.
 
 Both weight gradients reduce across tokens. Their
 [gradient loader](../cuda/gemm_b16.cuh) preloads the FP32 scales
 alongside the FP8 tiles and applies each scale before rounding to BF16.
-Both weight gradients use `b32::ScaledMatrixWriter` to undo the even/odd
-split on both axes and apply the projection scale. See the
-[backward equations](design.md#ffn-output-weight-gradient) for details.
+The [FP32 and Lion writers](../cuda/gemm_b32.cuh) share the same even/odd
+layout correction and projection scale. Each lane owns four consecutive
+weights per store. The fused writer reads their INT8 codes and calls
+[`Lion::update4`](../cuda/lion.cuh) with the FP32 gradients in registers.
+It uses the same [split master weights](#fused-lion-update) as the vocabulary
+kernel. The two FP32 gradient buffers would occupy 48 MiB. The persistent
+INT16 remainders and BF16 momenta occupy 24 MiB each for this FFN.
+See the [backward equations](design.md#ffn-output-weight-gradient) for details.
+
+## Attention output projection
+
+The second AttnRes backward step supplies the final attention `dY`.
+The graph runs the following sequence for the last attention layer.
+
+```text
+dY → attn_d_a → attention replay → attn_d_y_weights_lion
+                     ├─ A   INT8 ×16, consumed by the weight gradient
+                     ├─ G   FP16 + dY scale → attn_dq → FP16 dQ, FP32 temperature partials
+                     └─ dz  FP32, for the gate projection
+```
+
+`attn_d_a` reads the original weights and writes E4M3 `dA` into the former
+FFN activation buffer, keeping the per-token scale of `dY`. The last Q,
+packed KV and BF16 gate logits are still available. [Replay](../cuda/attn_fwd_i8.cuh)
+repeats the running-max computation including U8 rounding. It leaves the
+original folded offsets intact, differentiates the gate and learned-head
+RMSNorm in registers, and regenerates the gated INT8 output. The stack
+stores no pre-gate head tensor or pinned attention outputs.
+
+The gate gradient `dz` includes the incoming token scale. The projected
+gradient `G` keeps the same scale as `dA`, so its consumers must apply
+the multiplier once. At 16,384 tokens the FP16 `G` uses the 64 MiB occupied
+earlier by GeGLU factors and their gradients. The 4 MiB FP32 `dz` reuses
+the AttnRes query reduction scratch.
+Both must be consumed before those buffers are reused at the next depth.
+
+`attn_d_y_weights_lion` reads the replayed A and scales each dY before
+the BF16 multiplication. It updates the weight codes, signed remainders
+and momentum in place. The optimizer state takes 16 MiB for 2048 × 2048
+weights. The standalone `attn_d_y_weights` writes FP32 gradients for
+comparison. See the [projection equations](design.md#attention-output-projection-backward).
+
+## Attention query and temperature gradients
+
+The [dQ kernel](../cuda/attn_d_q_i8.cuh) runs after replay alongside the
+output weight update. Each block processes two learned heads and 64 receivers.
+Each warp holds 16 rows of Q, G and the FP32 accumulator R in registers.
+It seeds R with the sink and streams double-buffered tiles of 16 KV rows
+through 4 KiB of shared memory. The four positional heads have no Q.
+
+Using decoded vectors, the [attention derivatives](#attention-backward-precision)
+give the following expressions for head h and zero-based receiver t.
+
+```text
+n[t]    = t if window == 0 else min(t, window)
+a[t]    = ln(n[t] + 4) / sqrt(HEAD_DIM)
+S[t,j]  = a[t] × temperature[h] × dot(Q[t], K[j])
+W[t,j]  = exp2(S[t,j] × log2(e) - saved_m[h,t])
+R       = (W × (G @ Vᵀ)) @ K
+dQ[t]   = temperature[h] × a[t] × R[t]
+dTemperature[h] = sum_t(a[t] × dot(Q[t], R[t]))
+```
+
+The score product uses INT8 MMA. The other products use FP16 MMA with
+FP32 accumulation. The kernel leaves V and K at ×8 and ×16, keeps G at
+the incoming scale and folds all three corrections into the epilogue.
+There is no global score matrix. The epilogue computes the temperature
+partial before rounding dQ, including when temperature is zero. One warp
+per head reduces the partials in fixed order and writes zero for each
+positional head. Only the gradients are computed here. The temperature
+optimizer and Q projection backward are pending.
+
+With 16,384 tokens and 60 learned heads, decoded FP16 dQ takes 60 MiB.
+The FP32 partials take 240 KiB and the 64 final gradients take 256 bytes.
 
 ## Vocabulary input gradient
 
@@ -206,11 +287,11 @@ cancel a factor.
 
 | Stage | Status and dependencies |
 |---|---|
-| Attention output projection | **Pending.** Use attention `dY` with the recomputed INT8 attention output `A` for `dW_y`, and with INT8 `W_y` for `dA`. The weight GEMM needs to account for the per-token dY scale. |
-| Learned attention heads | **Pending.** Propagate `dA` to Q, K and V. Account for sinks, per-head temperature, SSMax, the strict causal mask and per-head output RMSNorm. [Check weight quantization](#attention-backward-precision) before choosing the backward formats. |
-| Fixed positional heads | **Pending.** Multiply by the receiving gate and route gradients to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
-| Q, gate and KV projections | **Pending.** Compute gate weight and input gradients from the BF16 logits and the normalized heads. Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute Q and KV weight gradients and sum all three input contributions. |
+| Learned attention heads | **Partial.** [dQ and dTemperature](#attention-query-and-temperature-gradients) are implemented. dK and dV, including sink gradients, still need the folded offsets and scaled G. [Check weight quantization](#attention-backward-precision) for dV. |
+| Fixed positional heads | **Pending.** Decode the already gated `G` with the receiver scale and route it to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
+| Q, gate and KV projections | **Pending.** Use replayed `dz` for the gate weight and input gradients. Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute Q and KV weight gradients and sum all three input contributions. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
+| Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
 K and positional V ×16), BF16 gate logits, and two FP32 tensors. `attn_m[head, token]` stores the folded
@@ -224,50 +305,48 @@ FP32 master vector. After the optimizer update, normalize the new master
 when writing its INT8 copy. The sink optimizer is still pending.
 
 The older root-level `ffn_d_*.cu`, `attn_d_q.cuh` and `attn_d_kv.cuh`
-are separate experiments outside this runner. Only the vocabulary head has
-an optimizer, enabled with `--lion`. For each remaining projection, finish computing the
+are separate experiments outside this runner. For each remaining projection, finish computing the
 activation gradient with the old weights before overwriting them.
 
 ### Attention backward precision
 
-The [attention kernel](../cuda/attn_fwd_i8.cuh) normalizes each learned
-output before applying the gate and rounding to INT8. Let `H` be the
-normalized head before gating, `z` the BF16 gate logit, and `G` the
-gradient of the gated vector. For both learned and positional heads,
-compute the gate gradient over channels and scale the value gradient.
+Let `H` be the normalized head before gating, `z` the BF16 logit,
+and `dA` the decoded gradient of the gated vector. [Replay](../cuda/attn_fwd_i8.cuh)
+computes a dot product over channels and stores both gradients per receiver.
 
 ```text
 g  = sigmoid(z)
-dz = dot(G, H) × g × (1 - g)
-dH = g × G
+d  = dot(dA, H)
+dz = d × g × (1 - g)
+G  = g × (dA - H × d / HEAD_DIM)    learned heads
+G  = g × dA                         positional heads
 ```
 
-Recompute logits in a separate GEMM alongside Q and reconstruct H for backward. Dividing a rounded
-INT8 output by a nearly closed gate can erase most of the signal. For
-positional heads, H comes from the selected V or fallback sink. For
-learned heads, let `S` be the natural attention logits and `s = S × log2(e)`.
-Ignoring rounding and the tiny effect of epsilon on the max shift, use
+Positional heads use the selected V or its fallback sink as H. Their
+RMSNorm belongs to the source KV projection. For learned heads, let
+`S` be the natural attention logits and `s = S × log2(e)`. Ignoring
+rounding and the tiny effect of epsilon on the max shift, the remaining
+attention derivatives are
 
 ```text
-G' = dH - H × mean(dH × H)
 W  = exp2(s - attn_m)
-dV = Wᵀ @ G'
-dS = W × (G' @ Vᵀ)
+dV = Wᵀ @ G
+dS = W × (G @ Vᵀ)
 ```
 
-The mean is over the head channels. Consider fusing this reduction into
-the output projection's input-gradient epilogue. Include the sink in
-`W` and apply the temperature and score scaling when propagating `dS`.
-The RMS multiplier is already in `W`. Its rows need not sum to one and
-its entries can exceed one. The vocabulary kernel still uses ordinary
-log-sum-exp for cross-entropy.
+Include the sink in `W` and apply temperature and score scaling when
+propagating `dS`. The RMS multiplier is already in `W`. Its rows need
+not sum to one and its entries can exceed one. The vocabulary kernel
+still uses ordinary log-sum-exp for cross-entropy.
 
 Forward rounds real-token weights at ×255 against each tile's running
 maximum. A final offset cannot recover that rounding exactly. Compare
 reconstructed and replayed weights against autograd before choosing a
 backward quantization scale. Check diffuse attention, nearly cancelling
-values and the error in `G'` from reconstructing H. Account
-for any per-query scale inside the reduction over queries in `dV`.
+values and gradients of the per-head temperature. These formulas use
+decoded G. The stored FP16 values still require
+the incoming per-token scale. For dK and dV that scale belongs inside
+the sum over receivers.
 
 ## Verification
 
@@ -294,6 +373,16 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 
 - The [projection check](../verify_output_projections.py) compares both E4M3
   outputs with PyTorch using the actual projection inputs from CUDA.
+- The [attention projection backward check](../verify_attn_y_bwd.py) compares
+  every E4M3 `dA` code and the FP32 weight gradient with PyTorch autograd.
+- The [replay check](../verify_attn_replay.py) requires a byte-identical
+  regenerated A and compares learned and positional G and dz against local
+  autograd using the PyTorch pre-gate head values.
+- The [query check](../verify_attn_dq.py) differentiates the online U8 forward
+  with straight-through rounding on sampled rows and checks the temperature
+  reduction using `temperature × dTemperature = sum(Q × dQ)`. Run
+  `python verify_attn_dq.py --full` for autograd on every token and an
+  independent check of the complete temperature gradient.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then measures the combined error from both FP8 roundings.
 - [Output weights](../verify_ffn_dw_y.py) and [input weights](../verify_ffn_dw_f.py)
@@ -301,7 +390,10 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   same per-token scales, both before and after rounding the MMA inputs to BF16.
 - The [input gradient check](../verify_ffn_dx.py) compares every dX code with
   rounded autograd and checks the relative error after decoding per-token scales.
-- `cargo test --bin x17ai vocab_fixture -- --ignored` replays the stack,
-  checks sampled entries of both FFN weight gradients against their actual
-  inputs and AttnRes multipliers, and checks both query gradients, both
-  retired history slots and the last attention dY.
+- `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice.
+  It checks the second Lion step for every FFN and attention output projection
+  master weight and momentum against the unfused FP32 gradients. It verifies
+  the regenerated `A`, reproduces `dA` with the old weights and compares
+  G, dz, dQ and dTemperature with direct launches. It also checks sampled FFN gradients
+  against the actual inputs and AttnRes multipliers, both query gradients,
+  both retired history slots and the last attention dY.

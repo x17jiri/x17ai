@@ -105,12 +105,7 @@ namespace b16 {
 			}
 		} else {
 			static_assert(std::is_same_v<T, i8> && std::is_same_v<Elem, f16>);
-			// Bit pattern 0x64xx represents 1024 + xx. Flip the sign
-			// bit to bias signed bytes by 128, then subtract 1152.
-			u32 x = __byte_perm(bytes ^ 0x80808080u, 0x64646464u, HIGH ? 0x4342 : 0x4140);
-			u32 result;
-			asm("sub.f16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(0x64806480u));
-			return result;
+			return b8::unpack_i8_f16<HIGH ? 2 : 0, HIGH ? 3 : 1>(bytes);
 		}
 	}
 

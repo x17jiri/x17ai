@@ -22,6 +22,7 @@ use crate::dtype::DType;
 use crate::tensor::Tensor;
 
 use super::graph::{Direct, GraphKernel, LaunchTarget};
+use super::lion::Lion;
 use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
 
 //--------------------------------------------------------------------------------------------------
@@ -337,6 +338,7 @@ pub trait GemmLauncher<Epilogue: GemmEpilogue>: Sized {
 
 pub trait GemmEpilogue: Sized {
 	const WEIGHT_GRAD: bool = false;
+	const LION: bool = false;
 	type Config: EpilogueConfig;
 	type Launcher: GemmLauncher<Self>;
 	type ExtraArgs<'a>;
@@ -344,6 +346,7 @@ pub trait GemmEpilogue: Sized {
 
 pub struct ScaleEpilogue;
 pub struct WeightGradEpilogue;
+pub struct LionEpilogue;
 pub struct RMSNormEpilogue;
 pub struct ResidualEpilogue;
 pub struct GeGluEpilogue;
@@ -356,6 +359,22 @@ pub struct GeGluExtraArgs<'a> {
 pub struct WeightGradExtraArgs<'a> {
 	/// FP32 multiplier per token, applied to the E4M3 gradient before the reduction.
 	pub grad_scale: &'a Tensor,
+}
+
+/// C holds the old INT8 weights. The kernel updates all three buffers in place.
+pub struct LionExtraArgs<'a> {
+	pub grad_scale: &'a Tensor,
+	pub remainder: &'a Tensor,
+	pub momentum: &'a Tensor,
+	pub params: Lion,
+}
+
+impl GemmEpilogue for LionEpilogue {
+	const WEIGHT_GRAD: bool = true;
+	const LION: bool = true;
+	type Config = ScaleConfig;
+	type Launcher = BasicGemmLauncher;
+	type ExtraArgs<'a> = LionExtraArgs<'a>;
 }
 
 impl GemmEpilogue for WeightGradEpilogue {
@@ -513,15 +532,16 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		}
 		let weight_grad = gemm_config.a.trans && !gemm_config.b.trans;
 		if weight_grad != Epilogue::WEIGHT_GRAD {
-			diag.add_error("WeightGradEpilogue is required exclusively for A^T B".to_owned());
+			diag.add_error("A^T B requires a weight gradient or Lion epilogue".to_owned());
 			return Err(KernelGeneratorError);
 		}
 		let input_grad = !gemm_config.a.trans && !gemm_config.b.trans;
 		let b_rows = gemm_config.b.rows;
 		if weight_grad {
+			let output = if Epilogue::LION { DType::Int8 } else { DType::F32 };
 			if gemm_config.a.dtype != DType::E4m3 || !matches!(gemm_config.b.dtype, DType::E4m3 | DType::Int8)
-				|| gemm_config.c_dtype != DType::F32 {
-				diag.add_error("A^T B requires E4M3 gradients, E4M3 or INT8 inputs, and FP32 output".to_owned());
+				|| gemm_config.c_dtype != output {
+				diag.add_error(format!("A^T B requires E4M3 gradients, E4M3 or INT8 inputs, and {output} output"));
 				return Err(KernelGeneratorError);
 			}
 		} else if input_grad {
@@ -568,6 +588,7 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			&& !writer_template.use_geglu && !writer_template.use_residual && !writer_template.use_l2_norm;
 		let common = BasicGemmCommonTemplate {
 			weight_grad,
+			lion: Epilogue::LION,
 			input_grad,
 			b_cols: gemm_config.b.cols,
 			a_cols: gemm_config.a.cols,
@@ -585,6 +606,7 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 
 		let kernel = BasicGemmKernelTemplate {
 			weight_grad,
+			lion: Epilogue::LION,
 			a_cols: gemm_config.a.cols,
 			b_rows,
 			a_cpp_type,
@@ -681,7 +703,8 @@ impl BasicGemmLauncher {
 	}
 
 	fn launch_gemm<'a, T: LaunchTarget<'a>>(
-		&'a self, a: &'a Tensor, b: &'a Tensor, c: &'a Tensor, grad_scale: Option<&'a Tensor>, target: T,
+		&'a self, a: &'a Tensor, b: &'a Tensor, c: &'a Tensor,
+		grad_scale: Option<&'a Tensor>, lion: Option<LionExtraArgs<'a>>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let [a_rows, _a_cols] = tensor_check::matrix_shape(
 			"GEMM", "a", a, [None, Some(self.a_cols)],
@@ -735,16 +758,38 @@ impl BasicGemmLauncher {
 		let mut c_ptr = unsafe { c.device_ptr().as_ptr::<c_void>() };
 		let mut scale_ptr = grad_scale.map(Tensor::device_ptr).map_or(std::ptr::null_mut(), |p| p.ptr);
 
-		// TODO - use struct instead of array of pointers
 		let mut raw_args = [
 			(&raw mut a_ptr).cast::<c_void>(),
-			(&raw mut a_rows_arg).cast::<c_void>(),
-			(&raw mut b_ptr).cast::<c_void>(),
-			(&raw mut b_rows_arg).cast::<c_void>(),
-			(&raw mut c_ptr).cast::<c_void>(),
-			(&raw mut scale_ptr).cast::<c_void>(),
+			(&raw mut a_rows_arg).cast(),
+			(&raw mut b_ptr).cast(),
+			(&raw mut b_rows_arg).cast(),
+			(&raw mut c_ptr).cast(),
+			(&raw mut scale_ptr).cast(),
+			std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
 		];
-		let nargs = if self.weight_grad { 6 } else { 5 };
+		let (mut rem, mut mom, mut params);
+		let nargs = if let Some(update) = lion {
+			let LionExtraArgs { remainder, momentum, params: p, grad_scale } = update;
+			tensor_check::matrix_shape("Lion", "remainder", remainder, shape, &self.device, DType::Int16)?;
+			tensor_check::matrix_shape("Lion", "momentum", momentum, shape, &self.device, DType::Bf16)?;
+			let outputs = [c, remainder, momentum];
+			for (i, &out) in outputs.iter().enumerate() {
+				if out.device_ptr().ptr.addr() % (if i == 0 { 4 } else { 8 }) != 0
+					|| [a, b, grad_scale].iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(out, t)) {
+					return Err(ErrPack::new(TensorOpError::Other, "Lion buffers must be aligned and disjoint"));
+				}
+			}
+			if !p.valid() {
+				return Err(ErrPack::new(TensorOpError::Other, "Invalid Lion parameters"));
+			}
+			rem = remainder.device_ptr().ptr;
+			mom = momentum.device_ptr().ptr;
+			params = p;
+			raw_args[6] = (&raw mut rem).cast();
+			raw_args[7] = (&raw mut mom).cast();
+			raw_args[8] = (&raw mut params).cast();
+			9
+		} else if self.weight_grad { 6 } else { 5 };
 		unsafe {
 			target.launch(
 				&self.device, &self.kernel,
@@ -772,7 +817,7 @@ impl GemmLauncher<ScaleEpilogue> for BasicGemmLauncher {
 	fn submit<'a, T: LaunchTarget<'a>>(
 		&'a self, args: GemmArgs<'a, ScaleEpilogue>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
-		self.launch_gemm(args.a, args.b, args.c, None, target)
+		self.launch_gemm(args.a, args.b, args.c, None, None, target)
 	}
 }
 
@@ -787,7 +832,22 @@ impl GemmLauncher<WeightGradEpilogue> for BasicGemmLauncher {
 	fn submit<'a, T: LaunchTarget<'a>>(
 		&'a self, args: GemmArgs<'a, WeightGradEpilogue>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
-		self.launch_gemm(args.a, args.b, args.c, Some(args.extra.grad_scale), target)
+		self.launch_gemm(args.a, args.b, args.c, Some(args.extra.grad_scale), None, target)
+	}
+}
+
+impl GemmLauncher<LionEpilogue> for BasicGemmLauncher {
+	fn new(
+		device: Rc<CudaDevice>, gemm_config: &GemmConfig, _epilogue_config: &ScaleConfig,
+		cubin_path: &Path, config_path: &Path, diag: &mut Diagnostics,
+	) -> Result<Self, KernelGeneratorError> {
+		Self::new(device, gemm_config, cubin_path, config_path, diag)
+	}
+
+	fn submit<'a, T: LaunchTarget<'a>>(
+		&'a self, args: GemmArgs<'a, LionEpilogue>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		self.launch_gemm(args.a, args.b, args.c, Some(args.extra.grad_scale), Some(args.extra), target)
 	}
 }
 

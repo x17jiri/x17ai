@@ -44,7 +44,8 @@ namespace b16 {
 			usize row0 = row / M_PER_BLOCK * M_PER_BLOCK;
 			usize col0 = col / N_PER_BLOCK * N_PER_BLOCK;
 			usize x = (threadIdx.x % COPIES_PER_ROW) * 16;
-			X17_UNROLL for (usize t = 0; t < M_PER_BLOCK; t += ROWS_PER_STEP) {
+			// Unrolling keeps the preload addresses live across the GEMM loop and causes spills on sm_86.
+			X17_NO_UNROLL for (usize t = 0; t < M_PER_BLOCK; t += ROWS_PER_STEP) {
 				usize y = t + threadIdx.x / COPIES_PER_ROW;
 				sm80::cp_async(backvec + (row0 + y) * stride + 2 * col0 + x, factor_addr(y, x));
 			}

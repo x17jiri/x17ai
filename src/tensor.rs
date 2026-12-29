@@ -53,6 +53,25 @@ impl Tensor {
 		&self.shape
 	}
 
+	/// Reinterpret the same contiguous bytes without converting or copying them.
+	/// The caller schedules writes after the old view's last reader.
+	pub fn view_dtype(&self, dtype: DType, shape: &[usize]) -> Result<Self, ErrPack<TensorOpError>> {
+		let layout = ShapeHelper::new(dtype, shape)?;
+		// SAFETY: Only inspect the alignment of the CPU or CUDA byte address.
+		let address = unsafe { self.device_ptr.as_ptr::<u8>().addr() };
+		if layout.bytes() != self.bytes || !address.is_multiple_of(dtype.bits() / 8) {
+			return Err(ErrPack::new(TensorOpError::Other, "tensor view requires equal byte size and aligned storage"));
+		}
+		Ok(Self {
+			dtype,
+			device_ptr: self.device_ptr,
+			elems: layout.elems(),
+			bytes: self.bytes,
+			storage: self.storage.clone(),
+			shape: shape.into(),
+		})
+	}
+
 	#[inline(never)]
 	pub fn reshape(mut self, shape: &[usize]) -> Result<Self, ErrPack<TensorOpError>> {
 		let Ok(shape_helper) = ShapeHelper::new(self.dtype, shape) else {
@@ -159,8 +178,16 @@ impl Tensor {
 		if self.storage.device_is_cpu {
 			return Ok(self);
 		}
+		self.copy_to_cpu()
+	}
 
+	/// Take a snapshot while keeping the original allocation available for replay.
+	pub fn copy_to_cpu(&self) -> Result<Self, ErrPack<TensorOpError>> {
 		let result = Self::new_empty(self.shape(), self.dtype, CPUDevice::new())?;
+		if self.is_on_cpu() {
+			result.copy_from_cpu(self)?;
+			return Ok(result);
+		}
 		unsafe {
 			self.storage.device.download_data(
 				self.device_ptr,
@@ -320,6 +347,19 @@ impl Drop for Storage {
 mod tests {
 	use super::*;
 	use crate::literal::TensorLiteral2D;
+
+	#[test]
+	fn scratch_dtype_view() -> Result<(), ErrPack<TensorOpError>> {
+		let scratch = Tensor::new_empty(&[2, 64], DType::E4m3, CPUDevice::new())?;
+		assert!(scratch.view_dtype(DType::Bf16, &[2, 64]).is_err());
+		let g = scratch.view_dtype(DType::Bf16, &[2, 32])?;
+		assert!(g.device_ptr() == scratch.device_ptr());
+		assert_eq!(g.dtype(), DType::Bf16);
+		assert_eq!(g.elems(), 64);
+		drop(scratch);
+		assert_eq!(g.select(1)?.bytes(), 64);
+		Ok(())
+	}
 
 	#[test]
 	fn select_nested_views() -> Result<(), ErrPack<TensorOpError>> {

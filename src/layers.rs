@@ -11,7 +11,7 @@ use x17ai::tensor::Tensor;
 
 use super::{
 	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE,
-	create_attn_kernel, create_attn_kv_kernel,
+	create_attn_da_kernel, create_attn_dw_y_kernel, create_attn_kernel, create_attn_kv_kernel,
 	create_ffn_df_kernel, create_ffn_dw_f_kernel, create_ffn_dw_y_kernel, create_ffn_dx_kernel,
 	create_ffn_f_kernel, create_ffn_y_kernel, create_i8_projection_kernel, invalid_data,
 };
@@ -22,15 +22,43 @@ pub struct AttnLayer {
 	q: Tensor,
 	gate: Tensor,
 	kv: Tensor,
-	y: Tensor,
+	pub y: Tensor,
+	pub y_optimizer: Option<LionState>,
 	sinks_k: Tensor,
 	sinks_v: Tensor,
 	temperature: Tensor,
 }
 
+pub struct LionState {
+	pub remainder: Tensor,
+	pub momentum: Tensor,
+}
+
+impl LionState {
+	pub fn load(dir: &Path, prefix: &str, device: &Rc<CudaDevice>, shape: [usize; 2]) -> Result<Self> {
+		let load = |name, dtype| load_tensor(dir, &format!("{prefix}{name}"), device, shape, dtype);
+		Ok(Self {
+			remainder: load("remainder", DType::Int16)?,
+			momentum: load("momentum", DType::Bf16)?,
+		})
+	}
+
+	pub fn args<'a>(&'a self, grad_scale: &'a Tensor) -> gemm::LionExtraArgs<'a> {
+		gemm::LionExtraArgs {
+			grad_scale, remainder: &self.remainder, momentum: &self.momentum, params: super::LION,
+		}
+	}
+}
+
+pub struct FfnOptimizer {
+	pub f: LionState,
+	pub y: LionState,
+}
+
 pub struct FfnLayer {
-	f: Tensor,
-	y: Tensor,
+	pub f: Tensor,
+	pub y: Tensor,
+	pub optimizer: Option<FfnOptimizer>,
 }
 
 pub struct AttnKernels {
@@ -57,14 +85,26 @@ pub struct FfnScratch {
 	pub f: Tensor,
 }
 
-/// One workspace for replay and both weight gradients. No FFN optimizer yet.
+pub struct AttnProjectionBackward {
+	da_kernel: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	dw_y_kernel: gemm::GemmKernel<gemm::LionEpilogue>,
+}
+
+impl AttnProjectionBackward {
+	pub fn new(device: &Rc<CudaDevice>, dim: usize, diag: &mut Diagnostics) -> Result<Self> {
+		Ok(Self {
+			da_kernel: create_attn_da_kernel(device.clone(), dim, diag)?,
+			dw_y_kernel: create_attn_dw_y_kernel(device.clone(), dim, diag)?,
+		})
+	}
+}
+
+/// Reusable FFN backward kernels and scratch. Lion state belongs to the layer.
 pub struct FfnBackward {
-	dw_y_kernel: gemm::GemmKernel<gemm::WeightGradEpilogue>,
+	dw_y_kernel: gemm::GemmKernel<gemm::LionEpilogue>,
 	df_kernel: gemm::GemmKernel<gemm::GeGluEpilogue>,
-	dw_f_kernel: gemm::GemmKernel<gemm::WeightGradEpilogue>,
+	dw_f_kernel: gemm::GemmKernel<gemm::LionEpilogue>,
 	dx_kernel: gemm::GemmKernel<gemm::ScaleEpilogue>,
-	pub dw_y: Tensor,
-	pub dw_f: Tensor,
 	pub factors_or_dz: Tensor,
 }
 
@@ -75,8 +115,6 @@ impl FfnBackward {
 			df_kernel: create_ffn_df_kernel(device.clone(), dim, F_WIDTH, diag)?,
 			dw_f_kernel: create_ffn_dw_f_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
 			dx_kernel: create_ffn_dx_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
-			dw_y: Tensor::new_empty(&[dim, F_WIDTH], DType::F32, device.clone())?,
-			dw_f: Tensor::new_empty(&[2 * F_WIDTH, dim], DType::F32, device.clone())?,
 			factors_or_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?,
 		})
 	}
@@ -84,8 +122,6 @@ impl FfnBackward {
 
 /// Retained per attention layer for the backward pass.
 pub struct AttnCache {
-	/// Pinned host copy of the INT8 attention result before projection.
-	pub host_out: Tensor,
 	pub kv_rrms: Tensor,
 	pub saved_m: Tensor,
 }
@@ -148,18 +184,47 @@ impl FfnKernels {
 
 impl AttnLayer {
 	/// Load the seven files in layer_N/attn. Only learned heads have Q and K.
-	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize) -> Result<Self> {
+	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize, train: bool) -> Result<Self> {
 		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
 		let q_width = heads * HEAD_DIM;
+		let y_shape = [dim, ATTN_WIDTH];
+		let y_optimizer = if train {
+			let state = dir.join("lion");
+			if !state.is_dir() {
+				return Err(invalid_data(format!(
+					"Missing {}. Run python init_model.py --add-attn-lion for this model", state.display(),
+				)).into());
+			}
+			Some(LionState::load(&state, "y_", device, y_shape)?)
+		} else {
+			None
+		};
 		Ok(Self {
 			q: i8("q", [q_width, dim])?,
 			gate: i8("gate", [N_HEADS, dim])?,
 			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
-			y: i8("y", [dim, ATTN_WIDTH])?,
+			y: i8("y", y_shape)?,
+			y_optimizer,
 			sinks_k: i8("sinks_k", [heads, HEAD_DIM])?,
 			sinks_v: i8("sinks_v", [N_HEADS, HEAD_DIM])?,
 			temperature: load_tensor(dir, "temperature", device, [N_HEADS, 1], DType::F32)?,
 		})
+	}
+
+	pub fn attention_args<'a>(
+		&'a self, scratch: &'a AttnScratch, saved_m: Option<&'a Tensor>,
+	) -> attn::AttnKernelArgs<'a> {
+		attn::AttnKernelArgs {
+			q: &scratch.q,
+			gate_logits: &scratch.gate_logits,
+			kv: &scratch.kv,
+			sink_k: &self.sinks_k,
+			sink_v: &self.sinks_v,
+			attn_temperature: &self.temperature,
+			out: &scratch.out,
+			saved_m,
+			window_size: WINDOW_SIZE,
+		}
 	}
 
 	/// Q, gate and KV read the same input and write disjoint buffers.
@@ -208,17 +273,7 @@ impl AttnLayer {
 		wait_for.extend(previous_download);
 		let attention = graph.add_kernel(
 			&kernels.attention,
-			attn::AttnKernelArgs {
-				q: &scratch.q,
-				gate_logits: &scratch.gate_logits,
-				kv: &scratch.kv,
-				sink_k: &self.sinks_k,
-				sink_v: &self.sinks_v,
-				attn_temperature: &self.temperature,
-				out: &scratch.out,
-				saved_m: Some(&cache.saved_m),
-				window_size: WINDOW_SIZE,
-			},
+			self.attention_args(scratch, Some(&cache.saved_m)),
 			// Only attention overwrites scratch.out. All three projections can start earlier.
 			&wait_for,
 		)?;
@@ -242,14 +297,58 @@ impl AttnLayer {
 		};
 		Ok(graph.add_kernel(&kernels.y, y_args, &[attention])?)
 	}
+
+	/// Read W_y before Lion updates it. Replay consumes dA at dY's token scale
+	/// and regenerates the gated INT8 input needed by the weight reduction.
+	/// Return the replay node so dQ can run alongside the weight update.
+	pub fn add_output_backward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a AttnKernels,
+		bwd: &'a AttnProjectionBackward,
+		scratch: &'a AttnScratch,
+		dy: &'a Tensor,
+		gradients: attn::AttnReplayArgs<'a>,
+		dy_ready: Node,
+	) -> Result<Node> {
+		let opt = self.y_optimizer.as_ref()
+			.ok_or_else(|| invalid_data("attention output backward requires Lion state".into()))?;
+		let grad_scale = gradients.scale;
+		let da_done = graph.add_kernel(&bwd.da_kernel, gemm::GemmArgs {
+			a: dy, b: &self.y, c: gradients.da, extra: gemm::NoExtraArgs::new(),
+		}, &[dy_ready])?;
+		let replay = kernels.attention.add_replay(
+			graph, self.attention_args(scratch, None), gradients, &[da_done],
+		)?;
+		graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
+			a: dy, b: &scratch.out, c: &self.y, extra: opt.args(grad_scale),
+		}, &[replay])?;
+		Ok(replay)
+	}
 }
 
 impl FfnLayer {
-	/// Load the two files in layer_N/ffn.
-	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize) -> Result<Self> {
+	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, train: bool) -> Result<Self> {
+		let f_shape = [2 * F_WIDTH, dim];
+		let y_shape = [dim, F_WIDTH];
+		let optimizer = if train {
+			let state = dir.join("lion");
+			if !state.is_dir() {
+				return Err(invalid_data(format!(
+					"Missing {}. Run python init_model.py --add-ffn-lion for this model", state.display(),
+				)).into());
+			}
+			Some(FfnOptimizer {
+				f: LionState::load(&state, "f_", device, f_shape)?,
+				y: LionState::load(&state, "y_", device, y_shape)?,
+			})
+		} else {
+			None
+		};
 		Ok(Self {
-			f: load_tensor(dir, "f", device, [2 * F_WIDTH, dim], DType::Int8)?,
-			y: load_tensor(dir, "y", device, [dim, F_WIDTH], DType::Int8)?,
+			f: load_tensor(dir, "f", device, f_shape, DType::Int8)?,
+			y: load_tensor(dir, "y", device, y_shape, DType::Int8)?,
+			optimizer,
 		})
 	}
 
@@ -295,8 +394,7 @@ impl FfnLayer {
 		Ok(graph.add_kernel(&kernels.y, y_args, &[f])?)
 	}
 
-	/// Replace dY with dX at its existing per-token scale. Wait for both
-	/// returned nodes before reusing the gradient scale or replay workspace.
+	/// Replace dY with dX at its existing scale and update both weights in place.
 	pub fn add_backward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
@@ -307,28 +405,25 @@ impl FfnLayer {
 		dy: &'a Tensor,
 		grad_scale: &'a Tensor,
 		deps: &[Node],
-	) -> Result<[Node; 2]> {
+	) -> Result<Node> {
+		let opt = self.optimizer.as_ref().ok_or_else(|| invalid_data("FFN backward requires Lion state".into()))?;
 		let dz = &bwd.factors_or_dz;
 		let replay = self.add_geglu(graph, kernels, x, scratch, Some(dz), deps)?;
-		let dw_y = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
-			a: dy, b: &scratch.f, c: &bwd.dw_y,
-			extra: gemm::WeightGradExtraArgs { grad_scale },
-		}, &[replay])?;
-		// Each dF tile preloads its own factors before overwriting them.
-		// Both dZ consumers undo its fixed storage scale in their epilogues.
+		// Read W_y before updating it. Each dF tile preloads its factors before overwriting them.
 		let df = graph.add_kernel(&bwd.df_kernel, gemm::GemmArgs {
 			a: dy, b: &self.y, c: dz,
 			extra: gemm::GeGluExtraArgs { backvec: Some(dz) },
 		}, &[replay])?;
-		let dw_f = graph.add_kernel(&bwd.dw_f_kernel, gemm::GemmArgs {
-			a: dz, b: x, c: &bwd.dw_f,
-			extra: gemm::WeightGradExtraArgs { grad_scale },
+		let dw_y = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
+			a: dy, b: &scratch.f, c: &self.y, extra: opt.y.args(grad_scale),
 		}, &[df])?;
-		// dX may run alongside dW_f once both readers of dY have finished.
+		// dX overwrites dY after its last reader and consumes the old W_f.
 		let dx = graph.add_kernel(&bwd.dx_kernel, gemm::GemmArgs {
 			a: dz, b: &self.f, c: dy,
 			extra: gemm::NoExtraArgs::new(),
-		}, &[df, dw_y])?;
-		Ok([dx, dw_f])
+		}, &[dw_y])?;
+		Ok(graph.add_kernel(&bwd.dw_f_kernel, gemm::GemmArgs {
+			a: dz, b: x, c: &self.f, extra: opt.f.args(grad_scale),
+		}, &[dx])?)
 	}
 }

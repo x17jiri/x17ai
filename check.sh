@@ -7,6 +7,9 @@ echo "" > "$out"
 
 python verify_positional_heads.py
 python verify_output_projections.py
+python verify_attn_y_bwd.py
+python verify_attn_replay.py
+python verify_attn_dq.py
 python verify_ffn_dw_y.py
 python verify_ffn_df.py
 python verify_ffn_dw_f.py

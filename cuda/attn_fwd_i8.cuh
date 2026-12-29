@@ -56,14 +56,14 @@ struct AttnForward {
 	static_assert(O_STRIDE >= N_HEADS * HEAD_DIM);
 	static_assert((KV_STRIDE % 16 == 0 && O_STRIDE % 16 == 0));
 	static_assert(HEAD_DIM % 32 == 0, "HEAD_DIM must be divisible by 32");
-	static_assert(
-		(HEADS_PER_KERNEL * HEAD_DIM * sizeof(FixedI8)) % 128 == 0,
-		"HEADS_PER_KERNEL must make grouped i8 rows 128B aligned"
-	);
 
 	static constexpr usize HEAD_TILES = HEAD_DIM / 32;
 	static constexpr usize HEAD_GROUP_DIM = HEADS_PER_KERNEL * HEAD_DIM;
 	static constexpr usize PRELOAD_DIM = 2 * HEAD_GROUP_DIM;
+	static_assert(PRELOAD_DIM % 128 == 0, "Grouped KV rows must be a multiple of 128 bytes");
+	// The shared-memory swizzle needs a 128-byte stride even when two
+	// 32-channel heads only copy 64 bytes of Q per row.
+	static constexpr usize Q_SMEM_STRIDE = (HEAD_GROUP_DIM + 127) / 128 * 128;
 
 	static constexpr usize Q_WARPS = 4;
 	static constexpr usize KV_WARPS = 1;
@@ -77,9 +77,16 @@ struct AttnForward {
 
 	static constexpr usize OWNED_ROWS = Q_PER_WARP / 8;
 
+	struct Replay {
+		const b8::E4m3 *da;
+		const f32 *scale;
+		f16 *g;
+		f32 *dz;
+	};
+
 	static constexpr usize SMEM_BYTES =
 		KV_PER_STEP * PRELOAD_DIM * GMEM_PRELOAD
-		+ Q_PER_BLOCK * HEAD_GROUP_DIM;
+		+ Q_PER_BLOCK * Q_SMEM_STRIDE;
 
 	// Mask the upper-triangular part of a 16x16 score tile (current key and future keys).
 	// A token does NOT attend to itself so the diagonal is masked as well.
@@ -298,6 +305,45 @@ struct AttnForward {
 		return math::fast::rsqrt(math::fma(sq, FACTOR, RMS_EPS));
 	}
 
+	// Each group of four lanes owns one head row, four consecutive columns
+	// per lane in each 16-column tile. H is the ungated normalized output.
+	template<bool LEARNED>
+	X17_DEVICE void gate_backward(
+		Replay replay, usize token, usize head, f32 gate, const f32 (&h)[HEAD_DIM / 16][4]
+	) {
+		const usize lane = threadIdx.x % 4;
+		const usize base = token * O_STRIDE + head * HEAD_DIM + lane * 4;
+		f32 da[HEAD_DIM / 16][4];
+		f32 dot = 0;
+		X17_UNROLL for (usize i = 0; i < HEAD_DIM / 16; ++i) {
+			union { u32 word; b8::E4m3 codes[4]; } grad;
+			grad.word = *reinterpret_cast<const u32 *>(replay.da + base + i * 16);
+			X17_UNROLL for (usize j = 0; j < 4; ++j) {
+				da[i][j] = b8::e4m3_to_f32(grad.codes[j]);
+				dot = math::fma(da[i][j], h[i][j], dot);
+			}
+		}
+		dot += shuffle_xor_sync(dot, 1);
+		dot += shuffle_xor_sync(dot, 2);
+		if (lane == 0) replay.dz[token * N_HEADS + head] = dot * (gate * replay.scale[token]) * (1.0f - gate);
+
+		// The learned head RRMS is already folded into saved_m. Positional
+		// V was normalized in the KV projection and only needs the gate here.
+		const f32 mean = dot * f32(1.0 / HEAD_DIM);
+		// Defer the per-token decode multiplier to the consumers of G.
+		struct alignas(8) Four { f16 x[4]; };
+		X17_UNROLL for (usize i = 0; i < HEAD_DIM / 16; ++i) {
+			Four g;
+			X17_UNROLL for (usize j = 0; j < 4; ++j) {
+				f32 x = da[i][j];
+				if constexpr (LEARNED) x = math::fma(-mean, h[i][j], x);
+				g.x[j] = __float2half_rn(x * gate);
+			}
+			*reinterpret_cast<Four *>(replay.g + base + i * 16) = g;
+		}
+	}
+
+	template<bool REPLAY>
 	X17_DEVICE void combine_and_store(
 		b32::Fragment_16x32<f32> (&rO_f32)[HEADS_PER_KERNEL][HEAD_TILES],
 		f32 (&maxima)[HEADS_PER_KERNEL][OWNED_ROWS],
@@ -307,7 +353,8 @@ struct AttnForward {
 		const bf16 *gate_logits,
 		f32 *saved_m,
 		usize seq_len,
-		usize i_head_base
+		usize i_head_base,
+		Replay replay
 	) {
 		static_assert(KV_WARPS == 1, "current algorithm doesn't reduce over KV warps");
 		static_assert(OWNED_ROWS == 2);
@@ -321,14 +368,34 @@ struct AttnForward {
 			// multiplier into the base-2 offset, as in AttnRes.
 			const f32 top_rrms = output_rrms(rO_f32[h], 0);
 			const f32 bot_rrms = output_rrms(rO_f32[h], 1);
-			top_m[h] = maxima[h][0] - math::fast::logb(top_rrms);
-			bot_m[h] = maxima[h][1] - math::fast::logb(bot_rrms);
+			if constexpr (!REPLAY) {
+				top_m[h] = maxima[h][0] - math::fast::logb(top_rrms);
+				bot_m[h] = maxima[h][1] - math::fast::logb(bot_rrms);
+			}
 			// The accumulator uses V codes at ×8. Only the final store uses A's scale.
 			constexpr f32 TO_OUTPUT = f32(OUT_SCALE / (PROB_SCALE * b8::FIXED_I8_SCALE));
 			// Gate after RMSNorm. Keep the saved offset ungated for backward.
 			const bf16 *gate = gate_logits + (q_start + tid / 4) * N_HEADS + i_head_base + h;
-			const f32 top_rescale = top_rrms * TO_OUTPUT * math::fast::sigmoid(f32(gate[0]));
-			const f32 bot_rescale = bot_rrms * TO_OUTPUT * math::fast::sigmoid(f32(gate[8 * N_HEADS]));
+			const f32 top_gate = math::fast::sigmoid(f32(gate[0]));
+			const f32 bot_gate = math::fast::sigmoid(f32(gate[8 * N_HEADS]));
+			const f32 top_rescale = top_rrms * TO_OUTPUT * top_gate;
+			const f32 bot_rescale = bot_rrms * TO_OUTPUT * bot_gate;
+			if constexpr (REPLAY) {
+				X17_UNROLL for (usize row = 0; row < OWNED_ROWS; ++row) {
+					const f32 factor = (row ? bot_rrms : top_rrms)
+						* f32(1.0 / (PROB_SCALE * b8::FIXED_I8_SCALE));
+					f32 norm[HEAD_DIM / 16][4];
+					X17_UNROLL for (usize i = 0; i < HEAD_DIM / 16; ++i) {
+						const auto &v = rO_f32[h][i / 2].h16x16[i % 2].v8x16[row];
+						X17_UNROLL for (usize j = 0; j < 2; ++j) {
+							norm[i][2*j] = v.h8x8[j].get0() * factor;
+							norm[i][2*j+1] = v.h8x8[j].get1() * factor;
+						}
+					}
+					gate_backward<true>(replay, q_start + tid / 4 + 8 * row,
+						i_head_base + h, row ? bot_gate : top_gate, norm);
+				}
+			}
 
 			X17_UNROLL for (usize i = 0; i < HEAD_TILES; ++i) {
 				X17_UNROLL for (usize j = 0; j < 2; ++j) {
@@ -344,7 +411,7 @@ struct AttnForward {
 		//    - tid % 4 == 0: write the offset for "top"
 		//    - tid % 4 == 2: write the offset for "bot"
 		//    - otherwise: don't write anything
-		if (saved_m != nullptr && (tid & 1) == 0) {
+		if (!REPLAY && saved_m != nullptr && (tid & 1) == 0) {
 			X17_UNROLL for (usize h = 0; h < HEADS_PER_KERNEL; h++) {
 				f32 *head_m = saved_m + seq_len * (i_head_base + h);
 				head_m[q_start + (tid / 4) + ((tid & 2) * 4)] =
@@ -355,14 +422,15 @@ struct AttnForward {
 		b8::store(rO, gOut_block, q_warp_idx * Q_PER_WARP, 0);
 	}
 
+	template<usize WIDTH>
 	static X17_DEVICE void async_load_kv(
-		GMatrixDynSize<FixedI8, 2 * HEAD_GROUP_DIM> gKV,
-		b8::SMatrixEvenOdd<FixedI8, KV_PER_STEP * GMEM_PRELOAD, PRELOAD_DIM> preload,
+		GMatrixDynSize<FixedI8, WIDTH> gKV,
+		b8::SMatrixEvenOdd<FixedI8, KV_PER_STEP * GMEM_PRELOAD, WIDTH> preload,
 		usize p, usize kv_end
 	) {
 		if (p < kv_end) {
 			auto preload_tile = tile_m<KV_PER_STEP>(preload, p % GMEM_PRELOAD);
-			async_load<THREADS_PER_BLOCK, KV_PER_STEP, PRELOAD_DIM>(
+			async_load<THREADS_PER_BLOCK, KV_PER_STEP, WIDTH>(
 				threadIdx.x,
 				gKV, p * KV_PER_STEP, 0,
 				preload_tile, 0, 0
@@ -395,6 +463,35 @@ struct AttnForward {
 		}
 	}
 
+	X17_DEVICE void replay_positional_heads(
+		usize head_base, const FixedI8 *kv, const FixedI8 *sink_v, const bf16 *gate_logits,
+		FixedI8 *out, Replay replay
+	) {
+		constexpr usize KV_PREFIX = 2 * LEARNED_HEADS * HEAD_DIM;
+		X17_UNROLL for (usize i = threadIdx.x / 4; i < Q_PER_BLOCK * HEADS_PER_KERNEL; i += THREADS_PER_BLOCK / 4) {
+			const usize token = blockIdx.x * Q_PER_BLOCK + i / HEADS_PER_KERNEL;
+			const usize head = head_base + i % HEADS_PER_KERNEL;
+			const usize lag = head - LEARNED_HEADS;
+			const usize col = head * HEAD_DIM;
+			const FixedI8 *src = token < lag ? sink_v + col
+				: kv + (token - lag) * KV_STRIDE + KV_PREFIX + lag * HEAD_DIM;
+			const f32 gate = math::fast::sigmoid(f32(gate_logits[token * N_HEADS + head]));
+			f32 norm[HEAD_DIM / 16][4];
+			X17_UNROLL for (usize j = 0; j < HEAD_DIM / 16; ++j) {
+				usize offset = 16 * j + (threadIdx.x % 4) * 4;
+				union { u32 word; i8 codes[4]; } v;
+				v.word = *reinterpret_cast<const u32 *>(src + offset);
+				X17_UNROLL for (usize k = 0; k < 4; ++k) {
+					norm[j][k] = f32(v.codes[k]) * f32(1.0 / OUT_SCALE);
+					v.codes[k] = b8::f32_to_fixedi8(f32(v.codes[k]) * gate);
+				}
+				*reinterpret_cast<u32 *>(out + token * O_STRIDE + col + offset) = v.word;
+			}
+			gate_backward<false>(replay, token, head, gate, norm);
+		}
+	}
+
+	template<bool REPLAY = false>
 	X17_DEVICE void run(
 		usize seq_len, FixedI8 *gQ_ptr, FixedI8 *gKV_ptr,
 		FixedI8 const *gSinkK_ptr,
@@ -403,14 +500,18 @@ struct AttnForward {
 		bf16 const *gate_logits,
 		FixedI8 *gOut_ptr,
 		f32 *saved_m,
-		usize window_size
+		usize window_size,
+		Replay replay = {}
 	) {
 		static_assert(KV_WARPS == 1, "current algorithm doesn't reduce over KV warps");
 		usize i_head_group = blockIdx.y;
 		usize i_head_base = i_head_group * HEADS_PER_KERNEL;
 		if constexpr (LEARNED_HEADS < N_HEADS) {
 			if (i_head_base >= LEARNED_HEADS) {
-				gate_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gate_logits, gOut_ptr);
+				if constexpr (REPLAY)
+					replay_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gate_logits, gOut_ptr, replay);
+				else
+					gate_positional_heads(i_head_base, gKV_ptr, gSinkV_ptr, gate_logits, gOut_ptr);
 				return;
 			}
 		}
@@ -425,7 +526,7 @@ struct AttnForward {
 		usize q_warp_idx = threadIdx.x / WARP_SIZE;
 		usize tid = threadIdx.x % WARP_SIZE;
 		b8::SMatrixEvenOdd<FixedI8, KV_PER_STEP * GMEM_PRELOAD, PRELOAD_DIM> sPreload{smem};
-		b8::SMatrix<FixedI8, Q_PER_BLOCK, HEAD_GROUP_DIM> sQ{sPreload._ptr + sPreload.bytes()};
+		b8::SMatrix<FixedI8, Q_PER_BLOCK, Q_SMEM_STRIDE> sQ{sPreload._ptr + sPreload.bytes()};
 
 		// Load Q from GMEM to SMEM (committed with the first KV preload).
 		usize q_block_idx = blockIdx.x;
@@ -629,7 +730,7 @@ struct AttnForward {
 		}
 
 		GMatrix<FixedI8, Q_PER_BLOCK, HEAD_GROUP_DIM> gOut_block = gO.template tile_m<Q_PER_BLOCK>(q_block_idx);
-		combine_and_store(
+		combine_and_store<REPLAY>(
 			rO_f32,
 			maxima,
 			q_start,
@@ -638,7 +739,8 @@ struct AttnForward {
 			gate_logits,
 			saved_m,
 			seq_len,
-			i_head_base
+			i_head_base,
+			replay
 		);
 	}
 };

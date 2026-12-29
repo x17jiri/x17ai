@@ -50,10 +50,28 @@ The KV projection writes FP32 multipliers for learned K and positional V.
 Attention saves one FP32 [folded offset](#learned-head-output-rmsnorm)
 per learned head and token.
 The runner also saves the GeGLU factors for the
-[FFN backward checks](backward.md). It supplies a deterministic FP8
-`dY` fixture with per-token FP32 scales for the standalone FFN check.
-The stack computes the last FFN `dY` with
+[FFN backward checks](backward.md). Both standalone projection checks
+use the same deterministic FP8 `dY` fixture with per-token FP32 scales.
+The stack computes separate FFN and attention gradients with
 [AttnRes backward](backward.md#full-attnres-backward).
+
+### Attention output projection backward
+
+Let `dY_fp8` be the E4M3 values of the incoming gradient, `s` its per-token
+decode multiplier, and `A` and `W_y` the stored INT8 codes.
+
+```text
+attn_d_a          dA_fp8 = E4M3(dY_fp8 @ W_y / (8 × sqrt(ATTN_WIDTH)))
+                  dA     = s × dA_fp8
+attn_d_y_weights  dW_y   = BF16(s × dY_fp8)ᵀ @ A / (16 × sqrt(ATTN_WIDTH))
+```
+
+`dA` is the gradient of the gated, normalized head outputs. Its GEMM
+reduces over channels, so the token scale stays outside the product.
+`dW_y` reduces over tokens and applies the scale in the gradient loader.
+Both GEMMs accumulate in FP32. Between them the graph replays attention
+to regenerate A and differentiate the gate and output RMSNorm. The weight
+GEMM updates the decoded weights with [Lion](backward.md#fused-lion-update).
 
 ### FFN output weight gradient
 
@@ -122,7 +140,7 @@ X_i8             [tokens, MODEL_DIM]       INT8 ×8
 dW_f             [2 * F_WIDTH, MODEL_DIM]  FP32
 ```
 
-Both weight gradients use the same tiled transpose and FP32 writer.
+Both weight gradients use the same tiled transpose and FP32 accumulation.
 For `dW_f`, the second loader expands signed INT8 bytes to BF16. The
 writer folds the inverse storage factor into the input scale after
 accumulation. Each pair of
@@ -153,6 +171,17 @@ can differ from 8 and it has no fixed bound of 448 before rounding.
 The next AttnRes step decodes `dX` and chooses fresh scales for G and dY.
 [`verify_ffn_dx.py`](../verify_ffn_dx.py) checks the stored codes and
 decoded gradient against PyTorch autograd.
+
+### FFN Lion updates
+
+The standalone runner stores both gradients in FP32 for verification.
+With `--lion`, the stack uses [`b32::LionMatrixWriter`](../cuda/gemm_b32.cuh)
+for both weight gradients. Each thread reduces over all tokens for its
+weights, then updates the INT8 codes, signed INT16 remainders and BF16
+momenta in place. The update uses the [vocabulary Lion equations](backward.md#fused-lion-update).
+Each input gradient must read the pre-update weights, so the graph runs
+`dF → update W_y → dX → update W_f`. The two updates share the original
+token scales and leave the scale buffer intact until AttnRes consumes dX.
 
 ## Stack with Full Attention Residuals
 
@@ -193,8 +222,12 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
     └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (E4M3 + FP32 scale)
          ├─ optional AttnRes backward → final FFN dY (E4M3 + FP32 scale), dQ[63] (FP32)
-         │    └─ FFN replay and backward → dW_y, dW_f (FP32), dX (E4M3 + same scale)
+         │    └─ FFN replay and backward → update W_y and W_f, dX (E4M3 + same scale)
          │         └─ AttnRes backward → last attention dY (E4M3 + FP32 scale), dQ[62] (FP32)
+         │              └─ Attention projection backward → dA (E4M3 + same scale)
+         │                   └─ Attention replay → A (INT8 ×16), G (FP16 + same scale), dz (FP32)
+         │                        ├─ A and dY → update attention W_y
+         │                        └─ G, Q, KV and offsets → dQ (FP16), dTemperature (FP32)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -211,11 +244,10 @@ precedes the next AttnRes node, so the history prefix is complete before
 the next layer reuses X and scratch space. The Q, gate and KV projections
 all depend on the same AttnRes node and write separate buffers. They can
 overlap, and attention waits for all three.
-Each attention kernel feeds both its output projection and a download of
-the pre-projection INT8 result A to pinned host RAM. The next attention
-kernel waits for this download before overwriting A. The output projection,
-FFN and next layer's Q, gate and KV projections can overlap the transfer. Graph completion
-waits for all downloads, including the final FFN output.
+After each attention output projection reads A, the next layer is free
+to overwrite that workspace. Only the diagnostic tests request attention
+downloads. The normal graph downloads the final FFN output and, when
+the vocabulary head runs, the per-token loss.
 
 ### Single-query forward
 
@@ -279,18 +311,27 @@ one workspace across layers for the normalized input and branch tensors.
 | AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Replay X using the cached statistics |
 | Q and gate projections | Write Q and BF16 gate logits to scratch | Recompute both from X |
 | KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
-| Attention | Download A to pinned RAM and keep folded attention offsets on GPU | Restore A from RAM or recompute it |
+| Attention | Keep folded offsets, reuse A after the output projection | Replay A and compute G and dz in the epilogue |
 | FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
 | Output projection | Append Y to history | Skip this projection |
 
-At 16,384 tokens and width 2,048, each A occupies 32 MiB. The 32 attention
-layers share one GPU buffer and use 1 GiB total on the host. Restoring A
-for backward is pending. Pass `None` for the GeGLU factors on the initial pass.
+The 32 attention layers share one 32 MiB INT8 output buffer at 16,384
+tokens and width 2,048. The last layer retains Q, packed KV and gate
+logits in scratch through the FFN backward pass. Earlier layers will
+need to recompute them from their AttnRes inputs.
 
-During backward, replay AttnRes on the original history prefix and rerun
-just the active branch. Restoring A supplies the input for the output
-projection's weight gradient. The [gate gradient](backward.md#attention-backward-precision)
-still needs the normalized head values before gating and INT8 rounding.
+Attention replay repeats the original INT8 attention scan with the
+same running maxima, U8 rounding and sink contributions. The epilogue
+uses the FP32 normalized head in registers for [gate and RMSNorm
+backward](backward.md#attention-backward-precision). It regenerates A
+with the forward rounding path and leaves the original folded offsets
+unchanged. Positional heads read V from the appropriate lag or sink.
+At the default dimensions FP16 G reuses the GeGLU factor workspace and
+FP32 dz reuses the AttnRes query reduction workspace. The [attention
+query kernel](backward.md#attention-query-and-temperature-gradients) applies
+the per-token scale of G in its epilogue. It writes 60 MiB of FP16 query
+gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
+
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
@@ -300,7 +341,7 @@ key multiplier becomes the FP32 decode scale. The gathered dY reuses
 the dX workspace and has its own per-token scale. Earlier layers can
 still read G and replay the live history prefix.
 
-The stack currently replays the final FFN only. With the standard test
+The stack currently replays the final FFN and the last attention scan. With the standard test
 inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
 KV, A and F byte for byte with and without the optional writes. It also
 checks that overwriting the factors produces exactly the same preactivation
@@ -336,6 +377,12 @@ Apply the same RMS normalization and INT8 rounding as in the single-query
 kernel after the final merge.
 
 ## INT8 attention
+
+Forward and replay process two heads and 64 query tokens per block.
+Each pair of 32-channel heads fills one 128-byte KV row. The double
+buffer for 16 KV rows per step takes 4 KiB. Each Q row copies 64 bytes
+into a 128-byte shared-memory row for the swizzled load, bringing total
+shared memory to 12 KiB per block.
 
 Each learned head holds 32 K codes at ×16 followed by 32 V codes at ×8.
 Per-head RMSNorm bounds each K and A component by √32, so ×16 fits in signed

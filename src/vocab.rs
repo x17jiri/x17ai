@@ -7,23 +7,18 @@ use std::rc::Rc;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
 use x17ai::device::cuda::graph::{CudaGraph, Node, PinnedCPUDevice};
-use x17ai::device::cuda::vocab::{DIM, Lion, VOCAB, VocabArgs, VocabKernel, VocabOp};
+use x17ai::device::cuda::vocab::{DIM, VOCAB, VocabArgs, VocabKernel, VocabOp};
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
-use super::layers::load_tensor;
+use super::layers::{LionState, load_tensor};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-struct Optimizer {
-	remainder: Tensor,
-	momentum: Tensor,
-}
 
 pub struct VocabHead {
 	kernel: VocabKernel,
 	weights: Tensor,
-	optimizer: Option<Optimizer>,
+	optimizer: Option<LionState>,
 	host_targets: Tensor,
 	targets: Tensor,
 	lse: Tensor,
@@ -46,10 +41,7 @@ impl VocabHead {
 		let tokens = host_targets.elems();
 		let load = |name, dtype| load_tensor(dir, name, device, [VOCAB, DIM], dtype);
 		let optimizer = if lion {
-			Some(Optimizer {
-				remainder: load("remainder", DType::Int16)?,
-				momentum: load("momentum", DType::Bf16)?,
-			})
+			Some(LionState::load(dir, "", device, [VOCAB, DIM])?)
 		} else {
 			None
 		};
@@ -98,12 +90,7 @@ impl VocabHead {
 				args(VocabOp::BackwardLion {
 					remainder: &opt.remainder,
 					momentum: &opt.momentum,
-					params: Lion {
-						lr: 1e-4,
-						beta1: 0.9,
-						beta2: 0.99,
-						decay: 0.1,
-					},
+					params: super::LION,
 				}),
 				&[forward],
 			)?;
