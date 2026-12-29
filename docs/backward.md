@@ -77,7 +77,7 @@ The graph runs the following sequence for the last attention layer.
 ```text
 dY → attn_d_a → attention replay → attn_d_y_weights_lion
                      ├─ A   INT8 ×16, consumed by the weight gradient
-                     ├─ G   FP16 + dY scale → attn_dq → FP16 dQ, FP32 temperature partials
+                     ├─ G   BF16 → attn_dq → FP16 dQ, FP32 temperature partials
                      └─ dz  FP32, for the gate projection
 ```
 
@@ -89,9 +89,10 @@ original folded offsets intact, differentiates the gate and learned-head
 RMSNorm in registers, and regenerates the gated INT8 output. The stack
 stores no pre-gate head tensor or pinned attention outputs.
 
-The gate gradient `dz` includes the incoming token scale. The projected
-gradient `G` keeps the same scale as `dA`, so its consumers must apply
-the multiplier once. At 16,384 tokens the FP16 `G` uses the 64 MiB occupied
+Replay applies the per-token scale of `dA` to both `G` and `dz` before
+storing them. The query kernel reads `G` directly. This also puts the
+scale inside the sum over receivers needed for dK and dV.
+At 16,384 tokens the BF16 `G` uses the 64 MiB occupied
 earlier by GeGLU factors and their gradients. The 4 MiB FP32 `dz` reuses
 the AttnRes query reduction scratch.
 Both must be consumed before those buffers are reused at the next depth.
@@ -123,14 +124,15 @@ dQ[t]   = temperature[h] × a[t] × R[t]
 dTemperature[h] = sum_t(a[t] × dot(Q[t], R[t]))
 ```
 
-The score product uses INT8 MMA. The other products use FP16 MMA with
-FP32 accumulation. The kernel leaves V and K at ×8 and ×16, keeps G at
-the incoming scale and folds all three corrections into the epilogue.
+The score product uses INT8 MMA. The kernel uses BF16 MMA for `G @ Vᵀ`
+and FP16 MMA for `dS @ K`, both with FP32 accumulation. It leaves V and K
+at ×8 and ×16 and folds both corrections into the epilogue.
 There is no global score matrix. The epilogue computes the temperature
 partial before rounding dQ, including when temperature is zero. One warp
 per head reduces the partials in fixed order and writes zero for each
 positional head. Only the gradients are computed here. The temperature
-optimizer and Q projection backward are pending.
+optimizer and Q projection backward are pending. See the
+[temperature monitoring plan](../notes.md#attention-temperature-and-gradient-noise).
 
 With 16,384 tokens and 60 learned heads, decoded FP16 dQ takes 60 MiB.
 The FP32 partials take 240 KiB and the 64 final gradients take 256 bytes.
@@ -287,8 +289,8 @@ cancel a factor.
 
 | Stage | Status and dependencies |
 |---|---|
-| Learned attention heads | **Partial.** [dQ and dTemperature](#attention-query-and-temperature-gradients) are implemented. dK and dV, including sink gradients, still need the folded offsets and scaled G. [Check weight quantization](#attention-backward-precision) for dV. |
-| Fixed positional heads | **Pending.** Decode the already gated `G` with the receiver scale and route it to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
+| Learned attention heads | **Partial.** [dQ and dTemperature](#attention-query-and-temperature-gradients) are implemented. dK and dV, including sink gradients, will use the folded offsets and stored BF16 G. [Check weight quantization](#attention-backward-precision) for dV. |
+| Fixed positional heads | **Pending.** Route the already gated and scaled `G` to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
 | Q, gate and KV projections | **Pending.** Use replayed `dz` for the gate weight and input gradients. Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute Q and KV weight gradients and sum all three input contributions. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
@@ -343,10 +345,8 @@ Forward rounds real-token weights at ×255 against each tile's running
 maximum. A final offset cannot recover that rounding exactly. Compare
 reconstructed and replayed weights against autograd before choosing a
 backward quantization scale. Check diffuse attention, nearly cancelling
-values and gradients of the per-head temperature. These formulas use
-decoded G. The stored FP16 values still require
-the incoming per-token scale. For dK and dV that scale belongs inside
-the sum over receivers.
+values and gradients of the per-head temperature. Use the stored BF16 G
+directly in these formulas. Replay already applied the receiver scale.
 
 ## Verification
 
@@ -381,8 +381,9 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 - The [query check](../verify_attn_dq.py) differentiates the online U8 forward
   with straight-through rounding on sampled rows and checks the temperature
   reduction using `temperature × dTemperature = sum(Q × dQ)`. Run
-  `python verify_attn_dq.py --full` for autograd on every token and an
-  independent check of the complete temperature gradient.
+  `python verify_attn_dq.py --full` for autograd on every token and the
+  number of learned heads whose temperature gradient changes sign. A second
+  reference starts from the stored BF16 G to isolate the query kernel's error.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then measures the combined error from both FP8 roundings.
 - [Output weights](../verify_ffn_dw_y.py) and [input weights](../verify_ffn_dw_f.py)

@@ -54,10 +54,10 @@ void replay(
 extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
 void attn_dq(
 	usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
-	const f32 *temperature, const f32 *saved_m, const f16 *g, const f32 *scale,
+	const f32 *temperature, const f32 *saved_m, const bf16 *g,
 	f16 *dq, f32 *partials, usize window
 ) {
-	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, scale, dq, partials, window);
+	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, dq, partials, window);
 }
 
 // One warp per head, with one partial per 16 receivers.

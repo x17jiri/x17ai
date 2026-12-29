@@ -26,7 +26,7 @@ pub struct AttnLayer {
 	pub y_optimizer: Option<LionState>,
 	sinks_k: Tensor,
 	sinks_v: Tensor,
-	temperature: Tensor,
+	pub temperature: Tensor,
 }
 
 pub struct LionState {

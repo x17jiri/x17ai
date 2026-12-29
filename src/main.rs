@@ -258,7 +258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	// Keep the initial A for the byte-for-byte replay check.
 	let replay_a = Tensor::new_empty(attn_out.shape(), DType::Int8, device.clone())?;
-	let attn_g = Tensor::new_empty(attn_out.shape(), DType::F16, device.clone())?;
+	let attn_g = Tensor::new_empty(attn_out.shape(), DType::Bf16, device.clone())?;
 	let attn_dz = Tensor::new_empty(gate_logits.shape(), DType::F32, device.clone())?;
 	let replay_timer = CudaTimer::new(&device)?;
 	replay_timer.start()?;
@@ -274,7 +274,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let dq_timer = CudaTimer::new(&device)?;
 	dq_timer.start()?;
 	attn_kernel.dq(attn_args, attn::AttnDQArgs {
-		g: &attn_g, scale: &dy_scale, dq: &attn_dq, partials: &dt_partials, d_temperature: &attn_dt,
+		g: &attn_g, dq: &attn_dq, partials: &dt_partials, d_temperature: &attn_dt,
 	})?;
 	dq_timer.stop()?;
 
@@ -370,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	kv_rrms.save_safetensors_file(output_path("kv_rrms_f32.safetensors"))?;
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
 	replay_a.save_safetensors_file(output_path("attn_replay_i8.safetensors"))?;
-	attn_g.save_safetensors_file(output_path("attn_g_f16.safetensors"))?;
+	attn_g.save_safetensors_file(output_path("attn_g_bf16.safetensors"))?;
 	attn_dq.save_safetensors_file(output_path("attn_d_q_f16.safetensors"))?;
 	attn_dt.save_safetensors_file(output_path("attn_d_temperature_f32.safetensors"))?;
 	attn_dz.save_safetensors_file(output_path("attn_d_gate_f32.safetensors"))?;
@@ -518,7 +518,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("stored:");
 	println!("\t{}", output_path("attn_d_a_f8.safetensors").display());
 	println!("\t{}", output_path("attn_replay_i8.safetensors").display());
-	println!("\t{}", output_path("attn_g_f16.safetensors").display());
+	println!("\t{}", output_path("attn_g_bf16.safetensors").display());
 	println!("\t{}", output_path("attn_d_q_f16.safetensors").display());
 	println!("\t{}", output_path("attn_d_temperature_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_gate_f32.safetensors").display());

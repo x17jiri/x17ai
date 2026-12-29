@@ -225,7 +225,7 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          │    └─ FFN replay and backward → update W_y and W_f, dX (E4M3 + same scale)
          │         └─ AttnRes backward → last attention dY (E4M3 + FP32 scale), dQ[62] (FP32)
          │              └─ Attention projection backward → dA (E4M3 + same scale)
-         │                   └─ Attention replay → A (INT8 ×16), G (FP16 + same scale), dz (FP32)
+         │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
          │                        ├─ A and dY → update attention W_y
          │                        └─ G, Q, KV and offsets → dQ (FP16), dTemperature (FP32)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
@@ -326,10 +326,11 @@ uses the FP32 normalized head in registers for [gate and RMSNorm
 backward](backward.md#attention-backward-precision). It regenerates A
 with the forward rounding path and leaves the original folded offsets
 unchanged. Positional heads read V from the appropriate lag or sink.
-At the default dimensions FP16 G reuses the GeGLU factor workspace and
+Replay applies the per-token scale of dA before storing G and dz.
+At the default dimensions BF16 G reuses the GeGLU factor workspace and
 FP32 dz reuses the AttnRes query reduction workspace. The [attention
-query kernel](backward.md#attention-query-and-temperature-gradients) applies
-the per-token scale of G in its epilogue. It writes 60 MiB of FP16 query
+query kernel](backward.md#attention-query-and-temperature-gradients) reads
+G directly. It writes 60 MiB of FP16 query
 gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
 
 The linear output projection backward

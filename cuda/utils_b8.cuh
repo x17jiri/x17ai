@@ -20,6 +20,20 @@ namespace b8 {
 		return result;
 	}
 
+	// A BF16 mantissa holds the low seven bits. Form 128 + (x & 127),
+	// then subtract 128 for nonnegative bytes or 256 for negative bytes.
+	template<usize LO, usize HI>
+	X17_DEVICE u32 unpack_i8_bf16(u32 bytes) {
+		static_assert(LO < 4 && HI < 4);
+		u32 pair = __byte_perm(bytes, 0, 0x4040 | (HI << 8) | LO);
+		u32 x = 0x43004300u | (pair & 0x007f007fu);
+		u32 bias = 0x43004300u | (pair & 0x00800080u);
+		u32 result;
+		asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(result)
+			: "r"(bias), "r"(0xbf80bf80u), "r"(x));
+		return result;
+	}
+
 	template<typename T>
 	requires(sizeof(T) == 1)
 	union Fragment_8x16 {

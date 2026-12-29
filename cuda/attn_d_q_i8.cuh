@@ -17,6 +17,7 @@ struct AttnDQ {
 
 	using Preload = b8::SMatrixEvenOdd<FixedI8, STEP * PRELOAD, WIDTH>;
 	using Bytes = b8::Fragment_16x32<FixedI8>;
+	using BFloat = b16::Fragment_16x16<bf16>;
 	using Half = b16::Fragment_16x16<f16>;
 	using Float = b32::Fragment_16x16<f32>;
 	static constexpr usize SMEM_BYTES = STEP * PRELOAD * WIDTH;
@@ -35,11 +36,11 @@ struct AttnDQ {
 		}
 	}
 
-	static X17_DEVICE void expand_v(const b8::Fragment_16x16<FixedI8> &v, Half &dst) {
+	static X17_DEVICE void expand_v(const b8::Fragment_16x16<FixedI8> &v, BFloat &dst) {
 		X17_UNROLL for (usize r = 0; r < 2; ++r) {
 			u32 word = v.v8x16[r].data;
-			dst.sub[r][0].val = b8::unpack_i8_f16<0,1>(word);
-			dst.sub[r][1].val = b8::unpack_i8_f16<2,3>(word);
+			dst.sub[r][0].val = b8::unpack_i8_bf16<0,1>(word);
+			dst.sub[r][1].val = b8::unpack_i8_bf16<2,3>(word);
 		}
 	}
 
@@ -55,7 +56,7 @@ struct AttnDQ {
 
 	static X17_DEVICE void run(
 		usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
-		const f32 *temperature, const f32 *saved_m, const f16 *g, const f32 *scale,
+		const f32 *temperature, const f32 *saved_m, const bf16 *g,
 		f16 *dq, f32 *partials, usize window
 	) {
 		const usize head = blockIdx.y * HEADS;
@@ -75,7 +76,7 @@ struct AttnDQ {
 		}
 
 		Bytes rQ[HEADS][TILES];
-		Half rG[HEADS][2*TILES];
+		BFloat rG[HEADS][2*TILES];
 		Float accum[HEADS][2*TILES];
 		f32 offsets[HEADS][2], beta[HEADS][2], a[2];
 		X17_UNROLL for (usize r = 0; r < 2; ++r) {
@@ -141,7 +142,7 @@ struct AttnDQ {
 					load_fragment_pretrans(tile, 0, c, kt[i]);
 					mma_a_bt(rQ[h][i], k, scores);
 					X17_UNROLL for (usize j = 0; j < 2; ++j) {
-						Half rv;
+						BFloat rv;
 						expand_v(v.h16x16[j], rv);
 						mma_a_bt(rG[h][2*i+j], rv, dp);
 					}
@@ -182,7 +183,7 @@ struct AttnDQ {
 			X17_UNROLL for (usize r = 0; r < 2; ++r) {
 				usize t = row + 8*r;
 				// With the sink as the only source the head is independent of Q.
-				f32 factor = t == 0 ? 0.0f : scale[t] * a[r] * f32(1.0 / math::fast::logb_e);
+				f32 factor = t == 0 ? 0.0f : a[r] * f32(1.0 / math::fast::logb_e);
 				f32 grad = factor * temperature[head+h];
 				f32 dot = 0;
 				X17_UNROLL for (usize i = 0; i < 2*TILES; ++i) {

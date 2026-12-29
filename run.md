@@ -137,11 +137,13 @@ then runs the four FFN backward GEMMs with Lion fused into the two weight
 gradients. The last attention dY reuses the 32 MiB gradient buffer and
 64 KiB scale buffer. The graph computes dA using the old weights, replays
 the last attention scan and updates the attention output projection.
-Replay regenerates the gated INT8 output A and writes FP16 G at the
-incoming scale and a decoded FP32 gate logit gradient dz. In parallel with
+Replay regenerates the gated INT8 output A and applies the per-token scale
+before storing BF16 G and the FP32 gate logit gradient dz. In parallel with
 the output weight update, the graph computes the last attention layer's
 FP16 query gradient (60 MiB) and FP32 per-head temperature gradients.
-The query and temperature parameters remain unchanged.
+After timing the graph, `--lion` reports the temperature and gradient ranges
+for the final attention layer's learned heads. The query and temperature
+parameters remain unchanged.
 Earlier layers remain frozen. A and dA reuse the FFN replay input and
 activation buffers. G reuses the 64 MiB GeGLU factor and preactivation
 gradient buffer. At the default dimensions dz reuses the 4 MiB AttnRes
@@ -340,13 +342,15 @@ projection backward checks share the fixture in
 `ffn_d_y_f8.safetensors` and `ffn_d_y_scale_f32.safetensors`. To regenerate
 just this pair, run `python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
 After `cargo run`, `python verify_attn_replay.py` compares `attn_replay_i8`
-byte for byte with `attn_out_i8` and checks `attn_g_f16` and
+byte for byte with `attn_out_i8` and checks `attn_g_bf16` and
 `attn_d_gate_f32` against PyTorch. The check uses `attn_norm_f32.bin`
 from a full `new_block.py` run and is part of `check.sh`.
 The [dQ check](verify_attn_dq.py) uses `attn_d_q_f16` and
 `attn_d_temperature_f32`. The default check samples queries from every
 learned head. Run `python verify_attn_dq.py --full` to differentiate every
 receiver and compare the full temperature gradient using CUDA when available.
+It reports sign changes across learned heads and repeats the comparison
+starting from the stored BF16 G to isolate the effect of replay rounding.
 If the attention inputs and configuration are
 unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
 the saved attention activation and recompute its output projection.

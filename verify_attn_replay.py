@@ -26,7 +26,7 @@ def verify() -> None:
 	shape = (N_INPUTS, N_HEADS, HEAD_DIM)
 	da = load("attn_d_a_f8", ATTN_WIDTH, F8_DTYPE).view(shape)
 	logits = load("attn_gate_bf16", N_HEADS, torch.bfloat16)
-	g = load("attn_g_f16", ATTN_WIDTH, torch.float16).view(shape)
+	g = load("attn_g_bf16", ATTN_WIDTH, torch.bfloat16).view(shape)
 	dz = load("attn_d_gate_f32", N_HEADS, torch.float32)
 	scale = ffn_grad_scale(N_INPUTS)
 	h = torch.from_file("tmp/block_torch/attn_norm_f32.bin", size=a.numel(), dtype=torch.float32).view(shape)
@@ -44,10 +44,8 @@ def verify() -> None:
 		z = logits[rows].float().requires_grad_()
 		values = torch.cat((torch.nn.functional.rms_norm(x[:, :l], (HEAD_DIM,), eps=1e-20), x[:, l:]), dim=1)
 		out = values * z.sigmoid().unsqueeze(-1)
-		grad = da[rows].float()
+		grad = da[rows].float() * scale[rows, :, None]
 		ref_g, ref_dz = torch.autograd.grad(out, (x, z), grad)
-		# The dQ and dKV kernels decode G using this same scale.
-		ref_dz *= scale[rows]
 		for branch, heads in branches.items():
 			for name, actual, expected in (("G", g[rows], ref_g), ("dz", dz[rows], ref_dz)):
 				target = expected[:, heads]
@@ -61,7 +59,7 @@ def verify() -> None:
 	for (branch, name), (error, norm) in stats.items():
 		relative = (error / norm) ** 0.5
 		print(f"Attention replay {branch} {name} relative error {relative:.6g}")
-		if not relative < (0.0005 if name == "G" else 0.001):
+		if not relative < (0.002 if name == "G" else 0.001):
 			raise ValueError(f"unexpected {branch} {name} error")
 
 

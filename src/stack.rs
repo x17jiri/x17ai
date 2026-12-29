@@ -252,9 +252,9 @@ struct BackwardState {
 }
 
 impl BackwardState {
-	fn attn_dq_args<'a>(&'a self, scale: &'a Tensor) -> AttnDQArgs<'a> {
+	fn attn_dq_args(&self) -> AttnDQArgs<'_> {
 		AttnDQArgs {
-			g: &self.attn_g, scale, dq: &self.attn_dq, partials: &self.dt_partials,
+			g: &self.attn_g, dq: &self.attn_dq, partials: &self.dt_partials,
 			d_temperature: &self.attn_dt,
 		}
 	}
@@ -320,9 +320,9 @@ impl ForwardState {
 			// Replay follows both the FFN weight updates and the AttnRes query reduction.
 			// At the default dimensions these two workspaces fit G and dz exactly.
 			let attn_g = if F_WIDTH == ATTN_WIDTH {
-				ffn.factors_or_dz.view_dtype(DType::F16, &[tokens, ATTN_WIDTH])?
+				ffn.factors_or_dz.view_dtype(DType::Bf16, &[tokens, ATTN_WIDTH])?
 			} else {
-				new_matrix(tokens, ATTN_WIDTH, DType::F16)?
+				new_matrix(tokens, ATTN_WIDTH, DType::Bf16)?
 			};
 			let attn_dz = if partials.elems() == tokens * N_HEADS {
 				partials.view_dtype(DType::F32, &[tokens, N_HEADS])?
@@ -496,12 +496,18 @@ impl ForwardState {
 				let m = &self.cache.last().unwrap().saved_m;
 				kernels.attn.attention.add_dq(
 					&mut graph, attn.attention_args(&self.attn_scratch, Some(m)),
-					bwd.attn_dq_args(&head.grad_scale), &[replay],
+					bwd.attn_dq_args(), &[replay],
 				)?;
 			}
 		}
 		Ok(graph.instantiate()?)
 	}
+}
+
+fn floats(t: &Tensor) -> &[f32] {
+	assert!(t.is_on_cpu() && t.dtype() == DType::F32);
+	// SAFETY: All inputs are synchronized CPU tensors of contiguous FP32 values.
+	unsafe { std::slice::from_raw_parts(t.device_ptr().as_ptr::<f32>(), t.elems()) }
 }
 
 pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
@@ -544,10 +550,24 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 			"Mean next-token cross-entropy {loss:.6} nats over {} tokens",
 			head.host_loss.elems()
 		);
-		if lion {
+		if let Some(bwd) = &state.backward {
 			println!(
 				"Applied one Lion step to the vocabulary, final FFN and final attention output projection in memory. Reported loss precedes the update."
 			);
+			// Only the learned heads contribute. Read these small vectors outside graph timing.
+			let heads = model.config.learned_heads();
+			let temperature = model.pairs.last().unwrap().0.temperature.copy_to_cpu()?;
+			let dt = bwd.attn_dt.copy_to_cpu()?;
+			device.synchronize()?;
+			for (name, tensor) in [("temperature", &temperature), ("dTemperature", &dt)] {
+				let values = &floats(tensor)[..heads];
+				if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+					return Err(invalid_data(format!("non-finite {name} in final attention head {i}")).into());
+				}
+				let min = values.iter().copied().fold(f32::INFINITY, f32::min);
+				let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+				println!("Final attention {name} over {heads} learned heads [{min:.6e}, {max:.6e}]");
+			}
 		}
 	}
 	Ok(())
@@ -890,7 +910,7 @@ fn vocab_fixture() -> Result<()> {
 	)?;
 	kernels.attn.attention.dq(
 		attn.attention_args(&state.attn_scratch, Some(&state.cache.last().unwrap().saved_m)),
-		bwd.attn_dq_args(&head.grad_scale),
+		bwd.attn_dq_args(),
 	)?;
 	let direct_dq = bwd.attn_dq.copy_to_cpu()?;
 	let direct_dt = bwd.attn_dt.copy_to_cpu()?;
@@ -906,6 +926,8 @@ fn vocab_fixture() -> Result<()> {
 	assert!(floats(&graph_dt).iter().all(|x| x.is_finite()));
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
 	assert!(words(&graph_g) == words(&direct_g) && words(&graph_g).iter().any(|&v| v != 0));
+	assert_eq!(graph_g.dtype(), DType::Bf16);
+	assert!(words(&graph_g).iter().all(|&v| v & 0x7f80 != 0x7f80));
 	assert!(floats(&graph_dz) == floats(&direct_dz) && floats(&graph_dz).iter().any(|&v| v != 0.0));
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
 	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
@@ -928,11 +950,6 @@ fn vocab_fixture() -> Result<()> {
 		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f)?,
 	];
 
-	fn floats(t: &Tensor) -> &[f32] {
-		assert!(t.is_on_cpu() && t.dtype() == DType::F32);
-		// SAFETY: All inputs are synchronized CPU tensors of contiguous FP32 values.
-		unsafe { std::slice::from_raw_parts(t.device_ptr().as_ptr::<f32>(), t.elems()) }
-	}
 	fn words(t: &Tensor) -> &[i16] {
 		assert!(t.is_on_cpu() && matches!(t.dtype(), DType::Int16 | DType::F16 | DType::Bf16));
 		// SAFETY: All types are contiguous 16-bit values in synchronized CPU storage.

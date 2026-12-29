@@ -1,3 +1,18 @@
+# Attention temperature and gradient noise
+
+Attention replay stores G in BF16 with the per-token scale applied.
+Small rounding errors can change the sum of opposing contributions to
+a head's temperature gradient. On one 16,384-token fixture the relative
+error was 6.87% against autograd and 0.50% starting from the stored G.
+All 60 learned heads agreed on the sign in that run.
+
+Run `python verify_attn_dq.py --full` to repeat the comparison.
+Once temperature updates are enabled, track each learned head's departure
+from 1.0 and its signed updates. Check whether noisy gradients coincide
+with drift or worse validation loss. If they do, try limiting the range
+around 1.0 or removing the learned multiplier entirely while keeping
+the SSMax length factor.
+
 # Sink V magnitude and training
 
 We apply RMSNorm to each sink K and V before quantizing the weights.

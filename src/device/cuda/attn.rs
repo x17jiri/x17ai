@@ -393,7 +393,7 @@ pub struct AttnReplayArgs<'a> {
 	/// Incoming E4M3 gradient and its FP32 per-token decode multiplier.
 	pub da: &'a Tensor,
 	pub scale: &'a Tensor,
-	/// FP16 projected gradient, in receiver order at da's token scale.
+	/// BF16 projected gradient in receiver order, including the token scale.
 	pub g: &'a Tensor,
 	/// FP32 gradient of the BF16 logits [tokens, n_heads].
 	pub dz: &'a Tensor,
@@ -401,9 +401,8 @@ pub struct AttnReplayArgs<'a> {
 
 #[derive(Clone, Copy)]
 pub struct AttnDQArgs<'a> {
-	/// Projected FP16 gradient from replay and its per-token decode multiplier.
+	/// Decoded BF16 projected gradient from replay.
 	pub g: &'a Tensor,
-	pub scale: &'a Tensor,
 	/// Decoded FP16 gradient of Q, in the same layout as Q.
 	pub dq: &'a Tensor,
 	/// One FP32 temperature partial per learned head and 16 receivers.
@@ -547,18 +546,17 @@ impl AttnKernelLauncher {
 		let saved_m = args.saved_m.ok_or_else(|| {
 			ErrPack::new(TensorOpError::Other, "attention dQ requires the forward saved_m")
 		})?;
-		let AttnDQArgs { g, scale, dq, partials, d_temperature } = gradients;
+		let AttnDQArgs { g, dq, partials, d_temperature } = gradients;
 		let config = self.config;
 		for (name, tensor, rows, cols, dtype) in [
-			("g", g, tokens, config.o_stride, DType::F16),
+			("g", g, tokens, config.o_stride, DType::Bf16),
 			("dq", dq, tokens, config.q_stride, DType::F16),
 			("partials", partials, config.learned_heads, tokens / 16, DType::F32),
 		] {
 			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
 		}
-		tensor_check::vector_shape(OP, "scale", scale, tokens, &self.device, DType::F32)?;
 		tensor_check::vector_shape(OP, "d_temperature", d_temperature, config.n_heads, &self.device, DType::F32)?;
-		let inputs = [args.q, args.kv, args.sink_k, args.sink_v, args.attn_temperature, saved_m, g, scale];
+		let inputs = [args.q, args.kv, args.sink_k, args.sink_v, args.attn_temperature, saved_m, g];
 		let outputs = [dq, partials, d_temperature];
 		for (i, dst) in outputs.iter().enumerate() {
 			if inputs.iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(dst, t)) {
@@ -567,17 +565,14 @@ impl AttnKernelLauncher {
 		}
 
 		let mut window = args.window_size;
-		let mut ptrs = inputs.map(|t| t.device_ptr().ptr);
-		let mut dq = dq.device_ptr().ptr;
-		let mut partials = partials.device_ptr().ptr;
-		let mut params = [std::ptr::null_mut::<c_void>(); 12];
-		params[0] = (&raw mut tokens).cast();
-		for (dst, p) in params[1..9].iter_mut().zip(&mut ptrs) {
-			*dst = (&raw mut *p).cast();
-		}
-		params[9] = (&raw mut dq).cast();
-		params[10] = (&raw mut partials).cast();
-		params[11] = (&raw mut window).cast();
+		let [mut q, mut kv, mut sk, mut sv, mut temp, mut m, mut g] = inputs.map(Tensor::device_ptr);
+		let [mut dq, mut partials] = [dq, partials].map(Tensor::device_ptr);
+		let mut params = [
+			(&raw mut tokens).cast(), (&raw mut q).cast(), (&raw mut kv).cast(),
+			(&raw mut sk).cast(), (&raw mut sv).cast(), (&raw mut temp).cast(),
+			(&raw mut m).cast(), (&raw mut g).cast(), (&raw mut dq).cast(),
+			(&raw mut partials).cast(), (&raw mut window).cast(),
+		];
 		// SAFETY: The pointers and sizes match attn_dq in templates/attn/kernel.cu.
 		unsafe {
 			target.launch(
@@ -655,7 +650,7 @@ impl AttnKernelLauncher {
 			let shape = [Some(seq_len), Some(config.o_stride)];
 			tensor_check::matrix_shape(OP, "da", da, shape, &self.device, DType::E4m3)?;
 			tensor_check::vector_shape(OP, "scale", scale, seq_len, &self.device, DType::F32)?;
-			tensor_check::matrix_shape(OP, "g", g, shape, &self.device, DType::F16)?;
+			tensor_check::matrix_shape(OP, "g", g, shape, &self.device, DType::Bf16)?;
 			tensor_check::matrix_shape(OP, "dz", dz, [Some(seq_len), Some(config.n_heads)], &self.device, DType::F32)?;
 			if saved_m.is_some() {
 				return Err(ErrPack::new(TensorOpError::Other, "attention replay does not write saved_m"));

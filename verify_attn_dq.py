@@ -14,7 +14,7 @@ from block_utils import (
 from verify_tensor import ffn_grad_scale, load_safetensor
 
 
-def reference(q, k, v, temperature, gate, grad, rows):
+def reference(q, k, v, temperature, gate, grad, rows, g):
 	# Column zero is the sink. Real key j occupies column j+1.
 	cols = torch.arange(len(k), device=q.device)[None, :]
 	length = rows.clamp(max=WINDOW_SIZE or N_INPUTS)
@@ -34,8 +34,13 @@ def reference(q, k, v, temperature, gate, grad, rows):
 		(p * (running - final).exp()[:, :, None]).flatten(1),
 	], dim=1)
 	u = weights @ v
-	out = u * torch.rsqrt(u.square().mean(1, keepdim=True) + L2_NORM_EPS) * gate[:, None]
-	return torch.autograd.grad(out, (q, temperature), grad)
+	rrms = torch.rsqrt(u.square().mean(1, keepdim=True) + L2_NORM_EPS)
+	out = u * rrms * gate[:, None]
+	full = torch.autograd.grad(out, (q, temperature), grad, retain_graph=True)
+	# Isolate dQ from replay rounding. G already includes the gate, RMSNorm
+	# projection and token scale. Only the RRMS folded into saved_m remains.
+	local = torch.autograd.grad(u, (q, temperature), g * rrms.detach())
+	return full, local
 
 
 def check(name, actual, expected, tolerance):
@@ -63,6 +68,9 @@ def verify(full=False):
 	gate = load("attn_gate_bf16")[:, :h].float().sigmoid()
 	grad = load("attn_d_a_f8").view(n, N_HEADS, d)[:, :h].float()
 	grad *= ffn_grad_scale(n).to(device)[:, :, None]
+	g = load("attn_g_bf16").view(n, N_HEADS, d)[:, :h]
+	if g.dtype != torch.bfloat16:
+		raise ValueError("expected BF16 attention replay gradient")
 	dq = load("attn_d_q_f16")
 	dt = load("attn_d_temperature_f32").flatten()
 	if dq.shape != (n, Q_WIDTH) or dq.dtype != torch.float16 or dt.shape != (N_HEADS,) or dt.dtype != torch.float32:
@@ -82,19 +90,27 @@ def verify(full=False):
 		rows = torch.cat([edges, torch.randperm(n, generator=generator)[:256]]).unique()
 	expected = torch.empty((len(rows), h, d), device=device)
 	expected_dt = torch.zeros_like(temperature)
+	from_g = torch.empty_like(expected)
+	from_g_dt = torch.zeros_like(temperature)
 	for head in range(h):
 		keys, values = k[:, head].contiguous(), v[:, head].contiguous()
 		for start in range(0, len(rows), 512):
 			idx = rows[start:start+512]
-			local_q, local_dt = reference(
+			(ref_q, ref_dt), (local_q, local_dt) = reference(
 				q[idx, head].requires_grad_(), keys, values, temperature[head].requires_grad_(),
-				gate[idx, head], grad[idx, head], idx,
+				gate[idx, head], grad[idx, head], idx, g[idx, head].float(),
 			)
-			expected[start:start+len(idx), head] = local_q
-			expected_dt[head] += local_dt
-	check(f"dQ ({len(rows)} tokens, {h} heads)", dq[rows], expected, 0.002)
+			expected[start:start+len(idx), head] = ref_q
+			expected_dt[head] += ref_dt
+			from_g[start:start+len(idx), head] = local_q
+			from_g_dt[head] += local_dt
+	check("dQ from stored G", dq[rows], from_g, 0.002)
+	check(f"dQ ({len(rows)} tokens, {h} heads)", dq[rows], expected, 0.006)
 	if full:
-		check("dTemperature", dt[:h], expected_dt, 0.04)
+		check("dTemperature from stored G", dt[:h], from_g_dt, 0.04)
+		check("dTemperature", dt[:h], expected_dt, 0.10)
+		flips = (dt[:h] * expected_dt < 0).count_nonzero().item()
+		print(f"Attention dTemperature sign changes against autograd {flips}/{h}")
 
 
 if __name__ == "__main__":
