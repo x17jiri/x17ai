@@ -4,8 +4,6 @@
 
 namespace vocab {
 	constexpr f32 PROB_SCALE = 255.0f;
-	// In weight code units the squared gradient is larger by D * SCALE².
-	constexpr f32 RMS_EPS = 0x1p-70f * D * SCALE * SCALE;
 
 	// Keep the weighted sum in registers for the entire scan.
 	X17_DEVICE void scan(
@@ -58,9 +56,9 @@ namespace vocab {
 		sum += shuffle_xor_sync(sum, 2);
 	}
 
-	// Write FP32 base-2 log-sum-exp and loss in nats, plus per-token RMS-normalized FP8 dX.
+	// Write FP32 base-2 log-sum-exp and loss in nats, plus E4M3 dX and its per-token scale.
 	extern "C" X17_KERNEL(THREADS) void forward_dx(
-		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, b8::E4m3 *dx
+		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, b8::E4m3 *dx, f32 *dx_scale
 	) {
 		Accumulator o = {};
 		f32 m = -INFINITY, sum = 0;
@@ -77,8 +75,9 @@ namespace vocab {
 		// Each row of O is striped across four lanes per warp. Use the same
 		// target bytes for the gradient and the target logit.
 		const usize col = warp * WIDTH + (lane%4)*4;
-		// RMS normalization cancels the common weight and projection scales.
-		const f32 norm = math::fast::recip(PROB_SCALE * sum);
+		// Subtract in accumulator units so a saturated target cancels exactly.
+		// The common denominator only enters the per-token decode scale.
+		const f32 denom = PROB_SCALE * sum;
 		i32 dot = 0;
 		f32 sq[4] = {};
 		X17_UNROLL for (usize i = 0; i < WIDTH / 16; ++i) {
@@ -89,7 +88,7 @@ namespace vocab {
 			w.word = *reinterpret_cast<const i32 *>(weights + target*D + channel);
 			dot = __dp4a(a, w.word, dot);
 			X17_UNROLL for (usize j = 0; j < 4; ++j) {
-				const f32 g = o[i][j]*norm - f32(w.bytes[j]);
+				const f32 g = o[i][j] - f32(w.bytes[j])*denom;
 				o[i][j] = g;
 				sq[j] = math::fma(g, g, sq[j]);
 			}
@@ -113,15 +112,16 @@ namespace vocab {
 		float4 sums;
 		load_shared_4x32b(sq_ptr, sums.x, sums.y, sums.z, sums.w);
 		const f32 total = (sums.x + sums.y) + (sums.z + sums.w);
-		const f32 rrms = math::fast::rsqrt(math::fma(total, 1.0f / D, RMS_EPS));
+		const auto factors = b8::gradient_scale<D>(total);
 		X17_UNROLL for (usize i = 0; i < WIDTH / 16; ++i) {
 			union { f32 word; b8::E4m3 bytes[4]; } packed;
 			X17_UNROLL for (usize j = 0; j < 4; ++j) {
-				packed.bytes[j] = b8::f32_to_e4m3(o[i][j] * rrms);
+				packed.bytes[j] = b8::f32_to_e4m3(o[i][j] * factors.encode);
 			}
 			store_gmem_1x32b(reinterpret_cast<f32 *>(dx + token*D + col + 16*i), packed.word);
 		}
 		if (warp == 0 && lane%4 == 0) {
+			dx_scale[token] = math::fast::divide(factors.decode * (INV_D / SCALE), denom);
 			int4 v = load_score<0>(ptr);
 			i32 target_dot = v.x + v.y + v.z + v.w;
 			f32 log_sum = math::fast::logb(sum);

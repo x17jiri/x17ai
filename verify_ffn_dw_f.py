@@ -3,11 +3,9 @@
 
 from pathlib import Path
 
-import torch
-
-from block_utils import F8_DTYPE, F_WIDTH, MODEL_DIM, N_INPUTS, load_tensor
+from block_utils import F8_DTYPE, FFN_DZ_SCALE, F_WIDTH, MODEL_DIM, N_INPUTS, load_tensor
 from new_block import ffn_f_projection
-from verify_tensor import check_weight_gradient, load_safetensor
+from verify_tensor import check_ffn_weight_gradient, load_safetensor
 
 
 def verify() -> None:
@@ -19,9 +17,8 @@ def verify() -> None:
 	weights = load_tensor("ffn_f_weights_i8.safetensors", 2*F_WIDTH, MODEL_DIM).float()
 	weights.requires_grad_()
 	pairs = ffn_f_projection(x, weights)
-	expected, = torch.autograd.grad(pairs, weights, grad_outputs=dz.float())
 	actual = load_safetensor(root / "ffn_d_f_weights_f32.safetensors")
-	check_weight_gradient("FFN dW_f", actual, expected)
+	check_ffn_weight_gradient("FFN dW_f", actual, pairs, weights, dz.float() / FFN_DZ_SCALE)
 
 
 if __name__ == "__main__":

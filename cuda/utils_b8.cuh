@@ -633,6 +633,22 @@ namespace b8 {
 
 	using E4m3 = u8;
 
+	// Store a token's gradient at RMS 8. Decode by multiplying its E4M3
+	// values by the saved scale, preserving the original gradient magnitude.
+	struct GradientScale {
+		f32 encode, decode;
+	};
+
+	template<usize D>
+	constexpr f64 GRAD_NORM = 8.0 * math::constexpr_sqrt(D);
+
+	template<usize D>
+	X17_DEVICE GradientScale gradient_scale(f32 sum_sq) {
+		if (sum_sq == 0.0f) return {0.0f, 0.0f};
+		f32 encode = f32(GRAD_NORM<D>) * math::fast::rsqrt(sum_sq);
+		return {encode, math::fast::recip(encode)};
+	}
+
 	X17_DEVICE E4m3 f32_to_e4m3(f32 inp) {
 		u32 tmp = __float_as_uint(inp);
 		u32 sign = (tmp >> 24) & 0x80u;

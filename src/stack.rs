@@ -16,7 +16,7 @@ use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
 use super::layers::{
-	AttnCache, AttnKernels, AttnLayer, AttnScratch, FfnKernels, FfnLayer, FfnScratch, load_tensor,
+	AttnCache, AttnKernels, AttnLayer, AttnScratch, FfnBackward, FfnKernels, FfnLayer, FfnScratch, load_tensor,
 };
 use super::vocab::VocabHead;
 use super::{
@@ -223,13 +223,19 @@ impl StackInput {
 	}
 }
 
-struct AttnResBackward {
+struct BackwardState {
 	dq: Tensor,
 	partials: Tensor,
+	ffn: FfnBackward,
+	// Preserve the inputs for the fixture's weight-gradient checks before dX reuses dY.
+	#[cfg(test)]
+	ffn_dy: Tensor,
+	#[cfg(test)]
+	ffn_scale: Tensor,
 }
 
 struct ForwardState {
-	backward: Option<AttnResBackward>,
+	backward: Option<BackwardState>,
 	history: Tensor,
 	history_slots: Vec<Tensor>,
 	rrms: Tensor,
@@ -242,7 +248,9 @@ struct ForwardState {
 }
 
 impl ForwardState {
-	fn new(device: &Rc<CudaDevice>, config: &Config, input: &StackInput) -> Result<Self> {
+	fn new(
+		device: &Rc<CudaDevice>, config: &Config, input: &StackInput, diag: &mut Diagnostics,
+	) -> Result<Self> {
 		let dim = config.model_dim;
 		let heads = config.learned_heads();
 		let tokens = input.host().shape().first().copied().unwrap_or(0);
@@ -287,9 +295,14 @@ impl ForwardState {
 			});
 		}
 		let backward = if input.head().is_some_and(VocabHead::training) {
-			Some(AttnResBackward {
+			Some(BackwardState {
 				dq: new_matrix(count - 1, dim, DType::F32)?,
 				partials: new_matrix(tokens.min(QUERY_BLOCKS), dim, DType::F32)?,
+				ffn: FfnBackward::new(device, dim, tokens, diag)?,
+				#[cfg(test)]
+				ffn_dy: Tensor::new_empty(&[tokens, dim], DType::E4m3, PinnedCPUDevice::new(device.clone()))?,
+				#[cfg(test)]
+				ffn_scale: Tensor::new_empty(&[tokens], DType::F32, PinnedCPUDevice::new(device.clone()))?,
 			})
 		} else {
 			None
@@ -381,19 +394,42 @@ impl ForwardState {
 			if let Some(bwd) = &self.backward {
 				// The vocabulary weight update can run in parallel. The host
 				// copy must finish before the final history slot is reused.
-				kernels.attnres.add_backward(
+				let backward = AttnResBackwardArgs {
+					query: &model.queries,
+					history: &self.history,
+					rrms: &self.rrms,
+					saved_m: &self.saved_m,
+					depth: self.history_slots.len(),
+					grad: &head.grad,
+					grad_scale: &head.grad_scale,
+					partials: &bwd.partials,
+					dq: &bwd.dq,
+				};
+				let dy = kernels.attnres.add_backward(&mut graph, backward, &[dx, downloaded])?;
+				// The vocabulary update still reads self.x. Reuse the equal-width
+				// attention buffer after its final host download instead.
+				let x = &self.attn_scratch.out;
+				let mut deps = vec![dy];
+				deps.extend(previous_download);
+				#[cfg(test)]
+				{
+					deps.push(graph.add_download(&head.grad, &bwd.ffn_dy, &[dy])?);
+					deps.push(graph.add_download(&head.grad_scale, &bwd.ffn_scale, &[dy])?);
+				}
+				let replay = kernels.attnres.add_replay(
 					&mut graph,
-					AttnResBackwardArgs {
-						query: &model.queries,
-						history: &self.history,
-						rrms: &self.rrms,
-						saved_m: &self.saved_m,
-						depth: self.history_slots.len(),
-						grad: &head.grad,
-						partials: &bwd.partials,
-						dq: &bwd.dq,
-					},
-					&[dx, downloaded],
+					AttnResArgs { output: x, ..mix(model.config.layers).0 },
+					&deps,
+				)?;
+				let (_, ffn) = model.pairs.last().unwrap();
+				let ffn_done = ffn.add_backward(
+					&mut graph, &kernels.ffn, &self.ffn_scratch, &bwd.ffn,
+					x, &head.grad, &head.grad_scale, &[replay],
+				)?;
+				// dX shares dY's decode scale. dW_f must finish reading it before
+				// AttnRes replaces it with the scale of the last attention dY.
+				kernels.attnres.add_backward(
+					&mut graph, AttnResBackwardArgs { depth: model.config.layers, ..backward }, &ffn_done,
 				)?;
 			}
 		}
@@ -409,7 +445,9 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 	let input = StackInput::load(input_path, dir, &model.config, &device, lion, &mut diag);
 	print_diagnostics(&diag);
 	let input = input?;
-	let state = ForwardState::new(&device, &model.config, &input)?;
+	let state = ForwardState::new(&device, &model.config, &input, &mut diag);
+	print_diagnostics(&diag);
+	let state = state?;
 	let output = Tensor::new_empty(state.history_slots[0].shape(), DType::E4m3, host)?;
 	println!(
 		"Loaded {} layers, input {:?} {}",
@@ -475,7 +513,7 @@ fn stack_forward() -> Result<()> {
 	let input = Tensor::new_empty(&[tokens, dim], DType::E4m3, host.clone())?;
 	let output = Tensor::new_empty(input.shape(), DType::E4m3, host)?;
 	let input = StackInput::Embedded(input);
-	let state = ForwardState::new(&device, &model.config, &input)?;
+	let state = ForwardState::new(&device, &model.config, &input, &mut Diagnostics::new())?;
 	assert!(state.history.select(state.history_slots.len()).is_err());
 	let kernels = Kernels::new(&device, &model.config, &mut Diagnostics::new())?;
 	{
@@ -577,7 +615,7 @@ fn benchmark_attention_downloads() -> Result<()> {
 	let baseline = Tensor::new_empty(input.shape(), DType::E4m3, host)?;
 	let model = Model::load(Path::new("model"), &device)?;
 	let input = StackInput::Embedded(input);
-	let state = ForwardState::new(&device, &model.config, &input)?;
+	let state = ForwardState::new(&device, &model.config, &input, &mut Diagnostics::new())?;
 	let kernels = Kernels::new(&device, &model.config, &mut Diagnostics::new())?;
 	let graphs = [
 		state.build_graph(&device, &model, &kernels, &input, &baseline, false)?,
@@ -674,11 +712,11 @@ fn vocab_fixture() -> Result<()> {
 		true,
 		&mut diag,
 	)?;
-	let state = ForwardState::new(&device, &model.config, &input)?;
+	let state = ForwardState::new(&device, &model.config, &input, &mut diag)?;
 	let kernels = Kernels::new(&device, &model.config, &mut diag)?;
 	let output =
 		Tensor::new_empty(state.x.shape(), DType::E4m3, PinnedCPUDevice::new(device.clone()))?;
-	let exec = state.build_graph(&device, &model, &kernels, &input, &output, false)?;
+	let exec = state.build_graph(&device, &model, &kernels, &input, &output, true)?;
 	exec.launch()?;
 
 	let head = input.head().expect("run init_model.py --add-vocab for a legacy model");
@@ -695,17 +733,69 @@ fn vocab_fixture() -> Result<()> {
 	assert!(codes(&output) == last_y, "backward overwrote the final FFN download");
 	drop(exec);
 
-	// Only the final query gradient is available until the FFN produces dX.
-	let dq = state.backward.as_ref().unwrap().dq.select(model.config.layers - 1)?.to_cpu()?;
+	// Both AttnRes steps write a query gradient and retire a history slot.
+	let last = model.config.layers;
+	let bwd = state.backward.unwrap();
+	let dq = bwd.dq.select(last - 1)?.to_cpu()?;
+	let dq_ffn = bwd.dq.select(last - 2)?.to_cpu()?;
 	let dy = head.grad.select(0)?.to_cpu()?;
+	let dy_scale = head.grad_scale.select(0)?.to_cpu()?;
+	let g = state.history_slots[last].select(0)?.to_cpu()?;
+	let g_scale = state.rrms.select(last)?.select(0)?.to_cpu()?;
+	let g_ffn = state.history_slots[last - 1].select(0)?.to_cpu()?;
+	let g_ffn_scale = state.rrms.select(last - 1)?.select(0)?.to_cpu()?;
 	device.synchronize()?;
-	// SAFETY: Both tensors are synchronized contiguous CPU rows.
-	let q = unsafe { std::slice::from_raw_parts(dq.device_ptr().as_ptr::<f32>(), dq.elems()) };
-	let g = unsafe { std::slice::from_raw_parts(dy.device_ptr().as_ptr::<u8>(), dy.elems()) };
-	assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|&v| v != 0.0));
-	assert!(g.iter().all(|v| v & 0x7f != 0x7f) && g.iter().any(|v| v & 0x7f != 0));
+	for q in [floats(&dq), floats(&dq_ffn)] {
+		assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|&v| v != 0.0));
+	}
+	for (row, scale) in [(&g, &g_scale), (&g_ffn, &g_ffn_scale), (&dy, &dy_scale)] {
+		// SAFETY: Each scale is a synchronized FP32 scalar on the CPU.
+		let scale = unsafe { *scale.device_ptr().as_ptr::<f32>() };
+		assert!(scale.is_finite() && scale > 0.0);
+		let sum_sq = codes(row).iter().map(|&v| decode_e4m3(v).powi(2)).sum::<f64>();
+		assert!(((sum_sq / row.elems() as f64).sqrt() - 8.0).abs() < 0.1);
+	}
 	let x = state.x.to_cpu()?;
 	device.synchronize()?;
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;
+
+	// Check the actual AttnRes multipliers and replayed operands at both
+	// projections, including the in-place transition from factors to dZ.
+	let ffn = bwd.ffn;
+	let scales = bwd.ffn_scale;
+	let dy = bwd.ffn_dy;
+	let f = state.ffn_scratch.f.to_cpu()?;
+	let dz = ffn.factors_or_dz.to_cpu()?;
+	let x = state.attn_scratch.out.to_cpu()?;
+	let dw_y = ffn.dw_y.to_cpu()?;
+	let dw_f = ffn.dw_f.to_cpu()?;
+	device.synchronize()?;
+	fn floats(t: &Tensor) -> &[f32] {
+		assert!(t.is_on_cpu() && t.dtype() == DType::F32);
+		// SAFETY: All inputs are synchronized CPU tensors of contiguous FP32 values.
+		unsafe { std::slice::from_raw_parts(t.device_ptr().as_ptr::<f32>(), t.elems()) }
+	}
+	let scale_y = super::ffn_y_scale(F_WIDTH);
+	let scale_f = 1.0 / (super::FFN_DZ_SCALE * FIXED_I8_SCALE * (model.config.model_dim as f64).sqrt());
+	for (grad, activation, dw, factor) in [(&dy, &f, &dw_y, scale_y), (&dz, &x, &dw_f, scale_f)] {
+		let mut error = 0.0;
+		let mut norm = 0.0;
+		let a_codes = codes(activation);
+		let grad_codes = codes(grad);
+		for i in 0..16 {
+			let row = i * (grad.size(1) - 1) / 15;
+			let col = (i * 13 % 16) * (activation.size(1) - 1) / 15;
+			let expected = floats(&scales).iter().enumerate().map(|(t, &s)| {
+				let g = decode_e4m3(grad_codes[t * grad.size(1) + row]);
+				let a = a_codes[t * activation.size(1) + col];
+				let v = if activation.dtype() == DType::E4m3 { decode_e4m3(a) } else { f64::from(a) };
+				g * f64::from(s) * v
+			}).sum::<f64>() * factor;
+			let actual = f64::from(floats(dw)[row * dw.size(1) + col]);
+			error += (expected - actual).powi(2);
+			norm += expected.powi(2);
+		}
+		assert!((error / norm).sqrt() < 0.005);
+	}
 	Ok(())
 }

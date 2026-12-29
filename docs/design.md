@@ -51,8 +51,9 @@ Attention saves one FP32 [folded offset](#learned-head-output-rmsnorm)
 per learned head and token.
 The runner also saves the GeGLU factors for the
 [FFN backward checks](backward.md). It supplies a deterministic FP8
-`dY` fixture for the standalone FFN check. The stack computes the last FFN
-`dY` with [AttnRes backward](backward.md#full-attnres-backward).
+`dY` fixture with per-token FP32 scales for the standalone FFN check.
+The stack computes the last FFN `dY` with
+[AttnRes backward](backward.md#full-attnres-backward).
 
 ### FFN output weight gradient
 
@@ -60,18 +61,20 @@ The runner also saves the GeGLU factors for the
 weights from the incoming gradient `dY` and the GeGLU output `F`.
 
 ```text
-dW_y = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dYᵀ F
+dY[t] = BF16(dY_fp8[t] * grad_scale[t])
+dW_y  = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dYᵀ F
 
-dY    [tokens, MODEL_DIM]    FP8 E4M3
-F     [tokens, F_WIDTH]      FP8 E4M3
-dW_y  [MODEL_DIM, F_WIDTH]   FP32
+dY_fp8      [tokens, MODEL_DIM]    FP8 E4M3
+grad_scale  [tokens]               FP32
+F           [tokens, F_WIDTH]      FP8 E4M3
+dW_y        [MODEL_DIM, F_WIDTH]   FP32
 ```
 
-The forward projection divides by eight to decode INT8 weights. Neither
-input to this backward GEMM needs that conversion. Both loaders transpose
-FP8 tiles as they read shared memory and expand them to BF16 for the tensor
-cores. The writer applies the projection scale after FP32 accumulation and
-restores the original weight layout.
+Both loaders transpose FP8 tiles as they read shared memory. The gradient
+loader multiplies the decoded values by the token scales in FP32 before
+rounding them to BF16. Two buffers of 64 scales take 512 bytes of shared
+memory. The writer applies the constant projection scale after FP32
+accumulation and restores the original weight layout.
 
 `verify_ffn_dw_y.py` differentiates the PyTorch projection with the same
 saved F and incoming dY. This isolates the GEMM from earlier quantization
@@ -80,21 +83,26 @@ errors. The check compares all entries and the relative RMS error.
 ### FFN activation gradient and GeGLU backward
 
 For each pair of scaled inputs `[g, u]`, `ffn_f_fwd` computes
-`F = GELU(g) * u` and saves the two local derivatives in FP8 E4M3.
+`F = GELU(g) * u`. During replay it also saves the two local derivatives
+in FP8 E4M3.
 The `ffn_d_f` kernel reads the original INT8 output weights and applies
 these derivatives in the epilogue of the output projection backward.
 
 ```text
 ffn_f_backvec    = [u * GELU′(g), GELU(g)]
-dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dY @ (W_y_i8 / 8)
-ffn_d_f_pregate  = [dF * u * GELU′(g), dF * GELU(g)]
+dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dY_fp8 @ (W_y_i8 / 8)
+ffn_d_f_pregate  = E4M3(0.5 * [dF * u * GELU′(g), dF * GELU(g)])
 ```
 
 `dF` stays in FP32 registers. The epilogue writes interleaved FP8
 `[dg, du]` pairs in the column order needed by the input projection's
 `dX` and `dW_f` matmuls. Both the cache and the gradient have shape
 `[tokens, 2 * F_WIDTH]`. At 16,384 tokens and width 2,048 each occupies
-64 MiB. A separate FP8 `dF` would take another 32 MiB.
+64 MiB. The stack preloads each tile of factors before overwriting it
+with the gradient. The writer folds `FFN_DZ_SCALE = 0.5` into the
+projection constant to give the GeGLU products twice the headroom.
+The per-token scale buffer stays unchanged. Decode the stored gradient
+with `2 * grad_scale[t]`. The smallest components can now round to zero.
 
 `verify_ffn_df.py` checks the saved factors against PyTorch autograd,
 then checks the gradient using the stored factors. It also measures the
@@ -106,7 +114,8 @@ combined error of both FP8 roundings against autograd with the same `dY`.
 quantized input to differentiate the first projection.
 
 ```text
-dW_f = ffn_d_f_pregateᵀ @ X_i8 / (8 * sqrt(MODEL_DIM))
+Z_mma[t] = BF16(ffn_d_f_pregate[t] * grad_scale[t])
+dW_f     = Z_mmaᵀ @ X_i8 * (2 / (8 * sqrt(MODEL_DIM)))
 
 ffn_d_f_pregate  [tokens, 2 * F_WIDTH]     FP8 E4M3
 X_i8             [tokens, MODEL_DIM]       INT8 ×8
@@ -115,11 +124,35 @@ dW_f             [2 * F_WIDTH, MODEL_DIM]  FP32
 
 Both weight gradients use the same tiled transpose and FP32 writer.
 For `dW_f`, the second loader expands signed INT8 bytes to BF16. The
-writer applies the input scale once after accumulation. Each pair of
+writer folds the inverse storage factor into the input scale after
+accumulation. Each pair of
 output rows corresponds to the gate and linear weights of one feature.
 
 `verify_ffn_dw_f.py` compares the entire matrix with PyTorch autograd
 using the same decoded X and saved FP8 preactivation gradients.
+
+### FFN input gradient
+
+`ffn_d_x` and `ffn_d_f` share a [packed BF16 decoder](../cuda/gemm_b16.cuh).
+It takes two adjacent E4M3 gradient codes, aligns their sign and magnitude
+bits, then restores the exponent bias in both lanes with a single
+`fma.rn.bf16x2` using 2¹²⁰. The weight-gradient kernels use the same
+decoder on pairs from two tokens after transposing the tile.
+
+The transposed INT8 weight load gives each lane columns in order 0, 2, 1, 3.
+`E4m3EvenOddStore` repacks these in order 0, 1, 2, 3 for the FP8 store.
+
+```text
+dX_fp8 = E4M3((ffn_d_f_pregate @ W_f_i8) * (2 / (8 * sqrt(MODEL_DIM))))
+dX[t]  = dX_fp8[t] * grad_scale[t]
+```
+
+The reduction runs over features, so the token multiplier can stay in
+the original scale buffer. The output reuses the `dY` buffer. Its RMS
+can differ from 8 and it has no fixed bound of 448 before rounding.
+The next AttnRes step decodes `dX` and chooses fresh scales for G and dY.
+[`verify_ffn_dx.py`](../verify_ffn_dx.py) checks the stored codes and
+decoded gradient against PyTorch autograd.
 
 ## Stack with Full Attention Residuals
 
@@ -158,8 +191,10 @@ workspace and needs no additional history slot.
 ```text
 History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
-    └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (FP8 E4M3)
-         ├─ optional AttnRes backward → final FFN dY (FP8), dQ[63] (FP32)
+    └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (E4M3 + FP32 scale)
+         ├─ optional AttnRes backward → final FFN dY (E4M3 + FP32 scale), dQ[63] (FP32)
+         │    └─ FFN replay and backward → dW_y, dW_f (FP32), dX (E4M3 + same scale)
+         │         └─ AttnRes backward → last attention dY (E4M3 + FP32 scale), dQ[62] (FP32)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -260,13 +295,16 @@ The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
-replaces each retired history slot with a projected INT8 gradient. Its
-cached key multiplier becomes the gradient scale. The live prefix remains
-available for replay at the next lower depth.
+replaces each retired history slot with G in E4M3 at RMS 8. Its cached
+key multiplier becomes the FP32 decode scale. The gathered dY reuses
+the dX workspace and has its own per-token scale. Earlier layers can
+still read G and replay the live history prefix.
 
-The backward recomputation schedule is pending. With the standard test
+The stack currently replays the final FFN only. With the standard test
 inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
-KV, A and F byte for byte with and without the optional writes.
+KV, A and F byte for byte with and without the optional writes. It also
+checks that overwriting the factors produces exactly the same preactivation
+gradient as using a separate output buffer.
 
 ### Optional two-phase scheduling
 

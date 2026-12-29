@@ -15,11 +15,7 @@ BATCH = 512  # Bound memory used by the FP32 reference.
 SCALE = 8
 
 
-def normalize(g):
-	return g * torch.rsqrt(g.square().mean(dim=-1, keepdim=True) + 2**-70)
-
-
-def check_outputs(x, weights, targets, lse, loss, dx, dw):
+def check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw):
 	x = x.float() / SCALE
 	weights = (weights.float() / SCALE).requires_grad_()
 	d = x.size(1)
@@ -34,7 +30,7 @@ def check_outputs(x, weights, targets, lse, loss, dx, dw):
 			s = (xb @ weights.T) / math.sqrt(d)
 			ref_loss = torch.nn.functional.cross_entropy(s, targets[b], reduction="none")
 			ref_loss.sum().backward()
-		ref_dx = normalize(xb.grad)
+		ref_dx = xb.grad
 		ref_l = s.logsumexp(-1)
 
 		# Each tile is rounded relative to the maximum seen through that tile.
@@ -43,13 +39,14 @@ def check_outputs(x, weights, targets, lse, loss, dx, dw):
 		running = tiles.amax(-1, keepdim=True).cummax(1).values
 		codes = ((tiles - running).exp() * 255).round()
 		p = (codes / 255) * (running - ref_l[:, None, None]).exp()
-		mixed_dx = normalize((p.flatten(1) @ weights - weights[targets[b]]) / math.sqrt(d))
+		mixed_dx = (p.flatten(1) @ weights - weights[targets[b]]) / math.sqrt(d)
+		ref_scale = mixed_dx.square().mean(-1).sqrt() / 8
+		torch.testing.assert_close(dx_scale[b], ref_scale, rtol=1e-4, atol=0)
 		# Match b8::f32_to_e4m3's flush-to-zero threshold.
-		mixed_dx = mixed_dx.masked_fill(mixed_dx.abs() < 31/2048, 0).to(dx.dtype).float()
-		actual = dx[b].float()
-		# E4M3 rounding shifts the RMS of individual rows away from one.
-		torch.testing.assert_close(actual.square().mean(1).sqrt(),
-			mixed_dx.square().mean(1).sqrt(), atol=5e-4, rtol=0)
+		encoded = mixed_dx / ref_scale[:, None].clamp_min(1e-30)
+		encoded = encoded.masked_fill(encoded.abs() < 31/2048, 0).to(dx.dtype).float()
+		mixed_dx = encoded * ref_scale[:, None]
+		actual = dx[b].float() * dx_scale[b, None]
 		stats[0] += (actual - ref_dx).square().sum()
 		stats[1] += ref_dx.square().sum()
 		stats[2] += (actual - mixed_dx).square().sum()
@@ -68,9 +65,10 @@ def check_outputs(x, weights, targets, lse, loss, dx, dw):
 	err, dx2, mixed_err, el, ece = stats.tolist()
 	dx_error, mixed_error = math.sqrt(err/dx2), math.sqrt(mixed_err/dx2)
 	rms = dx.float().square().mean(dim=1).sqrt()
+	torch.testing.assert_close(rms, torch.full_like(rms, 8), atol=0.1, rtol=0)
 	print(f"max error in nats: L {el:.3g}, loss {ece:.3g}")
 	print(f"stored dX per-token RMS: {rms.min().item():.5f} to {rms.max().item():.5f}")
-	print(f"dX relative RMS error: normalized FP32 {100*dx_error:.5f}%, U8 + FP8 {100*mixed_error:.5f}%")
+	print(f"dX relative RMS error: autograd {100*dx_error:.5f}%, U8 + FP8 {100*mixed_error:.5f}%")
 	assert max(el, ece) < 3e-5 and dx_error < 0.04 and mixed_error < 0.002
 
 	ref_dw = weights.grad
@@ -90,9 +88,9 @@ def check(code):
 		raise RuntimeError(f"CUDA error {code}")
 
 
-def launch(lib, x, weights, ids, lse, loss, dx):
+def launch(lib, x, weights, ids, lse, loss, dx, dx_scale):
 	stream = ct.c_void_p(torch.cuda.current_stream().cuda_stream)
-	ptrs = tuple(ct.c_void_p(a.data_ptr()) for a in (x, weights, ids, lse, loss, dx))
+	ptrs = tuple(ct.c_void_p(a.data_ptr()) for a in (x, weights, ids, lse, loss, dx, dx_scale))
 	check(lib.run_fp8(stream, ct.c_uint(len(x)), *ptrs))
 
 
@@ -141,9 +139,13 @@ def check_token_scaling(lib, device):
 	ids = torch.arange(8, device=device).to(torch.uint16)
 	lse = torch.empty(8, device=device)
 	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx)
-	# Each nonzero row has one active warp, so its active channels must be -2.
-	assert torch.equal(dx.float(), -2.0 * (w[:8] != 0))
+	dx_scale = torch.empty_like(lse)
+	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx, dx_scale)
+	# Each nonzero row has one active warp, so its active channels must be -16 at RMS 8.
+	assert torch.equal(dx.float(), -16.0 * (w[:8] != 0))
+	expected = -w[:8].float() / (SCALE * math.sqrt(x.size(1)))
+	torch.testing.assert_close(dx.float() * dx_scale[:, None], expected, rtol=1e-6, atol=0)
+	assert dx_scale[0].item() == 0
 
 
 def check_saturated_dw(lib, device):
@@ -154,9 +156,11 @@ def check_saturated_dw(lib, device):
 	ids = torch.zeros(16, device=device, dtype=torch.uint16)
 	lse = torch.empty(16, device=device)
 	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+	dx_scale = torch.empty_like(lse)
 	dw = torch.empty_like(w, dtype=torch.float32)
-	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx)
+	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx, dx_scale)
 	launch_dw(lib, x, w, ids, lse, dw)
+	assert dx.float().abs().max().item() == 0 and dx_scale.abs().max().item() == 0
 	assert dw.abs().max().item() == 0
 
 	# Repeated mismatches should add opposite contributions to the two rows.
@@ -213,10 +217,11 @@ def main():
 	lse = torch.empty(n, device=device)
 	loss = torch.empty_like(lse)
 	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+	dx_scale = torch.empty_like(lse)
 	dw = torch.empty_like(weights, dtype=torch.float32)
 
 	def run():
-		launch(lib, x, weights, ids, lse, loss, dx)
+		launch(lib, x, weights, ids, lse, loss, dx, dx_scale)
 
 	def run_dw():
 		launch_dw(lib, x, weights, ids, lse, dw)
@@ -226,7 +231,7 @@ def main():
 	rust_loss, = load_file(ROOT / "tmp/block_rust/vocab_loss_f32.safetensors", device=device).values()
 	torch.testing.assert_close(loss, rust_loss, rtol=0, atol=3e-6)
 	print(f"Rust graph mean loss {rust_loss.mean().item():.6f} nats")
-	check_outputs(x, weights, targets, lse, loss, dx, dw)
+	check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw)
 
 	ops = 4*n*d*len(weights)
 	benchmark("forward + dX", run, ops)

@@ -19,8 +19,16 @@ def create_inputs(path, count, tokens):
 	q[::3] = 0  # Uniform weights, as at initialization.
 	dx = torch.randn(shape)
 	dx[-1, 0].zero_()
-	dx = e4m3_ftz(dx).to(F8_DTYPE)
-	for name, tensor in (("y", y), ("q", q), ("dx", dx)):
+	# Include tokens whose unscaled gradients would underflow or overflow E4M3.
+	dx *= torch.exp2(torch.empty(count, tokens, 1).uniform_(-12, 10))
+	# Two identical token histories with a fixed ratio between their gradients
+	# check the small rows independently of the aggregate L2 error.
+	y[:, 2] = y[:, 1]
+	dx[:, 1] = torch.randn_like(dx[:, 1]) * 2**-12
+	dx[:, 2] = dx[:, 1] * 2**22
+	dx_scales = dx.square().mean(-1).sqrt() / 8
+	dx = e4m3_ftz(dx / dx_scales.clamp_min(1e-30).unsqueeze(-1)).to(F8_DTYPE)
+	for name, tensor in (("y", y), ("q", q), ("dx", dx), ("dx_scales", dx_scales)):
 		save_file({"tensor": tensor}, path / f"{name}.safetensors")
 
 
@@ -30,7 +38,7 @@ def verify(path):
 
 	y = read("y").float().requires_grad_()
 	q = read("q").requires_grad_()
-	dx = read("dx").float()
+	dx = read("dx").float() * read("dx_scales").unsqueeze(-1)
 	# Differentiate ordinary softmax + RMSNorm in PyTorch independently of
 	# the kernel's folded base-2 offsets and reverse traversal.
 	keys = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + L2_NORM_EPS)
@@ -49,14 +57,29 @@ def verify(path):
 		if not error < tolerance:
 			raise ValueError(f"{name} exceeds {tolerance}")
 
+	def unpack(name, scale_name):
+		packed, scale = read(name), read(scale_name)
+		assert packed.dtype == F8_DTYPE and packed.shape == y.shape
+		assert scale.dtype == torch.float32 and scale.shape == y.shape[:-1]
+		assert scale.isfinite().all() and (scale >= 0).all()
+		rms = packed.float().square().mean(-1).sqrt()
+		assert (rms[-1, 0] == 0) and (scale[-1, 0] == 0)
+		assert torch.equal(rms == 0, scale == 0)
+		torch.testing.assert_close(rms[scale > 0], torch.full_like(rms[scale > 0], 8), atol=0.1, rtol=0)
+		assert (scale[:, 1] > 0).all()
+		assert torch.equal(scale[:, 2], scale[:, 1] * 2**22)
+		assert torch.equal(packed[:, 2].float(), packed[:, 1].float())
+		return packed.float() * scale.unsqueeze(-1)
+
 	actual_q = read("dq")
 	assert actual_q.shape == dq.shape
 	compare("dQ", actual_q, dq, 2e-5)
-	compare("dY", read("dy").float(), dy, 0.06)
-	# History now holds the projected gradients in the original byte storage.
+	compare("dY", unpack("dy", "dy_scales"), dy, 0.06)
+	# History retains G after the dX scratch and its scale have been reused for dY.
 	x = torch.stack(x).detach()
 	g = dx - x * (dx*x).mean(-1, keepdim=True)
-	compare("projected dX", read("history").view(torch.int8) * read("scales").unsqueeze(-1), g, 0.011)
+	torch.testing.assert_close(read("scales"), g.square().mean(-1).sqrt() / 8, atol=0, rtol=1e-5)
+	compare("projected dX", unpack("history", "scales"), g, 0.03)
 
 
 if __name__ == "__main__":
@@ -67,7 +90,7 @@ if __name__ == "__main__":
 	torch.manual_seed(42)
 	torch.set_num_threads(4)
 	# Include an uneven split over query reduction blocks and a full-depth case.
-	for count, tokens in ((7, 517), (65, 3)):
+	for count, tokens in ((7, 517), (65, 17)):
 		path = Path("tmp/attnres_bwd") / str(count)
 		if args.create_inputs:
 			create_inputs(path, count, tokens)

@@ -3,11 +3,9 @@
 
 from pathlib import Path
 
-import torch
-
 from block_utils import F8_DTYPE, F_WIDTH, MODEL_DIM, N_INPUTS, load_tensor
 from new_block import ffn_y_projection
-from verify_tensor import check_weight_gradient, load_safetensor
+from verify_tensor import check_ffn_weight_gradient, load_safetensor
 
 
 def verify() -> None:
@@ -23,8 +21,7 @@ def verify() -> None:
 	weights.requires_grad_()
 	# Differentiate only the projection, using exactly the FP8 values that entered CUDA.
 	y = ffn_y_projection(f.float(), weights)
-	expected, = torch.autograd.grad(y, weights, grad_outputs=dy.float())
-	check_weight_gradient("FFN dW_y", actual, expected)
+	check_ffn_weight_gradient("FFN dW_y", actual, y, weights, dy)
 
 
 if __name__ == "__main__":

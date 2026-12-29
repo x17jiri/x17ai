@@ -81,15 +81,30 @@ namespace b16 {
 		Interleaved,
 	};
 
-	// Expand two adjacent bytes into an MMA register. FP8 activations
-	// retain their exponent bias, compensated once in the output scale.
-	template<typename T, bool HIGH>
-	X17_DEVICE u32 unpack_f16(u32 bytes) {
+	// Each high byte holds an E4M3 code. Multiplying both lanes by 2^120
+	// restores the BF16 exponent bias and leaves zero inputs at zero.
+	X17_DEVICE u32 unpack_e4m3_bf16(u32 pair) {
+		u32 raw = (pair & 0x80008000u) | ((pair & 0x7f007f00u) >> 4);
+		constexpr u32 bias = ((127u + 120u) << 7) * 0x10001u;
+		u32 result;
+		asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(result)
+			: "r"(raw), "r"(bias), "r"(0x80008000u));
+		return result;
+	}
+
+	// Expand two adjacent bytes into an MMA register.
+	template<typename T, typename Elem, bool HIGH>
+	X17_DEVICE u32 unpack_adjacent(u32 bytes) {
 		if constexpr (std::is_same_v<T, b8::E4m3>) {
 			u32 x = __byte_perm(bytes, 0, HIGH ? 0x3424 : 0x1404);
-			return (x & 0x80008000u) | ((x & 0x7f007f00u) >> 1);
+			if constexpr (std::is_same_v<Elem, bf16>) {
+				return unpack_e4m3_bf16(x);
+			} else {
+				// FP16 retains the E4M3 bias until the output scale.
+				return (x & 0x80008000u) | ((x & 0x7f007f00u) >> 1);
+			}
 		} else {
-			static_assert(std::is_same_v<T, i8>);
+			static_assert(std::is_same_v<T, i8> && std::is_same_v<Elem, f16>);
 			// Bit pattern 0x64xx represents 1024 + xx. Flip the sign
 			// bit to bias signed bytes by 128, then subtract 1152.
 			u32 x = __byte_perm(bytes ^ 0x80808080u, 0x64646464u, HIGH ? 0x4342 : 0x4140);
@@ -103,7 +118,7 @@ namespace b16 {
 		typename T,
 		const usize _GN,
 		const usize _M, const usize _K,
-		const usize _GMEM_PRELOAD, KOrder TRANS_K_ORDER, typename _Elem = bf16
+		const usize _GMEM_PRELOAD, KOrder TRANS_K_ORDER, typename _Elem = bf16, bool SCALE_ROWS = false
 	>
 	struct ByteMatrixLoader {
 		using Elem = _Elem;
@@ -111,14 +126,8 @@ namespace b16 {
 		static constexpr f64 DECODE_SCALE =
 			std::is_same_v<Elem, f16> && std::is_same_v<T, b8::E4m3> ? b8::E4M3_F16_SCALE : 1.0;
 		static_assert(std::is_same_v<T, b8::E4m3> || std::is_same_v<T, i8>);
-
-		X17_DEVICE static bf16 decode_byte(u8 value) {
-			if constexpr (std::is_same_v<T, b8::E4m3>) {
-				return b8::e4m3_to_bf16(value);
-			} else {
-				return bf16(f32(i8(value)));
-			}
-		}
+		static_assert(!SCALE_ROWS || (std::is_same_v<T, b8::E4m3> && std::is_same_v<Elem, bf16>
+			&& TRANS_K_ORDER == KOrder::Interleaved));
 
 		static constexpr usize GN = _GN;
 		static constexpr usize M = _M;
@@ -129,7 +138,9 @@ namespace b16 {
 		static_assert(M % 32 == 0);
 		static_assert(K * GMEM_PRELOAD * sizeof(T) % 128 == 0);
 
-		static constexpr usize SMEM_BYTES = M * K * GMEM_PRELOAD * sizeof(T);
+		static constexpr usize TILE_BYTES = M * K * GMEM_PRELOAD * sizeof(T);
+		static constexpr usize SCALE_BYTES = SCALE_ROWS ? M * GMEM_PRELOAD * sizeof(f32) : 0;
+		static constexpr usize SMEM_BYTES = TILE_BYTES + SCALE_BYTES;
 
 		using GInput = GMatrixDynSize<T, GN>;
 		using SPreload = b8::SMatrix<T, M, K * GMEM_PRELOAD>;
@@ -137,19 +148,24 @@ namespace b16 {
 		usize _m_rows;
 		GInput gInput;
 		SPreload sPreload;
+		const f32 *scales;
+		u32 sScales;
 
 		X17_DEVICE usize m_rows() const { return _m_rows; }
 		X17_DEVICE usize n_cols() const { return GN; }
 
-		X17_DEVICE ByteMatrixLoader(T *gmem_addr, usize m_rows):
-			_m_rows(m_rows),
-			gInput(gmem_addr),
-			sPreload()
+		X17_DEVICE ByteMatrixLoader(T *gmem_addr, usize m_rows) requires(!SCALE_ROWS):
+			_m_rows(m_rows), gInput(gmem_addr), sPreload()
+		{}
+
+		X17_DEVICE ByteMatrixLoader(T *gmem_addr, usize m_rows, const f32 *scale) requires(SCALE_ROWS):
+			_m_rows(m_rows), gInput(gmem_addr), sPreload(), scales(scale)
 		{}
 
 		template<const u32 CAP>
 		X17_DEVICE void alloc_smem(SMemAllocator<CAP> &smem_alloc) {
-			sPreload._ptr = smem_alloc.alloc(SMEM_BYTES);
+			sPreload._ptr = smem_alloc.alloc(TILE_BYTES);
+			if constexpr (SCALE_ROWS) sScales = smem_alloc.alloc(SCALE_BYTES);
 		}
 
 		template<const usize THREADS_PER_BLOCK>
@@ -159,22 +175,30 @@ namespace b16 {
 				gInput, m, k,
 				sPreload, 0, K * (step % GMEM_PRELOAD)
 			);
+			if constexpr (SCALE_ROWS) {
+				static_assert(M % 4 == 0 && M/4 <= THREADS_PER_BLOCK);
+				if (threadIdx.x < M/4) {
+					usize offset = 4 * threadIdx.x;
+					sm80::cp_async(scales + m + offset, sScales + (M*(step % GMEM_PRELOAD) + offset)*sizeof(f32));
+				}
+			}
 		}
 
 		X17_DEVICE void load_fragment(usize step, usize m, usize k, Fragment_32x32<Elem> &frag) {
+			static_assert(!SCALE_ROWS, "Token scales apply to transposed gradients");
 			usize first_col = K * (step % GMEM_PRELOAD);
 			b8::Fragment_32x32<T> bytes;
 			b8::load_fragment(sPreload, 32*m, first_col + 32*k, bytes);
 			// Each lane keeps its four adjacent bytes. Within 16 columns the
 			// two MMA halves see [0,1,4,5,8,9,12,13] and [2,3,6,7,10,11,14,15].
-			if constexpr (std::is_same_v<Elem, f16>) {
+			if constexpr (std::is_same_v<Elem, f16> || std::is_same_v<T, b8::E4m3>) {
 				X17_UNROLL for (usize i = 0; i < 2; ++i) {
 					X17_UNROLL for (usize j = 0; j < 2; ++j) {
 						auto &dst = frag.v16x32[i].h16x16[j];
 						X17_UNROLL for (usize r = 0; r < 2; ++r) {
 							u32 x = bytes.v16x32[i].h16x16[j].v8x16[r].data;
-							dst.sub[r][0].val = unpack_f16<T, false>(x);
-							dst.sub[r][1].val = unpack_f16<T, true>(x);
+							dst.sub[r][0].val = unpack_adjacent<T, Elem, false>(x);
+							dst.sub[r][1].val = unpack_adjacent<T, Elem, true>(x);
 						}
 					}
 				}
@@ -187,7 +211,7 @@ namespace b16 {
 			usize step, usize m, usize k, Fragment_32x32<bf16> &frag
 		) requires(std::is_same_v<Elem, bf16>) {
 			// Two transposed loads use Interleaved. Match Natural when the
-			// other operand uses load_fragment() followed by cast<false>().
+			// other operand uses load_fragment() with adjacent pairs.
 			usize lane = threadIdx.x % WARP_SIZE;
 			if constexpr (TRANS_K_ORDER == KOrder::Natural) {
 				lane = (lane & 17) + ((lane & 6) << 1) + ((lane & 8) >> 2);
@@ -196,6 +220,16 @@ namespace b16 {
 			usize col = K * (step % GMEM_PRELOAD) + 32*k;
 			u32 addr = sPreload._ptr + row * SPreload::ROW_BYTES
 				+ (col ^ ((row & 7) << 4));
+
+			// Each interleaved pair holds two adjacent tokens. Reuse its
+			// multipliers for all four features owned by this lane.
+			f32 scale[4][2];
+			if constexpr (SCALE_ROWS) {
+				usize token = M*(step % GMEM_PRELOAD) + 32*m + 2*(lane % 4);
+				X17_UNROLL for (usize i = 0; i < 4; ++i) {
+					load_shared_2x32b(sScales + (token + 8*i)*sizeof(f32), scale[i][0], scale[i][1]);
+				}
+			}
 
 			// ldmatrix.trans moves pairs of adjacent bytes together.
 			// Keep even/odd features in separate 8-row subtiles until the store.
@@ -207,10 +241,19 @@ namespace b16 {
 				X17_UNROLL for (usize i = 0; i < 4; ++i) {
 					auto &tile = frag.v16x32[j].h16x16[i/2];
 					X17_UNROLL for (usize p = 0; p < 2; ++p) {
-						tile.sub[p][i%2].set(
-							decode_byte(u8(words[i] >> (8*p))),
-							decode_byte(u8(words[i] >> (8*p + 16)))
-						);
+						auto &dst = tile.sub[p][i%2];
+						if constexpr (std::is_same_v<T, b8::E4m3>) {
+							// Select the same feature from both tokens.
+							u32 pair = __byte_perm(words[i], 0, p ? 0x3414 : 0x2404);
+							dst.val = unpack_e4m3_bf16(pair);
+							if constexpr (SCALE_ROWS) {
+								f32 lo = __uint_as_float(dst.val << 16);
+								f32 hi = __uint_as_float(dst.val & 0xffff0000u);
+								dst.set(bf16(lo * scale[i][0]), bf16(hi * scale[i][1]));
+							}
+						} else {
+							dst.set(bf16(f32(i8(words[i] >> (8*p)))), bf16(f32(i8(words[i] >> (8*p + 16)))));
+						}
 					}
 				}
 			}
@@ -219,6 +262,9 @@ namespace b16 {
 
 	template<usize GN, usize M, usize K, usize GMEM_PRELOAD = 2, KOrder ORDER = KOrder::Interleaved>
 	using E4m3MatrixLoader = ByteMatrixLoader<b8::E4m3, GN, M, K, GMEM_PRELOAD, ORDER>;
+
+	template<usize GN, usize M, usize K>
+	using GradientMatrixLoader = ByteMatrixLoader<b8::E4m3, GN, M, K, 2, KOrder::Interleaved, bf16, true>;
 
 	template<usize GN, usize M, usize K, usize GMEM_PRELOAD = 2, KOrder ORDER = KOrder::Interleaved>
 	using I8MatrixLoader = ByteMatrixLoader<i8, GN, M, K, GMEM_PRELOAD, ORDER>;

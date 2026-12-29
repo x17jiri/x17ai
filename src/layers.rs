@@ -1,4 +1,4 @@
-//! Per-layer parameters and forward launches. Kernels and workspace are shared across depth.
+//! Per-layer parameters and launches. Kernels and workspace are shared across depth.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -12,6 +12,7 @@ use x17ai::tensor::Tensor;
 use super::{
 	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE,
 	create_attn_kernel, create_attn_kv_kernel,
+	create_ffn_df_kernel, create_ffn_dw_f_kernel, create_ffn_dw_y_kernel, create_ffn_dx_kernel,
 	create_ffn_f_kernel, create_ffn_y_kernel, create_i8_projection_kernel, invalid_data,
 };
 
@@ -54,6 +55,31 @@ pub struct AttnScratch {
 
 pub struct FfnScratch {
 	pub f: Tensor,
+}
+
+/// One workspace for replay and both weight gradients. No FFN optimizer yet.
+pub struct FfnBackward {
+	dw_y_kernel: gemm::GemmKernel<gemm::WeightGradEpilogue>,
+	df_kernel: gemm::GemmKernel<gemm::GeGluEpilogue>,
+	dw_f_kernel: gemm::GemmKernel<gemm::WeightGradEpilogue>,
+	dx_kernel: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	pub dw_y: Tensor,
+	pub dw_f: Tensor,
+	pub factors_or_dz: Tensor,
+}
+
+impl FfnBackward {
+	pub fn new(device: &Rc<CudaDevice>, dim: usize, tokens: usize, diag: &mut Diagnostics) -> Result<Self> {
+		Ok(Self {
+			dw_y_kernel: create_ffn_dw_y_kernel(device.clone(), dim, F_WIDTH, diag)?,
+			df_kernel: create_ffn_df_kernel(device.clone(), dim, F_WIDTH, diag)?,
+			dw_f_kernel: create_ffn_dw_f_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
+			dx_kernel: create_ffn_dx_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
+			dw_y: Tensor::new_empty(&[dim, F_WIDTH], DType::F32, device.clone())?,
+			dw_f: Tensor::new_empty(&[2 * F_WIDTH, dim], DType::F32, device.clone())?,
+			factors_or_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?,
+		})
+	}
 }
 
 /// Retained per attention layer for the backward pass.
@@ -228,6 +254,27 @@ impl FfnLayer {
 	}
 
 	/// Pass a backvec only when recomputing GeGLU for backward.
+	fn add_geglu<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a FfnKernels,
+		x: &'a Tensor,
+		scratch: &'a FfnScratch,
+		backvec: Option<&'a Tensor>,
+		deps: &[Node],
+	) -> Result<Node> {
+		Ok(graph.add_kernel(
+			&kernels.f,
+			gemm::GemmArgs {
+				a: x,
+				b: &self.f,
+				c: &scratch.f,
+				extra: gemm::GeGluExtraArgs { backvec },
+			},
+			deps,
+		)?)
+	}
+
 	pub fn add_forward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
@@ -238,16 +285,7 @@ impl FfnLayer {
 		backvec: Option<&'a Tensor>,
 		deps: &[Node],
 	) -> Result<Node> {
-		let f = graph.add_kernel(
-			&kernels.f,
-			gemm::GemmArgs {
-				a: x,
-				b: &self.f,
-				c: &scratch.f,
-				extra: gemm::GeGluExtraArgs { backvec },
-			},
-			deps,
-		)?;
+		let f = self.add_geglu(graph, kernels, x, scratch, backvec, deps)?;
 		let y_args = gemm::GemmArgs {
 			a: &scratch.f,
 			b: &self.y,
@@ -255,5 +293,42 @@ impl FfnLayer {
 			extra: gemm::NoExtraArgs::new(),
 		};
 		Ok(graph.add_kernel(&kernels.y, y_args, &[f])?)
+	}
+
+	/// Replace dY with dX at its existing per-token scale. Wait for both
+	/// returned nodes before reusing the gradient scale or replay workspace.
+	pub fn add_backward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a FfnKernels,
+		scratch: &'a FfnScratch,
+		bwd: &'a FfnBackward,
+		x: &'a Tensor,
+		dy: &'a Tensor,
+		grad_scale: &'a Tensor,
+		deps: &[Node],
+	) -> Result<[Node; 2]> {
+		let dz = &bwd.factors_or_dz;
+		let replay = self.add_geglu(graph, kernels, x, scratch, Some(dz), deps)?;
+		let dw_y = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
+			a: dy, b: &scratch.f, c: &bwd.dw_y,
+			extra: gemm::WeightGradExtraArgs { grad_scale },
+		}, &[replay])?;
+		// Each dF tile preloads its own factors before overwriting them.
+		// Both dZ consumers undo its fixed storage scale in their epilogues.
+		let df = graph.add_kernel(&bwd.df_kernel, gemm::GemmArgs {
+			a: dy, b: &self.y, c: dz,
+			extra: gemm::GeGluExtraArgs { backvec: Some(dz) },
+		}, &[replay])?;
+		let dw_f = graph.add_kernel(&bwd.dw_f_kernel, gemm::GemmArgs {
+			a: dz, b: x, c: &bwd.dw_f,
+			extra: gemm::WeightGradExtraArgs { grad_scale },
+		}, &[df])?;
+		// dX may run alongside dW_f once both readers of dY have finished.
+		let dx = graph.add_kernel(&bwd.dx_kernel, gemm::GemmArgs {
+			a: dz, b: &self.f, c: dy,
+			extra: gemm::NoExtraArgs::new(),
+		}, &[df, dw_y])?;
+		Ok([dx, dw_f])
 	}
 }

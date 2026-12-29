@@ -24,11 +24,11 @@ extern "C" int setup_dw(int *regs, int *blocks) {
 
 extern "C" int run_fp8(
 	cudaStream_t stream, usize tokens, const i8 *x, i8 *weights, const u16 *targets,
-	f32 *lse, f32 *loss, b8::E4m3 *dx
+	f32 *lse, f32 *loss, b8::E4m3 *dx, f32 *dx_scale
 ) {
 	using namespace vocab;
 	if (!tokens || tokens % M) return cudaErrorInvalidValue;
-	forward_dx<<<tokens/M, THREADS, SMEM_BYTES, stream>>>(x, weights, targets, lse, loss, dx);
+	forward_dx<<<tokens/M, THREADS, SMEM_BYTES, stream>>>(x, weights, targets, lse, loss, dx, dx_scale);
 	return cudaGetLastError();
 }
 

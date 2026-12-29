@@ -98,8 +98,18 @@ def create_inputs() -> None:
 	store_tensor(ffn_y_weights, "ffn_y_weights_f32.bin", expected_variance=1.0)
 	store_tensor(ffn_y_weights, "ffn_y_weights_i8.bin")
 	store_tensor(ffn_y_weights, "ffn_y_weights_i8.safetensors")
-	# Stand in for the gradient accumulated by later AttnRes layers.
-	store_tensor(new_randn(N_INPUTS, MODEL_DIM, generator=generator), "ffn_d_y_f8.safetensors")
+	create_ffn_gradient()
+
+def create_ffn_gradient() -> None:
+	# Match AttnRes storage with different magnitudes even for adjacent tokens.
+	rng = torch.Generator(device=my_device).manual_seed(46)
+	dy = new_randn(N_INPUTS, MODEL_DIM, generator=rng).float()
+	dy *= 8 * torch.rsqrt(dy.square().mean(-1, keepdim=True))
+	scale = torch.empty(N_INPUTS, dtype=torch.float32).uniform_(-13, -2, generator=rng).exp2()
+	dy[0].zero_()
+	scale[0] = 0
+	store_tensor(dy, "ffn_d_y_f8.safetensors")
+	store_tensor(scale, "ffn_d_y_scale_f32.safetensors")
 
 def rms_norm(tensor: torch.Tensor, eps: float = L2_NORM_EPS) -> tuple[torch.Tensor, torch.Tensor]:
 	rrms = torch.rsqrt(torch.mean(tensor * tensor, dim=-1, keepdim=True) + eps)

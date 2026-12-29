@@ -16,6 +16,13 @@ use super::CudaDevice;
 
 //--------------------------------------------------------------------------------------------------
 
+/// Compare byte ranges on the same CUDA device, including views into a larger tensor.
+pub(super) fn overlaps(a: &Tensor, b: &Tensor) -> bool {
+	let x = a.device_ptr().ptr.addr();
+	let y = b.device_ptr().ptr.addr();
+	x < y + b.bytes() && y < x + a.bytes()
+}
+
 pub(super) fn matrix_shape(
 	op_name: &'static str,
 	tensor_name: &'static str,

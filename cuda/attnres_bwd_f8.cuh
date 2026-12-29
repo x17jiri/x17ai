@@ -18,41 +18,39 @@ namespace attnres {
 			}
 		}
 
-		template<typename T>
-		X17_DEVICE void load(const T *p) {
-			static_assert(std::is_same_v<T, i8> || std::is_same_v<T, b8::E4m3>);
+		X17_DEVICE void load(const b8::E4m3 *p, f32 scale = 1.0f) {
 			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
 				Codes codes;
 				codes.packed = reinterpret_cast<const int4 *>(p)[threadIdx.x + j*BLOCK];
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					if constexpr (std::is_same_v<T, i8>) v[16*j+i] = f32(codes.bytes[i]);
-					else v[16*j+i] = b8::e4m3_to_f32(codes.fp8[i]);
+					v[16*j+i] = b8::e4m3_to_f32(codes.fp8[i]) * scale;
 				}
 			}
 		}
 
-		// FP8 dX is already on an FP8 grid. Rounding G back to that grid
-		// can erase the small correction along X and bias later dot products.
-		X17_DEVICE void store_projected(i8 *p, f32 *scale) const {
-			f32 peak = 0;
-			X17_UNROLL for (usize i = 0; i < N; ++i) peak = fmaxf(peak, fabsf(v[i]));
-			peak = reduce_token<BLOCK, true>(peak);
-			const f32 inv = peak > 0 ? math::fast::divide(127.0f, peak) : 0;
-			if (threadIdx.x == 0) *scale = peak/127.0f;
-			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
-				Codes codes;
-				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					codes.bytes[i] = b8::f32_to_fixedi8(v[16*j+i]*inv);
+		X17_DEVICE void store_gradient(b8::E4m3 *p, f32 *scale, const Channels *x = nullptr) const {
+			auto factors = b8::gradient_scale<D>(dot(*this));
+			if (threadIdx.x == 0) *scale = factors.decode;
+			// Rounding G back onto the dX grid can undo the RMSNorm projection.
+			// Correct the rounding error along X twice. Each trial pack changes
+			// which channels round up, so the second pass measures the remainder.
+			Channels target;
+			X17_UNROLL for (usize i = 0; i < N; ++i) target.v[i] = v[i] * factors.encode;
+			Channels normalized = target;
+			if (x) {
+				X17_UNROLL for (usize pass = 0; pass < 2; ++pass) {
+					Channels error;
+					X17_UNROLL for (usize i = 0; i < N; ++i) {
+						auto code = b8::f32_to_e4m3(normalized.v[i]);
+						error.v[i] = b8::e4m3_to_f32(code) - target.v[i];
+					}
+					normalized.add(-error.dot(*x) * f32(RMS_FACTOR<D>), *x);
 				}
-				reinterpret_cast<int4 *>(p)[threadIdx.x + j*BLOCK] = codes.packed;
 			}
-		}
-
-		X17_DEVICE void store(b8::E4m3 *p) const {
 			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
 				Codes codes;
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					codes.fp8[i] = b8::f32_to_e4m3(v[16*j+i]);
+					codes.fp8[i] = b8::f32_to_e4m3(normalized.v[16*j+i]);
 				}
 				reinterpret_cast<int4 *>(p)[threadIdx.x + j*BLOCK] = codes.packed;
 			}
@@ -74,7 +72,7 @@ namespace attnres {
 	template<usize D>
 	X17_DEVICE void backward(
 		const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
-		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
+		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials
 	) {
 		using Row = Channels<D>;
 		Row dq = {};
@@ -101,7 +99,7 @@ namespace attnres {
 				}
 			}
 			Row g;
-			g.load(grad + size_t(t)*D);
+			g.load(grad + size_t(t)*D, grad_scale[t]);
 			g.add(-g.dot(x) * f32(RMS_FACTOR<D>), x);
 
 			// Sum the contributions of all visible normalized keys to dQ.
@@ -123,24 +121,25 @@ namespace attnres {
 			for (usize j = i == 0 ? 1 : i; j < count; ++j) {
 				size_t row = size_t(j)*tokens + t;
 				Row receiver_q, receiver_g;
-				f32 grad_scale = 1.0f;
+				f32 receiver_scale = 1.0f;
 				if (j == i) {
 					receiver_q = q;
 					receiver_g = g;
 				} else {
 					receiver_q.load_query(queries + size_t(j-1)*D);
-					receiver_g.load(reinterpret_cast<const i8 *>(history + row*D));
-					grad_scale = rrms[row];
+					receiver_g.load(history + row*D);
+					receiver_scale = rrms[row];
 				}
-				f32 w = grad_scale * math::fast::expb(receiver_q.dot(y)*r - saved_m[row - tokens]);
+				f32 w = receiver_scale * math::fast::expb(receiver_q.dot(y)*r - saved_m[row - tokens]);
 				dy.add(w, receiver_g);
 				dk.add(w * receiver_g.dot(y), receiver_q);
 			}
 			// Differentiate the source key RMSNorm once, after summing dK.
 			dk.add(-dk.dot(y) * (key_scale * key_scale * f32(RMS_FACTOR<D>)), y);
 			dy.add(key_scale, dk);
-			g.store_projected(reinterpret_cast<i8 *>(history + slot*D), rrms + slot);
-			dy.store(grad + size_t(t)*D);
+			// Earlier layers still need G. Only dX and its scale can be reused for dY.
+			g.store_gradient(history + slot*D, rrms + slot, &x);
+			dy.store_gradient(grad + size_t(t)*D, grad_scale + t);
 		}
 		if (i == 0) return;
 		X17_UNROLL for (usize k = 0; k < Row::N; ++k) {

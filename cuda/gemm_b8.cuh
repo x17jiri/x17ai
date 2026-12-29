@@ -288,6 +288,31 @@ namespace b8 {
 		}
 	};
 
+	// A transposed byte load of B gives each lane four adjacent columns
+	// in order 0, 2, 1, 3. Pack them locally before the usual vector stores.
+	struct E4m3EvenOddStore: E4m3Store {
+		using E4m3Store::E4m3Store;
+
+		template<usize N_TILES>
+		X17_DEVICE void conv_store(
+			usize row, usize col,
+			b32::Fragment_32x32<f32> (&acc)[N_TILES]
+		) {
+			Fragment_32x32<E4m3> out[N_TILES];
+			X17_UNROLL for (usize i = 0; i < 4; ++i) {
+				X17_UNROLL for (usize j = 0; j < 2*N_TILES; ++j) {
+					auto &tile = acc[j/2].v16x32[i/2].h16x16[j%2].v8x16[i%2];
+					auto &even = tile.h8x8[0];
+					auto &odd = tile.h8x8[1];
+					out[j/2].v16x32[i/2].h16x16[j%2].v8x16[i%2].set(
+						convert(even.get0()), convert(odd.get0()), convert(even.get1()), convert(odd.get1())
+					);
+				}
+			}
+			direct_store(row, col, out);
+		}
+	};
+
 	template<typename Store, usize _M_PER_BLOCK, usize _N_PER_BLOCK, f64 SCALE>
 	struct ScaledMatrixWriter: Store {
 		static constexpr usize M_PER_BLOCK = _M_PER_BLOCK;
@@ -311,7 +336,7 @@ namespace b8 {
 		) {
 			X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
 				if constexpr (SCALE == 1.0) {
-					Store::conv_store(row + 32*mi, col, acc);
+					Store::conv_store(row + 32*mi, col, acc[mi]);
 				} else {
 					b32::Fragment_32x32<f32> t[N_TILES];
 					X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {

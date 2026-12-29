@@ -21,9 +21,9 @@ void replay(
 extern "C" X17_KERNEL(attnres::BLOCK)
 void backward(
 	const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
-	usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *partials
+	usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials
 ) {
-	attnres::backward<{{model_dim}}>(queries, history, rrms, saved_m, tokens, count, i, grad, partials);
+	attnres::backward<{{model_dim}}>(queries, history, rrms, saved_m, tokens, count, i, grad, grad_scale, partials);
 }
 
 extern "C" X17_KERNEL(attnres::BLOCK)

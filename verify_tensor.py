@@ -128,25 +128,36 @@ def f8_ordered_int(bits: torch.Tensor) -> torch.Tensor:
 	return torch.where(sign == 0, bits_i32 + 0x80, 0x80 - (bits_i32 & 0x7F))
 
 
-def check_weight_gradient(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
-	if actual.shape != expected.shape or actual.dtype != torch.float32:
+def ffn_grad_scale(tokens: int) -> torch.Tensor:
+	scale = load_safetensor("tmp/block_torch/ffn_d_y_scale_f32.safetensors")
+	if scale.dtype != torch.float32 or scale.shape != (tokens,):
+		raise ValueError("unexpected FFN gradient scale shape or dtype")
+	return scale[:, None]
+
+
+def check_ffn_weight_gradient(
+	name: str, actual: torch.Tensor, output: torch.Tensor, weights: torch.Tensor, codes: torch.Tensor,
+) -> None:
+	if actual.shape != weights.shape or actual.dtype != torch.float32:
 		raise ValueError(f"unexpected {name} shape or dtype")
-	actual = actual.double()
-	expected = expected.double()
-	diff = actual - expected
-	scale = expected.norm()
-	relative_error = diff.norm() / scale
-	ratio = actual.norm() / scale
-	cosine = (actual * expected).sum() / (actual.norm() * scale)
-	print(
-		f"{name}: relative RMS error={relative_error:.6g}, cosine={cosine:.10f}, "
-		f"RMS ratio={ratio:.9f}, max abs error={diff.abs().max():.6g}"
-	)
-	# The tensor cores and CPU reduce the token dimension in different orders.
-	# Check the full tensor as well as individual entries, including near zero.
-	if not relative_error < 1e-5:
+	grad = codes.float() * ffn_grad_scale(len(codes))
+	# Compare the scaled result both before and after rounding the MMA operand.
+	expected, = torch.autograd.grad(output, weights, grad_outputs=grad, retain_graph=True)
+	error = (actual - expected).norm() / expected.norm()
+	print(f"{name} relative error against FP32 scales and products {error:.6g}")
+	if not error < 0.002:
+		raise ValueError(f"{name} exceeds BF16 rounding tolerance")
+
+	rounded, = torch.autograd.grad(output, weights, grad_outputs=grad.bfloat16().float())
+	actual, rounded = actual.double(), rounded.double()
+	diff = actual - rounded
+	relative_error = diff.norm() / rounded.norm()
+	print(f"{name} relative error against BF16 operands {relative_error:.6g}, max abs error {diff.abs().max():.6g}")
+	# Variable scales span eleven exponent steps. Small terms round off
+	# differently in the tensor cores' 1024 MMA steps and the CPU reduction.
+	if not relative_error < 4e-5:
 		raise ValueError(f"{name} relative RMS error exceeds the FP32 reduction tolerance")
-	torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-4)
+	torch.testing.assert_close(actual, rounded, rtol=6e-5, atol=2e-4)
 
 
 def check_f8_steps(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:

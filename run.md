@@ -108,8 +108,8 @@ Restart the process after a device assertion. Use
 to time the lookup alone and verify every output row against the table.
 
 The [vocabulary head](src/vocab.rs) consumes the final AttnRes mixture of
-all 65 history entries. The graph keeps FP32 log-sum-exp and normalized
-FP8 dX on the GPU and downloads 64 KiB of FP32 cross-entropy values.
+all 65 history entries. The graph keeps FP32 log-sum-exp, FP8 dX and
+its FP32 per-token scale on the GPU and downloads 64 KiB of FP32 cross-entropy values.
 The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
@@ -117,8 +117,14 @@ Append `--lion` to the token command to run one fused vocabulary weight
 update after dX, using the benchmark settings (learning rate 0.0001,
 β₁ 0.9, β₂ 0.99, decay 0.1). Loss is measured before the update.
 The same flag runs [AttnRes backward](docs/backward.md#full-attnres-backward)
-through the final query, reusing the vocabulary dX buffer for the last
-FFN dY. The stack weights remain frozen. Updated weights and optimizer state live only
+through the final two queries. The graph replays the final FFN input
+and GeGLU, computes both weight gradients and dX, then runs the next
+AttnRes step to gather the last attention dY. These steps reuse the
+32 MiB gradient buffer and its 64 KiB scale buffer. Projected gradients
+and scales stay in the retired history and key multiplier slots. The factors share 64 MiB
+with the preactivation gradient. The two FP32 weight gradients take
+another 48 MiB. The FFN weights remain frozen.
+Updated vocabulary weights and optimizer state live only
 in the graph's GPU buffers and are discarded when the process exits.
 
 Run `cargo run -- --model model` to upload `tmp/block_torch/x_f8.safetensors`
@@ -136,7 +142,8 @@ each pair. The [stack launcher](src/stack.rs) loads the query matrix once
 and builds one CUDA graph. The default stack has 288 layer kernels,
 32 attention downloads and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
-download and optionally one Lion kernel and two AttnRes backward kernels.
+download and optionally one Lion kernel, two AttnRes backward steps
+(two kernels each), two replay kernels and four FFN backward GEMMs.
 Each AttnRes node waits for the newest
 history slot. Q, gate and KV can run concurrently once their input is ready.
 Attention waits for all three projections and the preceding attention download
@@ -200,9 +207,9 @@ to U8 and reads the weight tile transposed. It skips the maximum reduction
 and accumulator rescaling when no lane sees a higher score. After the last
 tile, it reads the target row again to compute the target logit and subtract
 its contribution from dX. The kernel writes FP32 base-2 L and loss in nats.
-It normalizes dX across the 2,048 channels of each token in FP32 and
-stores it as FP8 E4M3 without retaining the original magnitude. See the
-[convergence note](docs/backward.md#vocabulary-input-gradient).
+It scales each 2,048-channel dX row to RMS 8 before E4M3 rounding and
+saves an [FP32 multiplier](docs/backward.md#gradient-storage) to restore
+the gradient magnitude.
 
 The [weight gradient kernel](cuda/vocab_dw.cuh) uses the same double buffering
 with X and W exchanged. Its 4,096 blocks each handle eight vocabulary rows
@@ -213,7 +220,7 @@ for the second MMA. The reference path writes FP32 dW. The
 [fused Lion path](docs/backward.md#fused-lion-update) updates INT8 weights,
 INT16 remainders and BF16 momentum in place without storing dW.
 
-The benchmark checks normalized dX and summed-loss dW against FP32 PyTorch
+The benchmark checks decoded dX and summed-loss dW against FP32 PyTorch
 autograd and separate simulations of the kernel rounding. It also checks
 zero gradients, saturated probabilities, repeated targets and vocabulary
 rows absent from the targets. It compares three consecutive Lion steps
@@ -304,7 +311,9 @@ and `attn_m_f32` of shape `[60, 16384]`. Each learned head saves the
 base-2 maximum minus log2 of its output RMS multiplier.
 The test uses random temperatures for learned heads and zeros for positional heads.
 Both output matrices now have MODEL_DIM rows, and FFN backward reads
-`ffn_d_y_f8.safetensors`. If the attention inputs and configuration are
+`ffn_d_y_f8.safetensors` and `ffn_d_y_scale_f32.safetensors`. To regenerate
+just this pair, run `python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
+If the attention inputs and configuration are
 unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
 the saved attention activation and recompute its output projection.
 
