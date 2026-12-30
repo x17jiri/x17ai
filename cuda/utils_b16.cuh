@@ -672,9 +672,9 @@ namespace b16 {
 		// `b8` SMatrix uses the same swizzle, so we can use its loader
 		GMatrixDynSize<u8, 2*GN> b8_src(reinterpret_cast<u8 *>(src._ptr), src._stride_bytes);
 		b8::SMatrix<u8, M, 2*N> b8_dst(dst._ptr);
-		b8::async_load<THREADS_PER_BLOCK, HEIGHT, WIDTH>(
+		b8::async_load<THREADS_PER_BLOCK, HEIGHT, 2*WIDTH>(
 			tid,
-			b8_src, src_row, src_col,
+			b8_src, src_row, 2*src_col,
 			b8_dst, dst_row, 2*dst_col
 		);
 	}

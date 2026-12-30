@@ -227,7 +227,8 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          │              └─ Attention projection backward → dA (E4M3 + same scale)
          │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
          │                        ├─ A and dY → update attention W_y
-         │                        └─ G, Q, KV and offsets → dQ (FP16), dTemperature (FP32)
+         │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
+         │                        └─ G, Q, KV, offsets and kv_rrms → packed dKV (BF16)
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -330,8 +331,12 @@ Replay applies the per-token scale of dA before storing G and dz.
 At the default dimensions BF16 G reuses the GeGLU factor workspace and
 FP32 dz reuses the AttnRes query reduction workspace. The [attention
 query kernel](backward.md#attention-query-and-temperature-gradients) reads
-G directly. It writes 60 MiB of FP16 query
+G directly. It writes 60 MiB of BF16 query
 gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
+The [KV gradient kernel](backward.md#packed-kv-projection-gradient) writes
+124 MiB of BF16 in the forward KV layout. It differentiates the projection
+RMSNorm for learned K and positional V before the store. Both dQ and dKV
+include the receiver scale and can feed the projection GEMMs directly.
 
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip

@@ -14,7 +14,7 @@ from block_utils import (
 from verify_tensor import ffn_grad_scale, load_safetensor
 
 
-def reference(q, k, v, temperature, gate, grad, rows, g):
+def online_sum(q, k, v, temperature, rows):
 	# Column zero is the sink. Real key j occupies column j+1.
 	cols = torch.arange(len(k), device=q.device)[None, :]
 	length = rows.clamp(max=WINDOW_SIZE or N_INPUTS)
@@ -33,7 +33,11 @@ def reference(q, k, v, temperature, gate, grad, rows, g):
 		(score[:, :1] - final).exp(),
 		(p * (running - final).exp()[:, :, None]).flatten(1),
 	], dim=1)
-	u = weights @ v
+	return weights @ v
+
+
+def reference(q, k, v, temperature, gate, grad, rows, g):
+	u = online_sum(q, k, v, temperature, rows)
 	rrms = torch.rsqrt(u.square().mean(1, keepdim=True) + L2_NORM_EPS)
 	out = u * rrms * gate[:, None]
 	full = torch.autograd.grad(out, (q, temperature), grad, retain_graph=True)
@@ -71,9 +75,9 @@ def verify(full=False):
 	g = load("attn_g_bf16").view(n, N_HEADS, d)[:, :h]
 	if g.dtype != torch.bfloat16:
 		raise ValueError("expected BF16 attention replay gradient")
-	dq = load("attn_d_q_f16")
+	dq = load("attn_d_q_bf16")
 	dt = load("attn_d_temperature_f32").flatten()
-	if dq.shape != (n, Q_WIDTH) or dq.dtype != torch.float16 or dt.shape != (N_HEADS,) or dt.dtype != torch.float32:
+	if dq.shape != (n, Q_WIDTH) or dq.dtype != torch.bfloat16 or dt.shape != (N_HEADS,) or dt.dtype != torch.float32:
 		raise ValueError("unexpected attention gradient shape or dtype")
 	if dq[0].count_nonzero() or dt[h:].count_nonzero():
 		raise ValueError("sink-only dQ and positional temperature gradients must be zero")

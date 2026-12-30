@@ -300,7 +300,7 @@ impl AttnLayer {
 
 	/// Read W_y before Lion updates it. Replay consumes dA at dY's token scale
 	/// and regenerates the gated INT8 input needed by the weight reduction.
-	/// Return the replay node so dQ can run alongside the weight update.
+	/// Return the replay node so dQ and dKV can run alongside the weight update.
 	pub fn add_output_backward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,

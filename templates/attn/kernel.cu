@@ -55,9 +55,17 @@ extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
 void attn_dq(
 	usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
 	const f32 *temperature, const f32 *saved_m, const bf16 *g,
-	f16 *dq, f32 *partials, usize window
+	bf16 *dq, f32 *partials, usize window
 ) {
 	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, dq, partials, window);
+}
+
+extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
+void attn_dkv(
+	usize tokens, FixedI8 *q, const FixedI8 *kv, const f32 *temperature, const f32 *saved_m,
+	bf16 *g, const f32 *kv_rrms, bf16 *dkv, f32 sqrt_model_dim, usize window
+) {
+	DKV::run(tokens, q, kv, temperature, saved_m, g, kv_rrms, dkv, sqrt_model_dim, window);
 }
 
 // One warp per head, with one partial per 16 receivers.

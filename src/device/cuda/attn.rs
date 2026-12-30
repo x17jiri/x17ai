@@ -311,6 +311,19 @@ impl AttnKernel {
 		self.launcher.reduce_temperature(gradients, (graph, &[ready][..]))
 	}
 
+	pub fn dkv(
+		&self, args: AttnKernelArgs, gradients: AttnDKVArgs,
+	) -> Result<(), ErrPack<TensorOpError>> {
+		self.launcher.submit_dkv(args, gradients, Direct)
+	}
+
+	pub fn add_dkv<'a>(
+		&'a self, graph: &mut CudaGraph<'a>, args: AttnKernelArgs<'a>,
+		gradients: AttnDKVArgs<'a>, deps: &[Node],
+	) -> Result<Node, ErrPack<TensorOpError>> {
+		self.launcher.submit_dkv(args, gradients, (graph, deps))
+	}
+
 	pub fn n_ops(&self, seq_len: usize, window_size: usize) -> f64 {
 		self.launcher.config.n_ops(seq_len, window_size)
 	}
@@ -403,12 +416,23 @@ pub struct AttnReplayArgs<'a> {
 pub struct AttnDQArgs<'a> {
 	/// Decoded BF16 projected gradient from replay.
 	pub g: &'a Tensor,
-	/// Decoded FP16 gradient of Q, in the same layout as Q.
+	/// Decoded BF16 gradient of Q, in the same layout as Q.
 	pub dq: &'a Tensor,
 	/// One FP32 temperature partial per learned head and 16 receivers.
 	pub partials: &'a Tensor,
 	/// Reduced FP32 gradient, including zeros for positional heads.
 	pub d_temperature: &'a Tensor,
+}
+
+pub struct AttnDKVArgs<'a> {
+	/// BF16 replay gradient, including the receiver scale and gate.
+	pub g: &'a Tensor,
+	/// FP32 KV projection multipliers in source order [tokens, n_heads].
+	pub kv_rrms: &'a Tensor,
+	/// BF16 gradient before projection RMSNorm, packed like KV.
+	pub dkv: &'a Tensor,
+	/// Input width of the KV projection, used to decode kv_rrms.
+	pub model_dim: usize,
 }
 
 // This struct should only contain items where the source of truth naturally is the C++ CUDA code.
@@ -420,6 +444,8 @@ pub struct AttnLauncherMetadata {
 	pub Q_PER_BLOCK: usize,
 	pub DQ_HEADS: usize,
 	pub DQ_SMEM_BYTES: usize,
+	pub DKV_SMEM_BYTES: usize,
+	pub DKV_ROWS: usize,
 }
 
 struct AttnKernelLauncher {
@@ -429,6 +455,7 @@ struct AttnKernelLauncher {
 	kernel: CudaKernel,
 	replay: CudaKernel,
 	dq: CudaKernel,
+	dkv: CudaKernel,
 	reduce_temperature: CudaKernel,
 }
 
@@ -446,6 +473,7 @@ impl AttnKernelLauncher {
 		if metadata.THREADS_PER_BLOCK == 0
 			|| metadata.SMEM_BYTES == 0
 			|| metadata.DQ_SMEM_BYTES == 0
+			|| metadata.DKV_SMEM_BYTES == 0 || metadata.DKV_ROWS == 0
 			|| metadata.DQ_HEADS == 0 || config.learned_heads % metadata.DQ_HEADS != 0
 			|| !metadata.Q_PER_BLOCK.is_power_of_two() // Note: this also ensures != 0
 		{
@@ -465,10 +493,13 @@ impl AttnKernelLauncher {
 		let dq = kernel_build::load_cubin_kernel(
 			&device.stream, cubin_path, "attn_dq", metadata.DQ_SMEM_BYTES, diag,
 		)?;
+		let dkv = kernel_build::load_cubin_kernel(
+			&device.stream, cubin_path, "attn_dkv", metadata.DKV_SMEM_BYTES, diag,
+		)?;
 		let reduce_temperature = kernel_build::load_cubin_kernel(
 			&device.stream, cubin_path, "reduce_temperature", 0, diag,
 		)?;
-		Ok(Self { device, config, metadata, kernel, replay, dq, reduce_temperature })
+		Ok(Self { device, config, metadata, kernel, replay, dq, dkv, reduce_temperature })
 	}
 
 	fn validate_args(&self, args: AttnKernelArgs) -> Result<usize, ErrPack<TensorOpError>> {
@@ -550,7 +581,7 @@ impl AttnKernelLauncher {
 		let config = self.config;
 		for (name, tensor, rows, cols, dtype) in [
 			("g", g, tokens, config.o_stride, DType::Bf16),
-			("dq", dq, tokens, config.q_stride, DType::F16),
+			("dq", dq, tokens, config.q_stride, DType::Bf16),
 			("partials", partials, config.learned_heads, tokens / 16, DType::F32),
 		] {
 			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
@@ -579,6 +610,50 @@ impl AttnKernelLauncher {
 				&self.device, &self.dq,
 				[tokens / self.metadata.Q_PER_BLOCK, config.learned_heads / self.metadata.DQ_HEADS, 1],
 				[self.metadata.THREADS_PER_BLOCK, 1, 1], self.metadata.DQ_SMEM_BYTES, &mut params,
+			)
+		}
+	}
+
+	fn submit_dkv<'a, T: LaunchTarget<'a>>(
+		&'a self, args: AttnKernelArgs<'a>, gradients: AttnDKVArgs<'a>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		const OP: &str = "attention dKV";
+		let mut tokens = self.validate_args(args)?;
+		let saved_m = args.saved_m.ok_or_else(|| {
+			ErrPack::new(TensorOpError::Other, "attention dKV requires the forward saved_m")
+		})?;
+		let AttnDKVArgs { g, kv_rrms, dkv, model_dim } = gradients;
+		let config = self.config;
+		if model_dim == 0 || tokens % self.metadata.DKV_ROWS != 0 || config.q_stride % 16 != 0 {
+			return Err(ErrPack::new(TensorOpError::Other,
+				"attention dKV requires a positive model width, full source tiles and 16-byte aligned Q rows"));
+		}
+		for (name, tensor, cols, dtype) in [
+			("g", g, config.o_stride, DType::Bf16),
+			("kv_rrms", kv_rrms, config.n_heads, DType::F32),
+			("dkv", dkv, config.kv_stride, DType::Bf16),
+		] {
+			tensor_check::matrix_shape(OP, name, tensor, [Some(tokens), Some(cols)], &self.device, dtype)?;
+		}
+		let inputs = [args.q, args.kv, args.attn_temperature, saved_m, g, kv_rrms];
+		if inputs.iter().any(|t| tensor_check::overlaps(dkv, t)) {
+			return Err(ErrPack::new(TensorOpError::Other, "attention dKV requires a separate output"));
+		}
+		let [mut q, mut kv, mut temp, mut m, mut g, mut rrms] = inputs.map(Tensor::device_ptr);
+		let mut out = dkv.device_ptr();
+		let mut sqrt_model_dim = (model_dim as f64).sqrt() as f32;
+		let mut window = args.window_size;
+		let mut params = [
+			(&raw mut tokens).cast(), (&raw mut q).cast(), (&raw mut kv).cast(),
+			(&raw mut temp).cast(), (&raw mut m).cast(), (&raw mut g).cast(),
+			(&raw mut rrms).cast(), (&raw mut out).cast(), (&raw mut sqrt_model_dim).cast(),
+			(&raw mut window).cast(),
+		];
+		// SAFETY: The pointers and sizes match attn_dkv in templates/attn/kernel.cu.
+		unsafe {
+			target.launch(
+				&self.device, &self.dkv, [tokens / self.metadata.DKV_ROWS, config.n_heads, 1],
+				[self.metadata.THREADS_PER_BLOCK, 1, 1], self.metadata.DKV_SMEM_BYTES, &mut params,
 			)
 		}
 	}

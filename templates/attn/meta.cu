@@ -13,6 +13,8 @@ int main() {
 	printf("\t\"SMEM_BYTES\": %zu,\n", usize(Kernel::SMEM_BYTES));
 	printf("\t\"DQ_HEADS\": %zu,\n", usize(DQ_HEADS));
 	printf("\t\"DQ_SMEM_BYTES\": %zu,\n", usize(DQ::SMEM_BYTES));
+	printf("\t\"DKV_SMEM_BYTES\": %zu,\n", usize(DKV::SMEM_BYTES));
+	printf("\t\"DKV_ROWS\": %zu,\n", usize(DKV::BLOCK));
 	printf("\t\"Q_PER_BLOCK\": %zu\n", usize(Kernel::Q_PER_BLOCK));
 	printf("}\n");
 }

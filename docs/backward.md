@@ -77,7 +77,8 @@ The graph runs the following sequence for the last attention layer.
 ```text
 dY → attn_d_a → attention replay → attn_d_y_weights_lion
                      ├─ A   INT8 ×16, consumed by the weight gradient
-                     ├─ G   BF16 → attn_dq → FP16 dQ, FP32 temperature partials
+                     ├─ G   BF16 ┬─ attn_dq  → BF16 dQ, FP32 temperature partials
+                     │           └─ attn_dkv → BF16 packed dKV
                      └─ dz  FP32, for the gate projection
 ```
 
@@ -90,8 +91,8 @@ RMSNorm in registers, and regenerates the gated INT8 output. The stack
 stores no pre-gate head tensor or pinned attention outputs.
 
 Replay applies the per-token scale of `dA` to both `G` and `dz` before
-storing them. The query kernel reads `G` directly. This also puts the
-scale inside the sum over receivers needed for dK and dV.
+storing them. Both attention backward kernels read `G` directly, so the
+sum over receivers for dK and dV includes each receiver's own scale.
 At 16,384 tokens the BF16 `G` uses the 64 MiB occupied
 earlier by GeGLU factors and their gradients. The 4 MiB FP32 `dz` reuses
 the AttnRes query reduction scratch.
@@ -134,8 +135,52 @@ positional head. Only the gradients are computed here. The temperature
 optimizer and Q projection backward are pending. See the
 [temperature monitoring plan](../notes.md#attention-temperature-and-gradient-noise).
 
-With 16,384 tokens and 60 learned heads, decoded FP16 dQ takes 60 MiB.
+With 16,384 tokens and 60 learned heads, decoded BF16 dQ takes 60 MiB.
 The FP32 partials take 240 KiB and the 64 final gradients take 256 bytes.
+
+## Packed KV projection gradient
+
+The [dKV kernel](../cuda/attn_d_kv_i8.cuh) runs alongside dQ after replay.
+A block owns 64 source tokens in one head. Its four warps share a double
+buffer of 16 receiver rows of Q, G and saved offsets. Each warp holds 16
+rows of K, V, dK and dV. For source s, only receivers t with `0 < t - s`
+and, when enabled, `t - s <= window` contribute. Every output has a single
+writer.
+
+Using the decoded vectors and folded weights W from the query equations,
+each tile contributes
+
+```text
+dV += Wᵀ @ G
+dS  = W × (G @ Vᵀ)
+dK += (dS × a[:, None] × temperature[h])ᵀ @ Q
+```
+
+Scores use INT8 MMA. The two products involving G use BF16 MMA, and
+the dK product uses FP16 MMA. Both gradients accumulate in FP32.
+Reconstructed W approximates the running-max U8 weights used for V
+in forward. The full autograd check measures the effect of this difference.
+
+For lag l, positional source s receives `G[s+l]` if that receiver exists
+and zero otherwise. The first l receivers read sink values. Their
+gradients belong to the separate sink parameters.
+
+The epilogue differentiates RMSNorm for learned K and positional V.
+For normalized code X at scale c, use `x = X / c` and compute
+`r × (d - x × mean(x × d))`. The source's saved multiplier maps raw
+integer dots to codes, so `r = kv_rrms × 8² × sqrt(MODEL_DIM) / c`.
+The learned dK accumulator already carries the factor 8² from V and Q.
+Learned V goes directly to the store.
+
+Both BF16 dQ and the packed BF16 KV projection gradient carry
+the full gradient magnitude. The projection GEMMs can load BF16 directly
+and accumulate in FP32 without a per-token scale. Keep the query and KV
+contributions separate until they can be added to the gate contribution,
+then encode the combined dX as E4M3 with one FP32 scale per token for AttnRes.
+
+The packed gradient mirrors the forward KV layout. It holds a K/V pair
+per learned head followed by V alone for each positional head. At the default dimensions this
+buffer takes 124 MiB (`16384 × 3968 × 2` bytes).
 
 ## Vocabulary input gradient
 
@@ -289,9 +334,9 @@ cancel a factor.
 
 | Stage | Status and dependencies |
 |---|---|
-| Learned attention heads | **Partial.** [dQ and dTemperature](#attention-query-and-temperature-gradients) are implemented. dK and dV, including sink gradients, will use the folded offsets and stored BF16 G. [Check weight quantization](#attention-backward-precision) for dV. |
-| Fixed positional heads | **Pending.** Route the already gated and scaled `G` to the selected V before differentiating its projection RMSNorm. For missing positions, sum gradients into the corresponding sink V. |
-| Q, gate and KV projections | **Pending.** Use replayed `dz` for the gate weight and input gradients. Backpropagate through learned K and positional V RMSNorm, preserve the V-only suffix of the packed KV rows, compute Q and KV weight gradients and sum all three input contributions. |
+| Learned attention heads | [dQ and dTemperature](#attention-query-and-temperature-gradients) and [packed dKV](#packed-kv-projection-gradient) are implemented for the final attention layer. Sink K and V gradients remain pending. |
+| Fixed positional heads | The dKV kernel routes G by lag and differentiates projection RMSNorm. The sink V reduction remains pending. |
+| Q, gate and KV projections | **Pending.** Use BF16 dQ, FP32 dz and BF16 dKV for weight and input gradients. Sum all three input contributions. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
@@ -384,6 +429,10 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   `python verify_attn_dq.py --full` for autograd on every token and the
   number of learned heads whose temperature gradient changes sign. A second
   reference starts from the stored BF16 G to isolate the query kernel's error.
+- The [KV check](../verify_attn_dkv.py) samples learned sources across all heads
+  and checks every positional source. Run `python verify_attn_dkv.py --full`
+  to differentiate the online U8 forward for every source and receiver,
+  including the gate and the unquantized projection RMSNorm.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then measures the combined error from both FP8 roundings.
 - [Output weights](../verify_ffn_dw_y.py) and [input weights](../verify_ffn_dw_f.py)
@@ -395,6 +444,6 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   It checks the second Lion step for every FFN and attention output projection
   master weight and momentum against the unfused FP32 gradients. It verifies
   the regenerated `A`, reproduces `dA` with the old weights and compares
-  G, dz, dQ and dTemperature with direct launches. It also checks sampled FFN gradients
+  G, dz, dQ, dKV and dTemperature with direct launches. It also checks sampled FFN gradients
   against the actual inputs and AttnRes multipliers, both query gradients,
   both retired history slots and the last attention dY.

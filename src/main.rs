@@ -268,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	)?;
 	replay_timer.stop()?;
 
-	let attn_dq = Tensor::new_empty(q.shape(), DType::F16, device.clone())?;
+	let attn_dq = Tensor::new_empty(q.shape(), DType::Bf16, device.clone())?;
 	let dt_partials = Tensor::new_empty(&[learned_heads, n_inputs / 16], DType::F32, device.clone())?;
 	let attn_dt = Tensor::new_empty(attn_temperature.shape(), DType::F32, device.clone())?;
 	let dq_timer = CudaTimer::new(&device)?;
@@ -277,6 +277,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		g: &attn_g, dq: &attn_dq, partials: &dt_partials, d_temperature: &attn_dt,
 	})?;
 	dq_timer.stop()?;
+
+	let attn_dkv = Tensor::new_empty(kv.shape(), DType::Bf16, device.clone())?;
+	let dkv_timer = CudaTimer::new(&device)?;
+	dkv_timer.start()?;
+	attn_kernel.dkv(attn_args, attn::AttnDKVArgs {
+		g: &attn_g, kv_rrms: &kv_rrms, dkv: &attn_dkv, model_dim,
+	})?;
+	dkv_timer.stop()?;
 
 	let attn_dw_y_timer = CudaTimer::new(&device)?;
 	attn_dw_y_timer.start()?;
@@ -347,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let replay_a = replay_a.to_cpu()?;
 	let attn_g = attn_g.to_cpu()?;
 	let attn_dq = attn_dq.to_cpu()?;
+	let attn_dkv = attn_dkv.to_cpu()?;
 	let attn_dt = attn_dt.to_cpu()?;
 	let attn_dz = attn_dz.to_cpu()?;
 	let attn_m = attn_m.to_cpu()?;
@@ -371,7 +380,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
 	replay_a.save_safetensors_file(output_path("attn_replay_i8.safetensors"))?;
 	attn_g.save_safetensors_file(output_path("attn_g_bf16.safetensors"))?;
-	attn_dq.save_safetensors_file(output_path("attn_d_q_f16.safetensors"))?;
+	attn_dq.save_safetensors_file(output_path("attn_d_q_bf16.safetensors"))?;
+	attn_dkv.save_safetensors_file(output_path("attn_d_kv_bf16.safetensors"))?;
 	attn_dt.save_safetensors_file(output_path("attn_d_temperature_f32.safetensors"))?;
 	attn_dz.save_safetensors_file(output_path("attn_d_gate_f32.safetensors"))?;
 	attn_m.save_safetensors_file(output_path("attn_m_f32.safetensors"))?;
@@ -505,6 +515,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let seconds = dq_timer.elapsed_seconds()?;
 	println!("\tattn_d_q + d_temperature in {:.4} ms, {:.3} TOP/s", seconds * 1000.0,
 		1.5 * attn_kernel.n_ops(n_inputs, WINDOW_SIZE) / seconds / 1e12);
+	let seconds = dkv_timer.elapsed_seconds()?;
+	// Four matrix products for each visible real-token pair. Sinks have separate parameters.
+	let span = if WINDOW_SIZE == 0 { n_inputs - 1 } else { WINDOW_SIZE.min(n_inputs - 1) };
+	let pairs = span * (2*n_inputs - span - 1) / 2;
+	let ops = 8.0 * pairs as f64 * q_proj_outputs as f64;
+	println!("\tattn_d_kv in {:.4} ms, {:.3} TOP/s", seconds * 1000.0, ops / seconds / 1e12);
 	let seconds = attn_dw_y_timer.elapsed_seconds()?;
 	println!("\tattn_d_y_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, attn_dw_y_ops / seconds / 1e12);
 	let seconds = ffn_dw_y_timer.elapsed_seconds()?;
@@ -519,7 +535,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("attn_d_a_f8.safetensors").display());
 	println!("\t{}", output_path("attn_replay_i8.safetensors").display());
 	println!("\t{}", output_path("attn_g_bf16.safetensors").display());
-	println!("\t{}", output_path("attn_d_q_f16.safetensors").display());
+	println!("\t{}", output_path("attn_d_q_bf16.safetensors").display());
+	println!("\t{}", output_path("attn_d_kv_bf16.safetensors").display());
 	println!("\t{}", output_path("attn_d_temperature_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_gate_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_y_weights_f32.safetensors").display());

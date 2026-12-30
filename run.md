@@ -140,9 +140,10 @@ the last attention scan and updates the attention output projection.
 Replay regenerates the gated INT8 output A and applies the per-token scale
 before storing BF16 G and the FP32 gate logit gradient dz. In parallel with
 the output weight update, the graph computes the last attention layer's
-FP16 query gradient (60 MiB) and FP32 per-head temperature gradients.
+BF16 query gradient (60 MiB), BF16 packed KV gradient (124 MiB) and
+FP32 per-head temperature gradients.
 After timing the graph, `--lion` reports the temperature and gradient ranges
-for the final attention layer's learned heads. The query and temperature
+for the final attention layer's learned heads. The Q, KV, gate, sink and temperature
 parameters remain unchanged.
 Earlier layers remain frozen. A and dA reuse the FFN replay input and
 activation buffers. G reuses the 64 MiB GeGLU factor and preactivation
@@ -167,7 +168,7 @@ and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
 download and optionally one vocabulary Lion kernel, two AttnRes backward steps
 (two kernels each), three replay kernels, four FFN backward GEMMs and
-two attention projection backward GEMMs, dQ and the temperature reduction.
+two attention projection backward GEMMs, dQ, dKV and the temperature reduction.
 Each AttnRes node waits for the newest history slot. Q, gate and KV can
 run concurrently once their input is ready. Attention waits for all three
 projections before overwriting the shared buffer.
@@ -213,7 +214,7 @@ python3 bench_vocab.py
 The fixture runs the graph twice on the same tokens, checks that the
 in-memory Lion step changes the next loss and verifies both FFN updates
 and the attention output update against the standalone gradients. It checks
-the regenerated A, both replay gradients, dQ and dTemperature against direct CUDA launches.
+the regenerated A, both replay gradients, dQ, dKV and dTemperature against direct CUDA launches.
 It exports the initial loss and the
 corresponding first-launch AttnRes input to the vocabulary projection
 (`tmp/block_rust/vocab_x_i8.safetensors`). The benchmark loads the same
@@ -345,12 +346,16 @@ After `cargo run`, `python verify_attn_replay.py` compares `attn_replay_i8`
 byte for byte with `attn_out_i8` and checks `attn_g_bf16` and
 `attn_d_gate_f32` against PyTorch. The check uses `attn_norm_f32.bin`
 from a full `new_block.py` run and is part of `check.sh`.
-The [dQ check](verify_attn_dq.py) uses `attn_d_q_f16` and
+The [dQ check](verify_attn_dq.py) uses `attn_d_q_bf16` and
 `attn_d_temperature_f32`. The default check samples queries from every
 learned head. Run `python verify_attn_dq.py --full` to differentiate every
 receiver and compare the full temperature gradient using CUDA when available.
 It reports sign changes across learned heads and repeats the comparison
 starting from the stored BF16 G to isolate the effect of replay rounding.
+The [KV check](verify_attn_dkv.py) reads `attn_d_kv_bf16` and checks
+sampled learned sources plus all positional lags. Run
+`python verify_attn_dkv.py --full` for autograd over all tokens using
+the running-max U8 forward and projection RMSNorm.
 If the attention inputs and configuration are
 unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
 the saved attention activation and recompute its output projection.

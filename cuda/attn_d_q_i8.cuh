@@ -57,7 +57,7 @@ struct AttnDQ {
 	static X17_DEVICE void run(
 		usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
 		const f32 *temperature, const f32 *saved_m, const bf16 *g,
-		f16 *dq, f32 *partials, usize window
+		bf16 *dq, f32 *partials, usize window
 	) {
 		const usize head = blockIdx.y * HEADS;
 		const usize block = blockIdx.x * Forward::Q_PER_BLOCK;
@@ -192,9 +192,9 @@ struct AttnDQ {
 					f32 x2 = x.h8x8[0].get1(), x3 = x.h8x8[1].get1();
 					u32 word = rQ[h][i/2].h16x16[i%2].v8x16[r].data;
 					dot += x0*i8(word) + x1*i8(word >> 8) + x2*i8(word >> 16) + x3*i8(word >> 24);
-					struct alignas(8) Four { f16 x[4]; };
+					struct alignas(8) Four { bf16 x[4]; };
 					*reinterpret_cast<Four *>(dq + t*Q_STRIDE + col + h*DIM + i*16) =
-						Four{{f16(x0*grad), f16(x1*grad), f16(x2*grad), f16(x3*grad)}};
+						Four{{bf16(x0*grad), bf16(x1*grad), bf16(x2*grad), bf16(x3*grad)}};
 				}
 				dt += dot * factor;
 			}

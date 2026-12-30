@@ -6,6 +6,7 @@
 
 #include "../../../cuda/attn_fwd_i8.cuh"
 #include "../../../cuda/attn_d_q_i8.cuh"
+#include "../../../cuda/attn_d_kv_i8.cuh"
 
 namespace {
 	static constexpr usize N_HEADS = {{n_heads}};
@@ -33,4 +34,5 @@ namespace {
 	>;
 	static constexpr usize DQ_HEADS = HEADS_PER_KERNEL > 2 ? 2 : HEADS_PER_KERNEL;
 	using DQ = AttnDQ<Kernel, DQ_HEADS, Q_STRIDE, KV_STRIDE, O_STRIDE, QK_SCALE>;
+	using DKV = AttnDKV<Kernel, LEARNED_HEADS, Q_STRIDE, KV_STRIDE, O_STRIDE, QK_SCALE, OUT_SCALE>;
 }

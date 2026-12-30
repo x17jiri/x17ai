@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
-use x17ai::device::cuda::attn::{AttnDQArgs, AttnReplayArgs};
+use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs};
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResBackwardArgs, AttnResKernel, QUERY_BLOCKS};
 use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingKernel};
 use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
@@ -233,6 +233,7 @@ struct BackwardState {
 	attn_projection: AttnProjectionBackward,
 	attn_g: Tensor,
 	attn_dq: Tensor,
+	attn_dkv: Tensor,
 	dt_partials: Tensor,
 	attn_dt: Tensor,
 	attn_dz: Tensor,
@@ -256,6 +257,12 @@ impl BackwardState {
 		AttnDQArgs {
 			g: &self.attn_g, dq: &self.attn_dq, partials: &self.dt_partials,
 			d_temperature: &self.attn_dt,
+		}
+	}
+
+	fn attn_dkv_args<'a>(&'a self, cache: &'a AttnCache, model_dim: usize) -> AttnDKVArgs<'a> {
+		AttnDKVArgs {
+			g: &self.attn_g, kv_rrms: &cache.kv_rrms, dkv: &self.attn_dkv, model_dim,
 		}
 	}
 }
@@ -334,7 +341,8 @@ impl ForwardState {
 				partials,
 				ffn,
 				attn_g,
-				attn_dq: new_matrix(tokens, heads * HEAD_DIM, DType::F16)?,
+				attn_dq: new_matrix(tokens, heads * HEAD_DIM, DType::Bf16)?,
+				attn_dkv: new_matrix(tokens, heads * HEAD_DIM + ATTN_WIDTH, DType::Bf16)?,
 				dt_partials: new_matrix(heads, tokens / 16, DType::F32)?,
 				attn_dt: new_matrix(N_HEADS, 1, DType::F32)?,
 				attn_dz,
@@ -492,11 +500,14 @@ impl ForwardState {
 					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
 					AttnReplayArgs { da, scale: &head.grad_scale, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
 				)?;
-				// dQ and the output weight update can run independently after replay.
-				let m = &self.cache.last().unwrap().saved_m;
+				// The output update, dQ and dKV all read replay results independently.
+				let cache = self.cache.last().unwrap();
+				let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
 				kernels.attn.attention.add_dq(
-					&mut graph, attn.attention_args(&self.attn_scratch, Some(m)),
-					bwd.attn_dq_args(), &[replay],
+					&mut graph, args, bwd.attn_dq_args(), &[replay],
+				)?;
+				kernels.attn.attention.add_dkv(
+					&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
 				)?;
 			}
 		}
@@ -891,6 +902,7 @@ fn vocab_fixture() -> Result<()> {
 	let replayed = a.copy_to_cpu()?;
 	let graph_g = bwd.attn_g.copy_to_cpu()?;
 	let graph_dq = bwd.attn_dq.copy_to_cpu()?;
+	let graph_dkv = bwd.attn_dkv.copy_to_cpu()?;
 	let graph_dt = bwd.attn_dt.copy_to_cpu()?;
 	let graph_dz = bwd.attn_dz.copy_to_cpu()?;
 	kernels.attn.attention.launch(attn.attention_args(&state.attn_scratch, None))?;
@@ -908,26 +920,29 @@ fn vocab_fixture() -> Result<()> {
 		attn.attention_args(&state.attn_scratch, None),
 		AttnReplayArgs { da, scale: &head.grad_scale, g: &bwd.attn_g, dz: &bwd.attn_dz },
 	)?;
-	kernels.attn.attention.dq(
-		attn.attention_args(&state.attn_scratch, Some(&state.cache.last().unwrap().saved_m)),
-		bwd.attn_dq_args(),
-	)?;
+	let cache = state.cache.last().unwrap();
+	let args = attn.attention_args(&state.attn_scratch, Some(&cache.saved_m));
+	kernels.attn.attention.dq(args, bwd.attn_dq_args())?;
+	kernels.attn.attention.dkv(args, bwd.attn_dkv_args(cache, dim))?;
 	let direct_dq = bwd.attn_dq.copy_to_cpu()?;
+	let direct_dkv = bwd.attn_dkv.copy_to_cpu()?;
 	let direct_dt = bwd.attn_dt.copy_to_cpu()?;
 	let direct_g = bwd.attn_g.copy_to_cpu()?;
 	let direct_dz = bwd.attn_dz.copy_to_cpu()?;
 	device.synchronize()?;
 	assert!(codes(&replayed) == codes(&forward), "attention replay changed A");
 	assert!(codes(&actual_da) == codes(&expected_da), "dA must use the pre-update weights");
-	assert_eq!(words(&graph_dq), words(&direct_dq));
-	assert!(words(&graph_dq).iter().any(|&v| v != 0));
-	assert!(words(&graph_dq).iter().all(|&v| v & 0x7c00 != 0x7c00));
+	for (name, graph, direct) in [
+		("G", &graph_g, &direct_g), ("dQ", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
+	] {
+		assert_eq!(graph.dtype(), DType::Bf16);
+		assert!(words(graph) == words(direct), "{name} differs between graph and direct launches");
+		assert!(words(graph).iter().any(|&v| v != 0), "zero {name}");
+		assert!(words(graph).iter().all(|&v| v & 0x7f80 != 0x7f80), "non-finite {name}");
+	}
 	assert_eq!(floats(&graph_dt), floats(&direct_dt));
 	assert!(floats(&graph_dt).iter().all(|x| x.is_finite()));
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
-	assert!(words(&graph_g) == words(&direct_g) && words(&graph_g).iter().any(|&v| v != 0));
-	assert_eq!(graph_g.dtype(), DType::Bf16);
-	assert!(words(&graph_g).iter().all(|&v| v & 0x7f80 != 0x7f80));
 	assert!(floats(&graph_dz) == floats(&direct_dz) && floats(&graph_dz).iter().any(|&v| v != 0.0));
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
 	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
