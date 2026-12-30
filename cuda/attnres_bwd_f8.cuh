@@ -28,6 +28,16 @@ namespace attnres {
 			}
 		}
 
+		X17_DEVICE void store_bf16(bf16 *p) const {
+			struct alignas(16) Eight { bf16 x[8]; };
+			X17_UNROLL for (usize i = 0; i < N; i += 8) {
+				Eight pack;
+				X17_UNROLL for (usize j = 0; j < 8; ++j) pack.x[j] = __float2bfloat16_rn(v[i+j]);
+				const usize offset = 16*threadIdx.x + (i/16)*BLOCK*16 + i%16;
+				*reinterpret_cast<Eight *>(p + offset) = pack;
+			}
+		}
+
 		X17_DEVICE void store_gradient(b8::E4m3 *p, f32 *scale, const Channels *x = nullptr) const {
 			auto factors = b8::gradient_scale<D>(dot(*this));
 			if (threadIdx.x == 0) *scale = factors.decode;
@@ -69,10 +79,11 @@ namespace attnres {
 
 	// Process receiver/source i in descending order. history[0..i] still
 	// contains E4M3 values, history[i+1..count) contains projected gradients.
-	template<usize D>
+	template<usize D, bool BF16_DY = false>
 	X17_DEVICE void backward(
 		const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
-		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials
+		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials,
+		bf16 *dy_bf16 = nullptr
 	) {
 		using Row = Channels<D>;
 		Row dq = {};
@@ -137,9 +148,10 @@ namespace attnres {
 			// Differentiate the source key RMSNorm once, after summing dK.
 			dk.add(-dk.dot(y) * (key_scale * key_scale * f32(RMS_FACTOR<D>)), y);
 			dy.add(key_scale, dk);
-			// Earlier layers still need G. Only dX and its scale can be reused for dY.
+			// Keep G compact for earlier receivers. Attention consumes dY at its actual magnitude.
 			g.store_gradient(history + slot*D, rrms + slot, &x);
-			dy.store_gradient(grad + size_t(t)*D, grad_scale + t);
+			if constexpr (BF16_DY) dy.store_bf16(dy_bf16 + size_t(t)*D);
+			else dy.store_gradient(grad + size_t(t)*D, grad_scale + t);
 		}
 		if (i == 0) return;
 		X17_UNROLL for (usize k = 0; k < Row::N; ++k) {

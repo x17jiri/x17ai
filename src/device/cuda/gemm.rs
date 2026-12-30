@@ -357,13 +357,13 @@ pub struct GeGluExtraArgs<'a> {
 }
 
 pub struct WeightGradExtraArgs<'a> {
-	/// FP32 multiplier per token, applied to the E4M3 gradient before the reduction.
-	pub grad_scale: &'a Tensor,
+	/// Required for E4M3 gradients. BF16 gradients already include the token scale.
+	pub grad_scale: Option<&'a Tensor>,
 }
 
 /// C holds the old INT8 weights. The kernel updates all three buffers in place.
 pub struct LionExtraArgs<'a> {
-	pub grad_scale: &'a Tensor,
+	pub grad_scale: Option<&'a Tensor>,
 	pub remainder: &'a Tensor,
 	pub momentum: &'a Tensor,
 	pub params: Lion,
@@ -539,21 +539,22 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		let b_rows = gemm_config.b.rows;
 		if weight_grad {
 			let output = if Epilogue::LION { DType::Int8 } else { DType::F32 };
-			if gemm_config.a.dtype != DType::E4m3 || !matches!(gemm_config.b.dtype, DType::E4m3 | DType::Int8)
+			if !matches!((gemm_config.a.dtype, gemm_config.b.dtype),
+				(DType::E4m3, DType::E4m3 | DType::Int8) | (DType::Bf16, DType::Int8))
 				|| gemm_config.c_dtype != output {
-				diag.add_error(format!("A^T B requires E4M3 gradients, E4M3 or INT8 inputs, and {output} output"));
+				diag.add_error(format!("A^T B requires E4M3 with E4M3 or INT8, or BF16 with INT8, and {output} output"));
 				return Err(KernelGeneratorError);
 			}
 		} else if input_grad {
-			if gemm_config.a.dtype != DType::E4m3 || gemm_config.b.dtype != DType::Int8
-				|| gemm_config.c_dtype != DType::E4m3
+			if !matches!(gemm_config.a.dtype, DType::E4m3 | DType::Bf16) || gemm_config.b.dtype != DType::Int8
+				|| gemm_config.c_dtype != gemm_config.a.dtype
 				|| b_rows.map(NonZeroUsize::get) != Some(gemm_config.a.cols)
 				|| gemm_config.a.cols % 64 != 0 {
-				diag.add_error("A B requires E4M3 gradients and output, INT8 weights, \
+				diag.add_error("A B requires matching E4M3 or BF16 gradients and output, INT8 weights, \
 					and matching inner dimensions divisible by 64".to_owned());
 				return Err(KernelGeneratorError);
 			}
-		} else if gemm_config.a.trans || b_rows.is_none()
+		} else if gemm_config.a.trans || gemm_config.a.dtype == DType::Bf16 || b_rows.is_none()
 			|| gemm_config.a.cols != gemm_config.b.cols || gemm_config.c_dtype == DType::F32 {
 			diag.add_error("expected A B^T for forward, A^T B for weight gradients or A B for input gradients".to_owned());
 			return Err(KernelGeneratorError);
@@ -563,7 +564,9 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		}
 
 		let (a_cpp_type, a_loader) = match gemm_config.a.dtype {
+			DType::Bf16 => ("bf16", "Bf16MatrixLoader"),
 			DType::Int8 => ("i8", "I8MatrixLoader"),
+			DType::E4m3 if weight_grad => ("b8::E4m3", "GradientMatrixLoader"),
 			DType::E4m3 => ("b8::E4m3", "E4m3MatrixLoader"),
 			_ => todo!("support this GEMM input A dtype"),
 		};
@@ -590,10 +593,11 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			weight_grad,
 			lion: Epilogue::LION,
 			input_grad,
+			bf16_grad: gemm_config.a.dtype == DType::Bf16,
 			b_cols: gemm_config.b.cols,
 			a_cols: gemm_config.a.cols,
 			b_rows,
-			use_b16_gemm: gemm_config.a.dtype == DType::E4m3 || gemm_config.b.dtype == DType::E4m3,
+			use_b16_gemm: matches!(gemm_config.a.dtype, DType::E4m3 | DType::Bf16) || gemm_config.b.dtype == DType::E4m3,
 			a_loader: if use_f16 { "E4m3F16MatrixLoader" } else { a_loader },
 			b_loader: if use_f16 { "I8F16MatrixLoader" } else { b_loader },
 			writer: &writer_template,
@@ -605,7 +609,7 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		)?;
 
 		let kernel = BasicGemmKernelTemplate {
-			weight_grad,
+			has_grad_scale: weight_grad && gemm_config.a.dtype == DType::E4m3,
 			lion: Epilogue::LION,
 			a_cols: gemm_config.a.cols,
 			b_rows,
@@ -714,13 +718,18 @@ impl BasicGemmLauncher {
 			"GEMM", "b", b, [self.b_rows.map(NonZeroUsize::get), Some(self.b_cols)],
 			&self.device, self.b_dtype
 		)?;
-		debug_assert_eq!(self.weight_grad, grad_scale.is_some());
-		let shape = if let Some(scale) = grad_scale {
+		if grad_scale.is_some() != (self.weight_grad && self.a_dtype == DType::E4m3) {
+			return Err(ErrPack::new(TensorOpError::Other,
+				"Only E4M3 weight gradients require a per-token scale"));
+		}
+		if let Some(scale) = grad_scale {
 			tensor_check::vector_shape("GEMM", "grad_scale", scale, a_rows, &self.device, DType::F32)?;
 			if tensor_check::overlaps(scale, c) || scale.device_ptr().ptr.addr() % 16 != 0 {
 				return Err(ErrPack::new(TensorOpError::Other,
 					"Weight gradient scales must be 16-byte aligned and separate from the output"));
 			}
+		}
+		let shape = if self.weight_grad {
 			if a_rows != b_rows || a_rows % self.metadata.K_STEP != 0 {
 				return Err(ErrPack::new(TensorOpError::Other, format!(
 					"Weight gradient needs equal token counts divisible by {}, got {a_rows} and {b_rows}",
@@ -768,14 +777,15 @@ impl BasicGemmLauncher {
 			std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
 		];
 		let (mut rem, mut mom, mut params);
-		let nargs = if let Some(update) = lion {
+		let mut nargs = 5 + usize::from(grad_scale.is_some());
+		if let Some(update) = lion {
 			let LionExtraArgs { remainder, momentum, params: p, grad_scale } = update;
 			tensor_check::matrix_shape("Lion", "remainder", remainder, shape, &self.device, DType::Int16)?;
 			tensor_check::matrix_shape("Lion", "momentum", momentum, shape, &self.device, DType::Bf16)?;
 			let outputs = [c, remainder, momentum];
 			for (i, &out) in outputs.iter().enumerate() {
 				if out.device_ptr().ptr.addr() % (if i == 0 { 4 } else { 8 }) != 0
-					|| [a, b, grad_scale].iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(out, t)) {
+					|| [a, b].iter().chain(grad_scale.iter()).chain(&outputs[..i]).any(|t| tensor_check::overlaps(out, t)) {
 					return Err(ErrPack::new(TensorOpError::Other, "Lion buffers must be aligned and disjoint"));
 				}
 			}
@@ -785,11 +795,11 @@ impl BasicGemmLauncher {
 			rem = remainder.device_ptr().ptr;
 			mom = momentum.device_ptr().ptr;
 			params = p;
-			raw_args[6] = (&raw mut rem).cast();
-			raw_args[7] = (&raw mut mom).cast();
-			raw_args[8] = (&raw mut params).cast();
-			9
-		} else if self.weight_grad { 6 } else { 5 };
+			raw_args[nargs] = (&raw mut rem).cast();
+			raw_args[nargs + 1] = (&raw mut mom).cast();
+			raw_args[nargs + 2] = (&raw mut params).cast();
+			nargs += 3;
+		}
 		unsafe {
 			target.launch(
 				&self.device, &self.kernel,
@@ -832,7 +842,7 @@ impl GemmLauncher<WeightGradEpilogue> for BasicGemmLauncher {
 	fn submit<'a, T: LaunchTarget<'a>>(
 		&'a self, args: GemmArgs<'a, WeightGradEpilogue>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
-		self.launch_gemm(args.a, args.b, args.c, Some(args.extra.grad_scale), None, target)
+		self.launch_gemm(args.a, args.b, args.c, args.extra.grad_scale, None, target)
 	}
 }
 
@@ -847,7 +857,7 @@ impl GemmLauncher<LionEpilogue> for BasicGemmLauncher {
 	fn submit<'a, T: LaunchTarget<'a>>(
 		&'a self, args: GemmArgs<'a, LionEpilogue>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
-		self.launch_gemm(args.a, args.b, args.c, Some(args.extra.grad_scale), Some(args.extra), target)
+		self.launch_gemm(args.a, args.b, args.c, args.extra.grad_scale, Some(args.extra), target)
 	}
 }
 

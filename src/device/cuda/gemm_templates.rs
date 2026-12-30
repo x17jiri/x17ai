@@ -44,6 +44,7 @@ pub struct BasicGemmCommonTemplate<'a> {
 	pub weight_grad: bool,
 	pub lion: bool,
 	pub input_grad: bool,
+	pub bf16_grad: bool,
 	pub use_b16_gemm: bool,
 	pub a_loader: &'static str,
 	pub b_loader: &'static str,
@@ -53,7 +54,7 @@ pub struct BasicGemmCommonTemplate<'a> {
 #[derive(Template)]
 #[template(escape = "none", path = "basic_gemm/kernel.cu")]
 pub struct BasicGemmKernelTemplate<'a> {
-	pub weight_grad: bool,
+	pub has_grad_scale: bool,
 	pub lion: bool,
 	pub a_cols: usize,
 	pub b_rows: Option<NonZeroUsize>,

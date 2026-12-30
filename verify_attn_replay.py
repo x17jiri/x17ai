@@ -5,8 +5,8 @@ from pathlib import Path
 
 import torch
 
-from block_utils import ATTN_WIDTH, F8_DTYPE, HEAD_DIM, N_HEADS, N_INPUTS, N_LEARNED_HEADS
-from verify_tensor import ffn_grad_scale, load_safetensor
+from block_utils import ATTN_WIDTH, HEAD_DIM, N_HEADS, N_INPUTS, N_LEARNED_HEADS
+from verify_tensor import load_safetensor
 
 
 def verify() -> None:
@@ -24,11 +24,10 @@ def verify() -> None:
 	print(f"Attention replay A: {a.numel()} exact INT8 matches")
 
 	shape = (N_INPUTS, N_HEADS, HEAD_DIM)
-	da = load("attn_d_a_f8", ATTN_WIDTH, F8_DTYPE).view(shape)
+	da = load("attn_d_a_bf16", ATTN_WIDTH, torch.bfloat16).view(shape)
 	logits = load("attn_gate_bf16", N_HEADS, torch.bfloat16)
 	g = load("attn_g_bf16", ATTN_WIDTH, torch.bfloat16).view(shape)
 	dz = load("attn_d_gate_f32", N_HEADS, torch.float32)
-	scale = ffn_grad_scale(N_INPUTS)
 	h = torch.from_file("tmp/block_torch/attn_norm_f32.bin", size=a.numel(), dtype=torch.float32).view(shape)
 	# H is the independent PyTorch forward result before sigmoid and INT8 rounding.
 	# Applying RMSNorm at H gives the projection in G. The original reciprocal
@@ -44,7 +43,7 @@ def verify() -> None:
 		z = logits[rows].float().requires_grad_()
 		values = torch.cat((torch.nn.functional.rms_norm(x[:, :l], (HEAD_DIM,), eps=1e-20), x[:, l:]), dim=1)
 		out = values * z.sigmoid().unsqueeze(-1)
-		grad = da[rows].float() * scale[rows, :, None]
+		grad = da[rows].float()
 		ref_g, ref_dz = torch.autograd.grad(out, (x, z), grad)
 		for branch, heads in branches.items():
 			for name, actual, expected in (("G", g[rows], ref_g), ("dz", dz[rows], ref_dz)):
@@ -53,7 +52,7 @@ def verify() -> None:
 				key = (branch, name)
 				error, norm = stats.get(key, (0.0, 0.0))
 				stats[key] = error + diff.square().sum().item(), norm + target.square().sum().item()
-	# The fixture sets the first token's gradient and decode scale to zero.
+	# The fixture sets the first token's gradient to zero.
 	if g[0].count_nonzero() or dz[0].count_nonzero():
 		raise ValueError("the zero-gradient token must produce zero G and dz")
 	for (branch, name), (error, norm) in stats.items():

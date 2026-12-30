@@ -140,15 +140,19 @@ def check_weight_gradient(
 ) -> None:
 	if actual.shape != weights.shape or actual.dtype != torch.float32:
 		raise ValueError(f"unexpected {name} shape or dtype")
-	grad = codes.float() * ffn_grad_scale(len(codes))
-	# Compare the scaled result both before and after rounding the MMA operand.
-	expected, = torch.autograd.grad(output, weights, grad_outputs=grad, retain_graph=True)
-	error = (actual - expected).norm() / expected.norm()
-	print(f"{name} relative error against FP32 scales and products {error:.6g}")
-	if not error < 0.002:
-		raise ValueError(f"{name} exceeds BF16 rounding tolerance")
+	if codes.dtype == torch.bfloat16:
+		grad = codes
+	else:
+		# FFN scales each token before rounding the MMA operand.
+		grad = codes.float() * ffn_grad_scale(len(codes))
+		expected, = torch.autograd.grad(output, weights, grad_outputs=grad, retain_graph=True)
+		error = (actual - expected).norm() / expected.norm()
+		print(f"{name} relative error against FP32 scales and products {error:.6g}")
+		if not error < 0.002:
+			raise ValueError(f"{name} exceeds BF16 rounding tolerance")
+		grad = grad.bfloat16()
 
-	rounded, = torch.autograd.grad(output, weights, grad_outputs=grad.bfloat16().float())
+	rounded, = torch.autograd.grad(output, weights, grad_outputs=grad.float())
 	actual, rounded = actual.double(), rounded.double()
 	diff = actual - rounded
 	relative_error = diff.norm() / rounded.norm()

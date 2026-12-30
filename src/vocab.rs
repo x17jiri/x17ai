@@ -24,7 +24,7 @@ pub struct VocabHead {
 	lse: Tensor,
 	loss: Tensor,
 	pub host_loss: Tensor,
-	/// Vocabulary dX, reused for each branch’s dY and dX during backward.
+	/// Vocabulary dX, reused for FP8 FFN dY and dX during backward.
 	pub grad: Tensor,
 	/// Per-token decode multiplier for whichever gradient is in grad.
 	pub grad_scale: Tensor,

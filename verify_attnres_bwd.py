@@ -74,8 +74,19 @@ def verify(path):
 	actual_q = read("dq")
 	assert actual_q.shape == dq.shape
 	compare("dQ", actual_q, dq, 2e-5)
-	compare("dY", unpack("dy", "dy_scales"), dy, 0.06)
-	# History retains G after the dX scratch and its scale have been reused for dY.
+	# Only FFN and embedding rows overwrite the original scaled E4M3 dX.
+	scratch = unpack("dy", "dy_scales")
+	compare("FP8 dY", scratch[::2], dy[::2], 0.06)
+	assert torch.equal(scratch[1::2], dx[1::2])
+	attn = read("dy_bf16")
+	assert attn.dtype == torch.bfloat16 and attn.shape == dy[1::2].shape
+	assert torch.equal(attn[:, 2].float(), attn[:, 1].float() * 2**22)
+	# The reference uses full-precision G for later receivers. CUDA reads E4M3 history.
+	compare("BF16 attention dY", attn.float(), dy[1::2], 0.04)
+	# The final receiver has zero dX for token 0. Its contribution is exact,
+	# so the last attention source isolates the BF16 output rounding.
+	compare("BF16 attention dY without history error", attn[-1:, 0].float(), dy[-2:-1, 0], 0.002)
+	# History retains G for both branches.
 	x = torch.stack(x).detach()
 	g = dx - x * (dx*x).mean(-1, keepdim=True)
 	torch.testing.assert_close(read("scales"), g.square().mean(-1).sqrt() / 8, atol=0, rtol=1e-5)

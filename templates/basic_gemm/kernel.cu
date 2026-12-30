@@ -10,7 +10,7 @@ extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
 void kernel(
 	{{a_cpp_type}} *a, usize a_rows,
 	{{b_cpp_type}} *b, usize b_rows,
-	{{writer.c_type}} *c{% if weight_grad %},
+	{{writer.c_type}} *c{% if has_grad_scale %},
 	const f32 *grad_scale{% endif %}{% if lion %},
 	i16 *remainder, bf16 *momentum, Lion lion{% endif %}{% if writer.has_rrms_output %},
 	f32 *rrms{% endif %}{% if writer.has_residual_input %},
@@ -24,7 +24,7 @@ void kernel(
 	{% when None -%}
 	{% endmatch %}
 
-	auto a_loader = InputLoader(a, a_rows{% if weight_grad %}, grad_scale{% endif %});
+	auto a_loader = InputLoader(a, a_rows{% if has_grad_scale %}, grad_scale{% endif %});
 	auto b_loader = WeightLoader(b, b_rows);
 	{% if lion %}
 	auto c_writer = Writer(c, B_COLS, remainder, momentum, lion);
@@ -32,7 +32,7 @@ void kernel(
 	auto c_writer = Writer(c, residual, backvec, {{writer.c_stride_expr}});
 	{% else if writer.use_geglu %}
 	auto c_writer = Writer(c, backvec, {{writer.c_stride_expr}});
-	{% else if writer.c_type == "bf16" %}
+	{% else if writer.c_type == "bf16" && a_cpp_type != "bf16" %}
 	auto c_writer = Writer(c);
 	{% else %}
 	auto c_writer = Writer(c, {{writer.c_stride_expr}}{% if writer.has_rrms_output %}, rrms{% endif %});

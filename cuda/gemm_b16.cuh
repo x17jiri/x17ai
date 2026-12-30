@@ -70,6 +70,9 @@ namespace b16 {
 		}
 	};
 
+	template<usize GN, usize M, usize K>
+	using Bf16MatrixLoader = MatrixLoader<bf16, GN, M, K>;
+
 	// Lane ownership of the 16 positions in the first row of a BF16 fragment.
 	enum class KOrder {
 		// Column: 0 1 2 3 4 5 6 7 8 9 A B C D E F

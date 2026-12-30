@@ -78,8 +78,7 @@ struct AttnForward {
 	static constexpr usize OWNED_ROWS = Q_PER_WARP / 8;
 
 	struct Replay {
-		const b8::E4m3 *da;
-		const f32 *scale;
+		const bf16 *da;
 		bf16 *g;
 		f32 *dz;
 	};
@@ -313,32 +312,30 @@ struct AttnForward {
 	) {
 		const usize lane = threadIdx.x % 4;
 		const usize base = token * O_STRIDE + head * HEAD_DIM + lane * 4;
-		const f32 scale = gate * replay.scale[token];
+		// This lane reads and replaces the same four channels, so G can alias dA.
+		struct alignas(8) Four { bf16 x[4]; };
 		f32 da[HEAD_DIM / 16][4];
 		f32 dot = 0;
 		X17_UNROLL for (usize i = 0; i < HEAD_DIM / 16; ++i) {
-			union { u32 word; b8::E4m3 codes[4]; } grad;
-			grad.word = *reinterpret_cast<const u32 *>(replay.da + base + i * 16);
+			const Four grad = *reinterpret_cast<const Four *>(replay.da + base + i * 16);
 			X17_UNROLL for (usize j = 0; j < 4; ++j) {
-				da[i][j] = b8::e4m3_to_f32(grad.codes[j]);
+				da[i][j] = f32(grad.x[j]);
 				dot = math::fma(da[i][j], h[i][j], dot);
 			}
 		}
 		dot += shuffle_xor_sync(dot, 1);
 		dot += shuffle_xor_sync(dot, 2);
-		if (lane == 0) replay.dz[token * N_HEADS + head] = dot * scale * (1.0f - gate);
+		if (lane == 0) replay.dz[token * N_HEADS + head] = dot * gate * (1.0f - gate);
 
 		// The learned head RRMS is already folded into saved_m. Positional
 		// V was normalized in the KV projection and only needs the gate here.
 		const f32 mean = dot * f32(1.0 / HEAD_DIM);
-		// Fold in the receiver scale before dK and dV sum over receivers.
-		struct alignas(8) Four { bf16 x[4]; };
 		X17_UNROLL for (usize i = 0; i < HEAD_DIM / 16; ++i) {
 			Four g;
 			X17_UNROLL for (usize j = 0; j < 4; ++j) {
 				f32 x = da[i][j];
 				if constexpr (LEARNED) x = math::fma(-mean, h[i][j], x);
-				g.x[j] = __float2bfloat16_rn(x * scale);
+				g.x[j] = __float2bfloat16_rn(x * gate);
 			}
 			*reinterpret_cast<Four *>(replay.g + base + i * 16) = g;
 		}

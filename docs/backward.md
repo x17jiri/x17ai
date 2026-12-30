@@ -12,8 +12,9 @@ projections of the final FFN and the final attention output projection
 in GPU memory.
 
 The [standalone runner](../src/main.rs) tests the two branches with the
-same input `X`. Both projections read `ffn_d_y_f8.safetensors` and per-token FP32
-multipliers from `ffn_d_y_scale_f32.safetensors`.
+same input `X`. It generates one synthetic gradient and stores it in
+each branch's format. Attention reads `attn_d_y_bf16.safetensors`. The FFN
+reads `ffn_d_y_f8.safetensors` and `ffn_d_y_scale_f32.safetensors`.
 
 ### Implemented and checked
 
@@ -55,7 +56,7 @@ GeGLU replay → dF + GeGLU backward → dW_y + Lion → dX → dW_f + Lion → 
 
 `dF` needs the old `W_y`. Its update must finish reading `dY` before `dX`
 overwrites that buffer. The `W_f` update waits for `dX` to consume the old
-weights. AttnRes can then reuse the scale buffer.
+weights. AttnRes reads the scale when decoding the FFN input gradient.
 
 Both weight gradients reduce across tokens. Their
 [gradient loader](../cuda/gemm_b16.cuh) preloads the FP32 scales
@@ -71,38 +72,66 @@ See the [backward equations](design.md#ffn-output-weight-gradient) for details.
 
 ## Attention output projection
 
-The second AttnRes backward step supplies the final attention `dY`.
+The second AttnRes backward step rounds the gathered FP32 gradient directly
+to BF16. Each token's magnitude is already included in `dY`.
 The graph runs the following sequence for the last attention layer.
 
 ```text
-dY → attn_d_a → attention replay → attn_d_y_weights_lion
-                     ├─ A   INT8 ×16, consumed by the weight gradient
-                     ├─ G   BF16 ┬─ attn_dq  → BF16 dQ, FP32 temperature partials
-                     │           └─ attn_dkv → BF16 packed dKV
-                     └─ dz  FP32, for the gate projection
+dY (BF16) ─┬─ attn_d_a → dA (BF16) → attention replay
+           │                              ├─ G (BF16) → attn_dq and attn_dkv
+           │                              ├─ dz (FP32) for the gate projection
+           │                              └─ A (INT8 ×16)
+           └─ attn_d_y_weights_lion ←────────┘
 ```
 
-`attn_d_a` reads the original weights and writes E4M3 `dA` into the former
-FFN activation buffer, keeping the per-token scale of `dY`. The last Q,
-packed KV and BF16 gate logits are still available. [Replay](../cuda/attn_fwd_i8.cuh)
+`attn_d_a` reads the original weights and writes BF16 `dA` into the former
+GeGLU factor buffer. The last Q, packed KV and BF16 gate logits are still
+available. [Replay](../cuda/attn_fwd_i8.cuh)
 repeats the running-max computation including U8 rounding. It leaves the
 original folded offsets intact, differentiates the gate and learned-head
 RMSNorm in registers, and regenerates the gated INT8 output. The stack
 stores no pre-gate head tensor or pinned attention outputs.
 
-Replay applies the per-token scale of `dA` to both `G` and `dz` before
-storing them. Both attention backward kernels read `G` directly, so the
-sum over receivers for dK and dV includes each receiver's own scale.
-At 16,384 tokens the BF16 `G` uses the 64 MiB occupied
-earlier by GeGLU factors and their gradients. The 4 MiB FP32 `dz` reuses
-the AttnRes query reduction scratch.
-Both must be consumed before those buffers are reused at the next depth.
+Each replay lane owns the same channels of `dA` and `G`. It loads all its
+channels before writing BF16 `G` in place. Both attention backward kernels
+read `G` directly, so the sum over receivers for dK and dV includes each
+receiver's own scale. At 16,384 tokens the 64 MiB BF16 `dY` buffer also
+holds the 32 MiB FFN activation until the FFN updates finish. This adds
+32 MiB to the graph at the default widths. The 4 MiB FP32 `dz` reuses
+the AttnRes query reduction scratch. Consume G and dz before reusing
+those buffers at the next depth.
 
-`attn_d_y_weights_lion` reads the replayed A and scales each dY before
-the BF16 multiplication. It updates the weight codes, signed remainders
-and momentum in place. The optimizer state takes 16 MiB for 2048 × 2048
+`attn_d_y_weights_lion` multiplies BF16 dY directly by the replayed A,
+converting the INT8 codes to BF16 and applying the fixed scale in the
+epilogue. It updates the weight codes, signed remainders and momentum
+in place. The optimizer state takes 16 MiB for 2048 × 2048
 weights. The standalone `attn_d_y_weights` writes FP32 gradients for
 comparison. See the [projection equations](design.md#attention-output-projection-backward).
+
+### BF16 gradient experiment
+
+The comparison used the final attention layer of the initialized 64-layer
+stack on the first 16,384 tokens of `data/train/0000.bin`, with zero AttnRes
+queries and an unrestricted causal window. Both versions consumed the
+same captured history, FFN gradient and forward tensors. These are median
+CUDA event times over 24 alternating pairs after warmup on an RTX 3060 Ti.
+The FP8 baseline is `f8b2f76`.
+
+| Stage | E4M3 + scale | BF16 |
+|---|---:|---:|
+| AttnRes backward including query reduction | 18.61 ms | 18.63 ms |
+| dA | 4.25 ms | 4.21 ms |
+| Replay | 20.62 ms | 20.65 ms |
+| Output dW with Lion | 5.15 ms | 4.19 ms |
+| Four stages in series | 48.74 ms | 47.60 ms |
+| Graph including concurrent dQ, dTemperature and dKV | 133.84 ms | 133.31 ms |
+
+The reference gathered dY in FP32 from the same stored inputs and used FP32
+projection products. Relative L2 error fell from 2.65% to 0.166% for dY,
+3.75% to 0.235% for dA and 1.72% to 0.107% for dW. The fraction of dW
+entries with a different sign fell from 0.624% to 0.038%. These numbers
+isolate the local change. They exclude errors already in the FP8 history
+and FFN gradient. See the [temperature results](../notes.md#attention-temperature-and-gradient-noise).
 
 ## Attention query and temperature gradients
 
@@ -194,7 +223,7 @@ Loss and log-sum-exp remain FP32.
 
 ### Gradient storage
 
-Vocabulary dX, projected AttnRes gradients G and gathered dY each use
+Vocabulary dX, projected AttnRes gradients G and gathered FFN dY each use
 one E4M3 byte per channel and one FP32 multiplier per token. For a
 nonzero gradient row `v`, the target RMS before rounding is 8.
 
@@ -267,7 +296,7 @@ call. The [stack graph](../src/stack.rs) runs the last two steps with `--lion`.
 The vocabulary head supplies FP8 `dX[64]`. The first step produces FP8
 `dY[64]` for the final FFN and FP32 `dQ[63]` for the vocabulary query.
 The FFN supplies `dX[63]` for the second step, which produces `dQ[62]`
-and gathers `dY[63]` for the last attention layer from both receivers.
+and gathers BF16 `dY[63]` for the last attention layer from both receivers.
 The isolated test supplies independent upstream gradients at every depth.
 
 Number sources from the embedding at 0 to the final FFN at 64. Receiver
@@ -306,10 +335,11 @@ differentiates the key RMSNorm once.
 |---|---|---|
 | `history[i]` | Forward source Y | Projected gradient G needed by earlier layers |
 | `rrms[i]` | Key multiplier | G decode scale |
-| `grad` | Incoming dX | Gathered dY for the branch |
-| `grad_scale` | dX decode scale | dY decode scale |
+| `grad` | Incoming dX | FFN dY or unchanged for attention |
+| `grad_scale` | dX decode scale | FFN dY decode scale or unchanged for attention |
+| `attn_dy` | Scratch | Attention dY in BF16, unused for FFN |
 
-G and dY each get their own [RMS 8 scale](#gradient-storage). The dX
+G and FFN dY each get their own [RMS 8 scale](#gradient-storage). The dX
 buffer and its scale take 32 MiB and 64 KiB at 16,384 tokens and are
 reused at every depth. Rounding G back to the FP8 grid of dX can erase
 the small correction along X and bias later score gradients. Before
@@ -391,7 +421,7 @@ maximum. A final offset cannot recover that rounding exactly. Compare
 reconstructed and replayed weights against autograd before choosing a
 backward quantization scale. Check diffuse attention, nearly cancelling
 values and gradients of the per-head temperature. Use the stored BF16 G
-directly in these formulas. Replay already applied the receiver scale.
+directly in these formulas. AttnRes already applied the receiver scale.
 
 ## Verification
 
@@ -408,8 +438,8 @@ It checks projected gradients, dY and dQ over complete reverse sweeps with
 RMS 8 storage and independent per-token scales with upstream magnitudes
 ranging from 2⁻¹² to 2¹⁰. Two identical token histories with a 2²² ratio
 between their upstream gradients must give identical codes and preserve
-that ratio in both scale buffers. The 517-token case also checks the
-uneven division of tokens among blocks.
+that ratio in both scale buffers and the BF16 attention gradient. The
+517-token case also checks the uneven division of tokens among blocks.
 
 From the repository root, run `python new_block.py --create-inputs` to
 generate fresh inputs and references when needed. Run `cargo run` to
@@ -419,7 +449,7 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 - The [projection check](../verify_output_projections.py) compares both E4M3
   outputs with PyTorch using the actual projection inputs from CUDA.
 - The [attention projection backward check](../verify_attn_y_bwd.py) compares
-  every E4M3 `dA` code and the FP32 weight gradient with PyTorch autograd.
+  BF16 `dA` and the FP32 weight gradient with PyTorch autograd.
 - The [replay check](../verify_attn_replay.py) requires a byte-identical
   regenerated A and compares learned and positional G and dz against local
   autograd using the PyTorch pre-gate head values.

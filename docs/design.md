@@ -51,26 +51,25 @@ Attention saves one FP32 [folded offset](#learned-head-output-rmsnorm)
 per learned head and token.
 The runner also saves the GeGLU factors for the
 [FFN backward checks](backward.md). Both standalone projection checks
-use the same deterministic FP8 `dY` fixture with per-token FP32 scales.
+start from the same deterministic gradient. Attention uses BF16 and
+the FFN uses E4M3 with per-token FP32 scales.
 The stack computes separate FFN and attention gradients with
 [AttnRes backward](backward.md#full-attnres-backward).
 
 ### Attention output projection backward
 
-Let `dY_fp8` be the E4M3 values of the incoming gradient, `s` its per-token
-decode multiplier, and `A` and `W_y` the stored INT8 codes.
+AttnRes gathers `dY` in FP32 and rounds it directly to BF16 with each
+token's scale included. Let `A` and `W_y` be the stored INT8 codes.
 
 ```text
-attn_d_a          dA_fp8 = E4M3(dY_fp8 @ W_y / (8 × sqrt(ATTN_WIDTH)))
-                  dA     = s × dA_fp8
-attn_d_y_weights  dW_y   = BF16(s × dY_fp8)ᵀ @ A / (16 × sqrt(ATTN_WIDTH))
+attn_d_a          dA   = BF16(dY @ W_y / (8 × sqrt(ATTN_WIDTH)))
+attn_d_y_weights  dW_y = dYᵀ @ A / (16 × sqrt(ATTN_WIDTH))
 ```
 
-`dA` is the gradient of the gated, normalized head outputs. Its GEMM
-reduces over channels, so the token scale stays outside the product.
-`dW_y` reduces over tokens and applies the scale in the gradient loader.
-Both GEMMs accumulate in FP32. Between them the graph replays attention
-to regenerate A and differentiate the gate and output RMSNorm. The weight
+`dA` is the gradient of the gated, normalized head outputs. Both GEMMs
+load BF16 gradients, convert INT8 codes to BF16 and accumulate in FP32.
+Between them the graph replays attention to regenerate A and differentiate
+the gate and output RMSNorm. The weight
 GEMM updates the decoded weights with [Lion](backward.md#fused-lion-update).
 
 ### FFN output weight gradient
@@ -168,7 +167,7 @@ dX[t]  = dX_fp8[t] * grad_scale[t]
 The reduction runs over features, so the token multiplier can stay in
 the original scale buffer. The output reuses the `dY` buffer. Its RMS
 can differ from 8 and it has no fixed bound of 448 before rounding.
-The next AttnRes step decodes `dX` and chooses fresh scales for G and dY.
+The next AttnRes step decodes `dX`, chooses a fresh scale for G and writes BF16 attention dY.
 [`verify_ffn_dx.py`](../verify_ffn_dx.py) checks the stored codes and
 decoded gradient against PyTorch autograd.
 
@@ -223,8 +222,8 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
     └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (E4M3 + FP32 scale)
          ├─ optional AttnRes backward → final FFN dY (E4M3 + FP32 scale), dQ[63] (FP32)
          │    └─ FFN replay and backward → update W_y and W_f, dX (E4M3 + same scale)
-         │         └─ AttnRes backward → last attention dY (E4M3 + FP32 scale), dQ[62] (FP32)
-         │              └─ Attention projection backward → dA (E4M3 + same scale)
+         │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
+         │              └─ Attention projection backward → dA (BF16)
          │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
          │                        ├─ A and dY → update attention W_y
          │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
@@ -327,8 +326,8 @@ uses the FP32 normalized head in registers for [gate and RMSNorm
 backward](backward.md#attention-backward-precision). It regenerates A
 with the forward rounding path and leaves the original folded offsets
 unchanged. Positional heads read V from the appropriate lag or sink.
-Replay applies the per-token scale of dA before storing G and dz.
-At the default dimensions BF16 G reuses the GeGLU factor workspace and
+Replay replaces BF16 dA with BF16 G in place. At the default dimensions
+they share the GeGLU factor workspace and
 FP32 dz reuses the AttnRes query reduction workspace. The [attention
 query kernel](backward.md#attention-query-and-temperature-gradients) reads
 G directly. It writes 60 MiB of BF16 query
@@ -343,8 +342,10 @@ needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
 replaces each retired history slot with G in E4M3 at RMS 8. Its cached
-key multiplier becomes the FP32 decode scale. The gathered dY reuses
-the dX workspace and has its own per-token scale. Earlier layers can
+key multiplier becomes the FP32 decode scale. FFN dY reuses the dX
+workspace with a new per-token scale. Attention dY uses a 64 MiB
+BF16 buffer that also holds the earlier 32 MiB FFN activation at the
+default dimensions. Earlier layers can
 still read G and replay the live history prefix.
 
 The stack currently replays the final FFN and the last attention scan. With the standard test

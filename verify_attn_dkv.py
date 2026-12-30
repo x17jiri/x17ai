@@ -12,7 +12,7 @@ from block_utils import (
 	MODEL_DIM, N_HEADS, N_INPUTS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, WINDOW_SIZE,
 )
 from verify_attn_dq import check, online_sum
-from verify_tensor import ffn_grad_scale, load_safetensor
+from verify_tensor import load_safetensor
 
 
 def rms_backward(z, dy):
@@ -53,8 +53,7 @@ def verify(full=False):
 		sk = load("sinks_k_i8", "torch").float() / K_I8_SCALE
 		sv = load("sinks_v_i8", "torch").float() / FIXED_I8_SCALE
 		gate = load("attn_gate_bf16").float().sigmoid()
-		da = load("attn_d_a_f8").view(n, N_HEADS, d).float()
-		da *= ffn_grad_scale(n).to(device)[:, :, None]
+		da = load("attn_d_a_bf16").view(n, N_HEADS, d).float()
 	else:
 		# Sample sources, but differentiate through every receiver of each one.
 		edges = torch.tensor([0, 1, 15, 16, 63, 64, n-2, n-1])

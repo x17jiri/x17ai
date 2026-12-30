@@ -6,7 +6,17 @@ a head's temperature gradient. On one 16,384-token fixture the relative
 error was 6.87% against autograd and 0.50% starting from the stored G.
 All 60 learned heads agreed on the sign in that run.
 
-Run `python verify_attn_dq.py --full` to repeat the comparison.
+With BF16 dY and dA, the standalone autograd check gave 6.10% relative
+error and 0.56% starting from stored G. All 60 signs still agreed.
+Run `python verify_attn_dq.py --full` to repeat that check.
+
+The [stack experiment](docs/backward.md#bf16-gradient-experiment) used
+a different input and reference. Feeding FP32 dA to the same replay and
+backward operations isolates the effect of rounding dY and dA. The
+temperature gradient differed by 8.49% with FP8 and 8.35% with BF16.
+Both versions changed the sign of the same small gradient, from +0.049
+to −0.018 and −0.064 respectively. The reference RMS across heads was 1.05.
+
 Once temperature updates are enabled, track each learned head's departure
 from 1.0 and its signed updates. Check whether noisy gradients coincide
 with drift or worse validation loss. If they do, try limiting the range

@@ -231,14 +231,14 @@ struct BackwardState {
 	partials: Tensor,
 	ffn: FfnBackward,
 	attn_projection: AttnProjectionBackward,
+	attn_dy: Tensor,
+	// Replay replaces BF16 dA with BF16 G in place.
 	attn_g: Tensor,
 	attn_dq: Tensor,
 	attn_dkv: Tensor,
 	dt_partials: Tensor,
 	attn_dt: Tensor,
 	attn_dz: Tensor,
-	// With equal widths dA fits in the released FFN activation buffer.
-	separate_da: Option<Tensor>,
 	// Preserve the FFN operands before the graph reuses their buffers.
 	#[cfg(test)]
 	ffn_dy: Tensor,
@@ -340,6 +340,7 @@ impl ForwardState {
 				dq: new_matrix(count - 1, dim, DType::F32)?,
 				partials,
 				ffn,
+				attn_dy: new_matrix(tokens, dim, DType::Bf16)?,
 				attn_g,
 				attn_dq: new_matrix(tokens, heads * HEAD_DIM, DType::Bf16)?,
 				attn_dkv: new_matrix(tokens, heads * HEAD_DIM + ATTN_WIDTH, DType::Bf16)?,
@@ -347,8 +348,6 @@ impl ForwardState {
 				attn_dt: new_matrix(N_HEADS, 1, DType::F32)?,
 				attn_dz,
 				attn_projection: AttnProjectionBackward::new(device, dim, diag)?,
-				separate_da: (F_WIDTH != ATTN_WIDTH)
-					.then(|| new_matrix(tokens, ATTN_WIDTH, DType::E4m3)).transpose()?,
 				#[cfg(test)]
 				ffn_dy: Tensor::new_empty(&[tokens, dim], DType::E4m3, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
@@ -362,6 +361,13 @@ impl ForwardState {
 			})
 		} else {
 			None
+		};
+		// Attention dY becomes live only after both FFN weight updates.
+		// Use its first half for the E4M3 activation until then.
+		let f = if let Some(bwd) = &backward && dim == F_WIDTH {
+			bwd.attn_dy.view_dtype(DType::E4m3, &[2, tokens, F_WIDTH])?.select(0)?
+		} else {
+			new_matrix(tokens, F_WIDTH, DType::E4m3)?
 		};
 		Ok(Self {
 			backward,
@@ -377,9 +383,7 @@ impl ForwardState {
 				kv: new_matrix(tokens, heads * HEAD_DIM + ATTN_WIDTH, DType::Int8)?,
 				out: new_matrix(tokens, ATTN_WIDTH, DType::Int8)?,
 			},
-			ffn_scratch: FfnScratch {
-				f: new_matrix(tokens, F_WIDTH, DType::E4m3)?,
-			},
+			ffn_scratch: FfnScratch { f },
 		})
 	}
 
@@ -459,6 +463,7 @@ impl ForwardState {
 					depth: self.history_slots.len(),
 					grad: &head.grad,
 					grad_scale: &head.grad_scale,
+					dy_bf16: None,
 					partials: &bwd.partials,
 					dq: &bwd.dq,
 				};
@@ -489,16 +494,16 @@ impl ForwardState {
 				let ffn_done = graph.add_download(&self.ffn_scratch.f, &bwd.ffn_f, &[ffn_done])?;
 				#[cfg(test)]
 				let ffn_done = graph.add_download(&bwd.ffn.factors_or_dz, &bwd.ffn_dz, &[ffn_done])?;
-				let da = bwd.separate_da.as_ref().unwrap_or(&self.ffn_scratch.f);
-				// dW_f finishes reading the previous token scale before AttnRes replaces it.
 				let dy = kernels.attnres.add_backward(
-					&mut graph, AttnResBackwardArgs { depth: model.config.layers, ..backward }, &[ffn_done],
+					&mut graph, AttnResBackwardArgs {
+						depth: model.config.layers, dy_bf16: Some(&bwd.attn_dy), ..backward
+					}, &[ffn_done],
 				)?;
 				// The last layer's Q, KV and gate logits are still live. Earlier
 				// attention layers will need to replay their input projections.
 				let replay = attn.add_output_backward(
-					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
-					AttnReplayArgs { da, scale: &head.grad_scale, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
+					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &bwd.attn_dy,
+					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
 				)?;
 				// The output update, dQ and dKV all read replay results independently.
 				let cache = self.cache.last().unwrap();
@@ -866,8 +871,7 @@ fn vocab_fixture() -> Result<()> {
 	let bwd = state.backward.unwrap();
 	let dq = bwd.dq.select(last - 1)?.to_cpu()?;
 	let dq_ffn = bwd.dq.select(last - 2)?.to_cpu()?;
-	let dy = head.grad.select(0)?.to_cpu()?;
-	let dy_scale = head.grad_scale.select(0)?.to_cpu()?;
+	let dy = bwd.attn_dy.copy_to_cpu()?;
 	let g = state.history_slots[last].select(0)?.to_cpu()?;
 	let g_scale = state.rrms.select(last)?.select(0)?.to_cpu()?;
 	let g_ffn = state.history_slots[last - 1].select(0)?.to_cpu()?;
@@ -876,7 +880,9 @@ fn vocab_fixture() -> Result<()> {
 	for q in [floats(&dq), floats(&dq_ffn)] {
 		assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|&v| v != 0.0));
 	}
-	for (row, scale) in [(&g, &g_scale), (&g_ffn, &g_ffn_scale), (&dy, &dy_scale)] {
+	assert!(words(&dy).iter().all(|&v| v & 0x7f80 != 0x7f80));
+	assert!(words(&dy).iter().any(|&v| v != 0));
+	for (row, scale) in [(&g, &g_scale), (&g_ffn, &g_ffn_scale)] {
 		// SAFETY: Each scale is a synchronized FP32 scalar on the CPU.
 		let scale = unsafe { *scale.device_ptr().as_ptr::<f32>() };
 		assert!(scale.is_finite() && scale > 0.0);
@@ -888,17 +894,18 @@ fn vocab_fixture() -> Result<()> {
 	use x17ai::device::cuda::gemm;
 	let dim = model.config.model_dim;
 	let weight_gradient = |kernel: &gemm::GemmKernel<gemm::WeightGradEpilogue>,
-	                       a: &Tensor, b: &Tensor, weight: &Tensor| -> Result<Tensor> {
+	                       a: &Tensor, b: &Tensor, weight: &Tensor, grad_scale: Option<&Tensor>| -> Result<Tensor> {
 		let dw = Tensor::new_empty(weight.shape(), DType::F32, device.clone())?;
 		kernel.launch(gemm::GemmArgs {
-			a, b, c: &dw, extra: gemm::WeightGradExtraArgs { grad_scale: &head.grad_scale },
+			a, b, c: &dw, extra: gemm::WeightGradExtraArgs { grad_scale },
 		})?;
 		let cpu = dw.to_cpu()?;
 		device.synchronize()?;
 		Ok(cpu)
 	};
 	let a = &state.attn_scratch.out;
-	let da = bwd.separate_da.as_ref().unwrap_or(&state.ffn_scratch.f);
+	// Direct replay uses disjoint dA and G to verify the in-place graph.
+	let da = Tensor::new_empty(a.shape(), DType::Bf16, device.clone())?;
 	let replayed = a.copy_to_cpu()?;
 	let graph_g = bwd.attn_g.copy_to_cpu()?;
 	let graph_dq = bwd.attn_dq.copy_to_cpu()?;
@@ -907,18 +914,16 @@ fn vocab_fixture() -> Result<()> {
 	let graph_dz = bwd.attn_dz.copy_to_cpu()?;
 	kernels.attn.attention.launch(attn.attention_args(&state.attn_scratch, None))?;
 	let forward = a.copy_to_cpu()?;
-	let actual_da = da.copy_to_cpu()?;
 	// Reproduce dA using the codes from just before the second launch.
 	let old_y = Tensor::new_empty(attn.y.shape(), DType::Int8, device.clone())?;
 	old_y.copy_from_cpu(&before[0][0])?;
 	let ref_da = super::create_attn_da_kernel(device.clone(), dim, &mut diag)?;
 	ref_da.launch(gemm::GemmArgs {
-		a: &head.grad, b: &old_y, c: da, extra: gemm::NoExtraArgs::new(),
+		a: &bwd.attn_dy, b: &old_y, c: &da, extra: gemm::NoExtraArgs::new(),
 	})?;
-	let expected_da = da.copy_to_cpu()?;
 	kernels.attn.attention.replay(
 		attn.attention_args(&state.attn_scratch, None),
-		AttnReplayArgs { da, scale: &head.grad_scale, g: &bwd.attn_g, dz: &bwd.attn_dz },
+		AttnReplayArgs { da: &da, g: &bwd.attn_g, dz: &bwd.attn_dz },
 	)?;
 	let cache = state.cache.last().unwrap();
 	let args = attn.attention_args(&state.attn_scratch, Some(&cache.saved_m));
@@ -931,7 +936,6 @@ fn vocab_fixture() -> Result<()> {
 	let direct_dz = bwd.attn_dz.copy_to_cpu()?;
 	device.synchronize()?;
 	assert!(codes(&replayed) == codes(&forward), "attention replay changed A");
-	assert!(codes(&actual_da) == codes(&expected_da), "dA must use the pre-update weights");
 	for (name, graph, direct) in [
 		("G", &graph_g, &direct_g), ("dQ", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
 	] {
@@ -945,7 +949,7 @@ fn vocab_fixture() -> Result<()> {
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
 	assert!(floats(&graph_dz) == floats(&direct_dz) && floats(&graph_dz).iter().any(|&v| v != 0.0));
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
-	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
+	let attn_dw = weight_gradient(&ref_attn, &bwd.attn_dy, a, &attn.y, None)?;
 
 	let scales = bwd.ffn_scale;
 	let dy = bwd.ffn_dy;
@@ -961,8 +965,8 @@ fn vocab_fixture() -> Result<()> {
 	let ref_f = super::create_ffn_dw_f_kernel(device.clone(), 2*F_WIDTH, dim, &mut diag)?;
 	let gradients = [
 		attn_dw,
-		weight_gradient(&ref_y, &head.grad, &state.ffn_scratch.f, &layer.y)?,
-		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f)?,
+		weight_gradient(&ref_y, &head.grad, &state.ffn_scratch.f, &layer.y, Some(&head.grad_scale))?,
+		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f, Some(&head.grad_scale))?,
 	];
 
 	fn words(t: &Tensor) -> &[i16] {

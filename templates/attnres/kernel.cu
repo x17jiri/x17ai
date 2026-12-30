@@ -27,6 +27,14 @@ void backward(
 }
 
 extern "C" X17_KERNEL(attnres::BLOCK)
+void backward_bf16(
+	const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
+	usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials, bf16 *dy
+) {
+	attnres::backward<{{model_dim}}, true>(queries, history, rrms, saved_m, tokens, count, i, grad, grad_scale, partials, dy);
+}
+
+extern "C" X17_KERNEL(attnres::BLOCK)
 void reduce_query(const f32 *partials, usize rows, f32 *dq) {
 	attnres::reduce_query<{{model_dim}}>(partials, rows, dq);
 }

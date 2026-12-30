@@ -11,7 +11,7 @@ from block_utils import (
 	FIXED_I8_SCALE, HEAD_DIM, K_I8_SCALE, L2_NORM_EPS, N_HEADS, N_INPUTS,
 	N_LEARNED_HEADS, Q_WIDTH, WINDOW_SIZE,
 )
-from verify_tensor import ffn_grad_scale, load_safetensor
+from verify_tensor import load_safetensor
 
 
 def online_sum(q, k, v, temperature, rows):
@@ -70,8 +70,7 @@ def verify(full=False):
 	v = torch.cat([load("sinks_v_i8", "torch")[None, :h], kv[:, :, 1]]).float() / FIXED_I8_SCALE
 	temperature = load("attn_temperature_f32", "torch").flatten()[:h]
 	gate = load("attn_gate_bf16")[:, :h].float().sigmoid()
-	grad = load("attn_d_a_f8").view(n, N_HEADS, d)[:, :h].float()
-	grad *= ffn_grad_scale(n).to(device)[:, :, None]
+	grad = load("attn_d_a_bf16").view(n, N_HEADS, d)[:, :h].float()
 	g = load("attn_g_bf16").view(n, N_HEADS, d)[:, :h]
 	if g.dtype != torch.bfloat16:
 		raise ValueError("expected BF16 attention replay gradient")

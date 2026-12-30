@@ -43,7 +43,7 @@ impl LionState {
 		})
 	}
 
-	pub fn args<'a>(&'a self, grad_scale: &'a Tensor) -> gemm::LionExtraArgs<'a> {
+	pub fn args<'a>(&'a self, grad_scale: Option<&'a Tensor>) -> gemm::LionExtraArgs<'a> {
 		gemm::LionExtraArgs {
 			grad_scale, remainder: &self.remainder, momentum: &self.momentum, params: super::LION,
 		}
@@ -298,7 +298,7 @@ impl AttnLayer {
 		Ok(graph.add_kernel(&kernels.y, y_args, &[attention])?)
 	}
 
-	/// Read W_y before Lion updates it. Replay consumes dA at dY's token scale
+	/// Read W_y before Lion updates it. Replay consumes full-magnitude BF16 dA
 	/// and regenerates the gated INT8 input needed by the weight reduction.
 	/// Return the replay node so dQ and dKV can run alongside the weight update.
 	pub fn add_output_backward<'a>(
@@ -313,7 +313,6 @@ impl AttnLayer {
 	) -> Result<Node> {
 		let opt = self.y_optimizer.as_ref()
 			.ok_or_else(|| invalid_data("attention output backward requires Lion state".into()))?;
-		let grad_scale = gradients.scale;
 		let da_done = graph.add_kernel(&bwd.da_kernel, gemm::GemmArgs {
 			a: dy, b: &self.y, c: gradients.da, extra: gemm::NoExtraArgs::new(),
 		}, &[dy_ready])?;
@@ -321,7 +320,7 @@ impl AttnLayer {
 			graph, self.attention_args(scratch, None), gradients, &[da_done],
 		)?;
 		graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
-			a: dy, b: &scratch.out, c: &self.y, extra: opt.args(grad_scale),
+			a: dy, b: &scratch.out, c: &self.y, extra: opt.args(None),
 		}, &[replay])?;
 		Ok(replay)
 	}
@@ -415,7 +414,7 @@ impl FfnLayer {
 			extra: gemm::GeGluExtraArgs { backvec: Some(dz) },
 		}, &[replay])?;
 		let dw_y = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
-			a: dy, b: &scratch.f, c: &self.y, extra: opt.y.args(grad_scale),
+			a: dy, b: &scratch.f, c: &self.y, extra: opt.y.args(Some(grad_scale)),
 		}, &[df])?;
 		// dX overwrites dY after its last reader and consumes the old W_f.
 		let dx = graph.add_kernel(&bwd.dx_kernel, gemm::GemmArgs {
@@ -423,7 +422,7 @@ impl FfnLayer {
 			extra: gemm::NoExtraArgs::new(),
 		}, &[dw_y])?;
 		Ok(graph.add_kernel(&bwd.dw_f_kernel, gemm::GemmArgs {
-			a: dz, b: x, c: &self.f, extra: opt.f.args(grad_scale),
+			a: dz, b: x, c: &self.f, extra: opt.f.args(Some(grad_scale)),
 		}, &[dx])?)
 	}
 }

@@ -403,10 +403,9 @@ pub struct AttnKernelArgs<'a> {
 }
 
 pub struct AttnReplayArgs<'a> {
-	/// Incoming E4M3 gradient and its FP32 per-token decode multiplier.
+	/// Full-magnitude BF16 gradient from the output projection.
 	pub da: &'a Tensor,
-	pub scale: &'a Tensor,
-	/// BF16 projected gradient in receiver order, including the token scale.
+	/// BF16 projected gradient in receiver order. May overwrite da in place.
 	pub g: &'a Tensor,
 	/// FP32 gradient of the BF16 logits [tokens, n_heads].
 	pub dz: &'a Tensor,
@@ -720,24 +719,25 @@ impl AttnKernelLauncher {
 		];
 		// Replay takes Kernel::Replay by value in place of the saved_m output.
 		let mut replay_ptrs;
-		let kernel = if let Some(AttnReplayArgs { da, scale, g, dz }) = gradients {
+		let kernel = if let Some(AttnReplayArgs { da, g, dz }) = gradients {
 			const OP: &str = "attention replay";
 			let shape = [Some(seq_len), Some(config.o_stride)];
-			tensor_check::matrix_shape(OP, "da", da, shape, &self.device, DType::E4m3)?;
-			tensor_check::vector_shape(OP, "scale", scale, seq_len, &self.device, DType::F32)?;
+			tensor_check::matrix_shape(OP, "da", da, shape, &self.device, DType::Bf16)?;
 			tensor_check::matrix_shape(OP, "g", g, shape, &self.device, DType::Bf16)?;
 			tensor_check::matrix_shape(OP, "dz", dz, [Some(seq_len), Some(config.n_heads)], &self.device, DType::F32)?;
 			if saved_m.is_some() {
 				return Err(ErrPack::new(TensorOpError::Other, "attention replay does not write saved_m"));
 			}
 			let outputs = [out, g, dz];
-			let inputs = [q, gate_logits, kv, sink_k, sink_v, attn_temperature, da, scale];
-			for (i, dst) in outputs.iter().enumerate() {
-				if inputs.iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(dst, t)) {
+			let inputs = [q, gate_logits, kv, sink_k, sink_v, attn_temperature];
+			for (i, &dst) in outputs.iter().enumerate() {
+				let in_place = std::ptr::eq(dst, g) && dst.device_ptr() == da.device_ptr();
+				if (!in_place && tensor_check::overlaps(dst, da))
+					|| inputs.iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(dst, t)) {
 					return Err(ErrPack::new(TensorOpError::Other, "attention replay requires disjoint outputs"));
 				}
 			}
-			replay_ptrs = [da, scale, g, dz].map(|t| t.device_ptr().ptr);
+			replay_ptrs = [da, g, dz].map(|t| t.device_ptr().ptr);
 			raw_args[8] = (&raw mut replay_ptrs).cast();
 			&self.replay
 		} else {
