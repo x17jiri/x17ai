@@ -226,10 +226,10 @@ impl EpilogueConfig for ResidualConfig {
 
 impl EpilogueConfig for GeGluConfig {
 	fn is_c_dtype_allowed(&self, c_dtype: DType) -> bool {
-		c_dtype == DType::E4m3
+		matches!(c_dtype, DType::E4m3 | DType::Bf16)
 	}
 
-	fn writer_template(&self, c_cols: Option<NonZeroUsize>, _c_dtype: DType) -> BasicGemmWriterTemplate {
+	fn writer_template(&self, c_cols: Option<NonZeroUsize>, c_dtype: DType) -> BasicGemmWriterTemplate {
 		if !self.inp_scale.value.is_finite() || self.inp_scale.value <= 0.0 {
 			todo!("support invalid GeGLU input scale values");
 		}
@@ -247,7 +247,7 @@ impl EpilogueConfig for GeGluConfig {
 			use_l2_norm: false,
 			use_geglu: true,
 			use_residual: false,
-			c_type: "b8::E4m3",
+			c_type: if c_dtype == DType::Bf16 { "bf16" } else { "b8::E4m3" },
 			store_type: "b8::E4m3Store",
 			c_stride_expr: "b_rows / 2",
 			head_dim: 0,
@@ -352,7 +352,7 @@ pub struct ResidualEpilogue;
 pub struct GeGluEpilogue;
 
 pub struct GeGluExtraArgs<'a> {
-	/// Optional forward output, required backward input. Interleaved gate and linear factors.
+	/// Optional forward output, required backward input. Interleaved BF16 gate and linear factors.
 	pub backvec: Option<&'a Tensor>,
 }
 
@@ -540,9 +540,9 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 		if weight_grad {
 			let output = if Epilogue::LION { DType::Int8 } else { DType::F32 };
 			if !matches!((gemm_config.a.dtype, gemm_config.b.dtype),
-				(DType::E4m3, DType::E4m3 | DType::Int8) | (DType::Bf16, DType::Int8))
+				(DType::E4m3 | DType::Bf16, DType::E4m3 | DType::Int8))
 				|| gemm_config.c_dtype != output {
-				diag.add_error(format!("A^T B requires E4M3 with E4M3 or INT8, or BF16 with INT8, and {output} output"));
+				diag.add_error(format!("A^T B requires E4M3 or BF16 gradients, E4M3 or INT8 activations, and {output} output"));
 				return Err(KernelGeneratorError);
 			}
 		} else if input_grad {
@@ -576,12 +576,16 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			_ => todo!("support this GEMM input B dtype"),
 		};
 		let mut writer_template = epilogue_config.writer_template(b_rows, gemm_config.c_dtype);
+		if writer_template.use_geglu && (gemm_config.c_dtype == DType::Bf16) != input_grad {
+			diag.add_error("GeGLU requires E4M3 forward output and BF16 backward output".to_owned());
+			return Err(KernelGeneratorError);
+		}
 		if input_grad {
 			if writer_template.use_l2_norm || writer_template.use_residual {
 				diag.add_error("A B requires a scale or GeGLU backward epilogue".to_owned());
 				return Err(KernelGeneratorError);
 			}
-			writer_template.c_stride_expr = if writer_template.use_geglu { "2 * B_COLS" } else { "B_COLS" };
+			writer_template.c_stride_expr = "B_COLS";
 		}
 
 		// Only the forward, scaled E4M3 @ INT8^T projection has two
@@ -1003,8 +1007,11 @@ impl GemmLauncher<GeGluEpilogue> for GeGluGemmLauncher {
 		if let Some(backvec) = backvec {
 			tensor_check::matrix_shape(
 				"GeGLU GEMM", "backvec", backvec, [Some(a_rows), Some(pair_cols)],
-				&basic.device, DType::E4m3
+				&basic.device, DType::Bf16
 			)?;
+			if tensor_check::overlaps(c, backvec) && (!self.backward || c.device_ptr() != backvec.device_ptr()) {
+				return Err(ErrPack::new(TensorOpError::Other, "Only an exact in-place dZ write may overlap the GeGLU factors"));
+			}
 		} else if self.backward {
 			cold_path();
 			return Err(ErrPack::new(TensorOpError::Other, "GeGLU backward requires saved factors".to_owned()));

@@ -395,6 +395,45 @@ namespace b16 {
 			Base::write(row, col, t);
 		}
 	};
+
+	template<usize GN, usize M_PER_BLOCK, usize N_PER_BLOCK, f64 SCALE>
+	struct GeGluBackwardWriter: MatrixWriter<bf16, GN, M_PER_BLOCK, N_PER_BLOCK> {
+		using Base = MatrixWriter<bf16, GN, M_PER_BLOCK, N_PER_BLOCK>;
+		const bf16 *backvec;
+
+		X17_DEVICE GeGluBackwardWriter(bf16 *out, const bf16 *backvec):
+			Base(out), backvec(backvec) {}
+
+		template<usize M_TILES, usize N_TILES>
+		X17_DEVICE void write(
+			usize row, usize col,
+			b32::Fragment_32x32<f32> (&acc)[M_TILES][N_TILES]
+		) {
+			// Each lane owns four dF values. Load all eight factors before
+			// replacing those same bytes with the interleaved dZ pairs.
+			struct alignas(16) Packed8 { bf16 values[8]; };
+			usize r = row + (threadIdx.x % WARP_SIZE) / 4;
+			usize c = col + 4 * (threadIdx.x % 4);
+			X17_UNROLL for (usize i = 0; i < 4*M_TILES; ++i) {
+				X17_UNROLL for (usize j = 0; j < 2*N_TILES; ++j) {
+					auto &tile = acc[i/4][j/2].v16x32[(i/2)%2].h16x16[j%2].v8x16[i%2];
+					auto &even = tile.h8x8[0];
+					auto &odd = tile.h8x8[1];
+					f32 df[4] = {even.get0(), odd.get0(), even.get1(), odd.get1()};
+					usize offset = (r + 8*i) * GN + 2 * (c + 16*j);
+					Packed8 factors = *reinterpret_cast<const Packed8 *>(backvec + offset);
+					Packed8 grads;
+					X17_UNROLL for (usize f = 0; f < 4; ++f) {
+						f32 d = df[f] * f32(SCALE);
+						X17_UNROLL for (usize p = 0; p < 2; ++p) {
+							grads.values[2*f+p] = __float2bfloat16_rn(d * f32(factors.values[2*f+p]));
+						}
+					}
+					*reinterpret_cast<Packed8 *>(this->gC + offset) = grads;
+				}
+			}
+		}
+	};
 /*
 	template<const usize GN, const usize D_IN, const usize FAN_IN = D_IN>
 	struct MatrixGeGluWriter {

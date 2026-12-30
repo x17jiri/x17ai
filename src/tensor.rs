@@ -72,6 +72,22 @@ impl Tensor {
 		})
 	}
 
+	/// Reuse a contiguous prefix of this view, with the same element type.
+	pub fn prefix(&self, shape: &[usize]) -> Result<Self, ErrPack<TensorOpError>> {
+		let layout = ShapeHelper::new(self.dtype, shape)?;
+		if layout.bytes() > self.bytes {
+			return Err(ErrPack::new(TensorOpError::Other, "tensor prefix exceeds the current view"));
+		}
+		Ok(Self {
+			dtype: self.dtype,
+			device_ptr: self.device_ptr,
+			elems: layout.elems(),
+			bytes: layout.bytes(),
+			storage: self.storage.clone(),
+			shape: shape.into(),
+		})
+	}
+
 	#[inline(never)]
 	pub fn reshape(mut self, shape: &[usize]) -> Result<Self, ErrPack<TensorOpError>> {
 		let Ok(shape_helper) = ShapeHelper::new(self.dtype, shape) else {
@@ -370,6 +386,11 @@ mod tests {
 		assert_eq!(row.shape(), &[3]);
 		assert_eq!(row.bytes(), 12);
 		assert_eq!(row.dtype(), DType::F32);
+		let prefix = row.prefix(&[1, 2])?;
+		assert_eq!(prefix.shape(), &[1, 2]);
+		assert_eq!(prefix.bytes(), 8);
+		assert!(prefix.device_ptr() == row.device_ptr());
+		assert!(prefix.prefix(&[3]).is_err());
 		// SAFETY: The second row starts three floats into this CPU allocation.
 		unsafe {
 			assert_eq!(row.device_ptr().as_ptr::<f32>(), matrix.device_ptr().as_ptr::<f32>().add(3));

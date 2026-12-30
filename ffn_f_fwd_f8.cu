@@ -45,7 +45,7 @@ namespace Ffn_f_fwd {
 	void kernel(
 		b8::FixedI8 *w,
 		b8::FixedI8 *inp, usize n_inputs,
-		b8::E4m3 *out, b8::E4m3 *backvec
+		b8::E4m3 *out, bf16 *backvec
 	) {
 		auto a = InputLoader(inp, n_inputs);
 		auto b = WeightLoader(w, F_PROJ_OUTPUTS);
@@ -92,11 +92,11 @@ int main(int argc, char *argv[]) {
 	b8::FixedI8 *d_weights = nullptr;
 	b8::FixedI8 *d_inputs = nullptr;
 	b8::E4m3 *d_out = nullptr;
-	b8::E4m3 *d_backvec = nullptr;
+	bf16 *d_backvec = nullptr;
 
 	cudaMalloc(&d_weights, h_weights.size() * sizeof(b8::FixedI8));
 	cudaMalloc(&d_inputs, h_inputs.size() * sizeof(b8::FixedI8));
-	cudaMalloc(&d_backvec, seq_len * F_PROJ_OUTPUTS * sizeof(b8::E4m3));
+	cudaMalloc(&d_backvec, seq_len * F_PROJ_OUTPUTS * sizeof(bf16));
 	cudaMalloc(&d_out, h_out.size() * sizeof(b8::E4m3));
 
 	cudaMemcpy(d_weights, h_weights.data(), h_weights.size() * sizeof(b8::FixedI8), cudaMemcpyHostToDevice);
@@ -165,9 +165,9 @@ int main(int argc, char *argv[]) {
 	cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(b8::E4m3), cudaMemcpyDeviceToHost);
 	std::filesystem::create_directories("tmp/block_cuda");
 	store_f8_tensor("tmp/block_cuda/ffn_f_f8.bin", h_out, seq_len, F_WIDTH);
-	std::vector<b8::E4m3> h_backvec(seq_len * F_PROJ_OUTPUTS);
-	cudaMemcpy(h_backvec.data(), d_backvec, h_backvec.size() * sizeof(b8::E4m3), cudaMemcpyDeviceToHost);
-	store_f8_tensor("tmp/block_cuda/ffn_f_backvec_f8.bin", h_backvec, seq_len, F_PROJ_OUTPUTS);
+	std::vector<bf16> h_backvec(seq_len * F_PROJ_OUTPUTS);
+	cudaMemcpy(h_backvec.data(), d_backvec, h_backvec.size() * sizeof(bf16), cudaMemcpyDeviceToHost);
+	store_tensor("tmp/block_cuda/ffn_f_backvec_bf16.bin", h_backvec, seq_len, F_PROJ_OUTPUTS);
 
 	printf("Used SMEM per kernel: %u\n", Kernel::SMEM_BYTES);
 

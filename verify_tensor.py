@@ -128,30 +128,13 @@ def f8_ordered_int(bits: torch.Tensor) -> torch.Tensor:
 	return torch.where(sign == 0, bits_i32 + 0x80, 0x80 - (bits_i32 & 0x7F))
 
 
-def ffn_grad_scale(tokens: int) -> torch.Tensor:
-	scale = load_safetensor("tmp/block_torch/ffn_d_y_scale_f32.safetensors")
-	if scale.dtype != torch.float32 or scale.shape != (tokens,):
-		raise ValueError("unexpected FFN gradient scale shape or dtype")
-	return scale[:, None]
-
-
 def check_weight_gradient(
-	name: str, actual: torch.Tensor, output: torch.Tensor, weights: torch.Tensor, codes: torch.Tensor,
+	name: str, actual: torch.Tensor, output: torch.Tensor, weights: torch.Tensor, grad: torch.Tensor,
 ) -> None:
 	if actual.shape != weights.shape or actual.dtype != torch.float32:
 		raise ValueError(f"unexpected {name} shape or dtype")
-	if codes.dtype == torch.bfloat16:
-		grad = codes
-	else:
-		# FFN scales each token before rounding the MMA operand.
-		grad = codes.float() * ffn_grad_scale(len(codes))
-		expected, = torch.autograd.grad(output, weights, grad_outputs=grad, retain_graph=True)
-		error = (actual - expected).norm() / expected.norm()
-		print(f"{name} relative error against FP32 scales and products {error:.6g}")
-		if not error < 0.002:
-			raise ValueError(f"{name} exceeds BF16 rounding tolerance")
-		grad = grad.bfloat16()
-
+	if grad.dtype != torch.bfloat16 or grad.shape != output.shape:
+		raise ValueError(f"unexpected {name} input gradient shape or dtype")
 	rounded, = torch.autograd.grad(output, weights, grad_outputs=grad.float())
 	actual, rounded = actual.double(), rounded.double()
 	diff = actual - rounded

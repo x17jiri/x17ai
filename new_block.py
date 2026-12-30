@@ -108,9 +108,7 @@ def create_ffn_gradient() -> None:
 	scale = torch.empty(N_INPUTS, dtype=torch.float32).uniform_(-13, -2, generator=rng).exp2()
 	dy[0].zero_()
 	scale[0] = 0
-	store_tensor(dy * scale[:, None], "attn_d_y_bf16.safetensors")
-	store_tensor(dy, "ffn_d_y_f8.safetensors")
-	store_tensor(scale, "ffn_d_y_scale_f32.safetensors")
+	store_tensor(dy * scale[:, None], "d_y_bf16.safetensors")
 
 def rms_norm(tensor: torch.Tensor, eps: float = L2_NORM_EPS) -> tuple[torch.Tensor, torch.Tensor]:
 	rrms = torch.rsqrt(torch.mean(tensor * tensor, dim=-1, keepdim=True) + eps)

@@ -49,10 +49,9 @@ Y_ffn  = E4M3(F @ W_ffnᵀ × GELU_VAR_FIX / (8 × sqrt(F_WIDTH)))
 The KV projection writes FP32 multipliers for learned K and positional V.
 Attention saves one FP32 [folded offset](#learned-head-output-rmsnorm)
 per learned head and token.
-The runner also saves the GeGLU factors for the
-[FFN backward checks](backward.md). Both standalone projection checks
-start from the same deterministic gradient. Attention uses BF16 and
-the FFN uses E4M3 with per-token FP32 scales.
+The runner also saves the BF16 GeGLU factors for the
+[FFN backward checks](backward.md). The standalone projection checks
+share a full-magnitude BF16 gradient fixture.
 The stack computes separate FFN and attention gradients with
 [AttnRes backward](backward.md#full-attnres-backward).
 
@@ -78,20 +77,16 @@ GEMM updates the decoded weights with [Lion](backward.md#fused-lion-update).
 weights from the incoming gradient `dY` and the GeGLU output `F`.
 
 ```text
-dY[t] = BF16(dY_fp8[t] * grad_scale[t])
-dW_y  = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dYᵀ F
+dW_y = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dYᵀ F
 
-dY_fp8      [tokens, MODEL_DIM]    FP8 E4M3
-grad_scale  [tokens]               FP32
+dY          [tokens, MODEL_DIM]    BF16
 F           [tokens, F_WIDTH]      FP8 E4M3
 dW_y        [MODEL_DIM, F_WIDTH]   FP32
 ```
 
-Both loaders transpose FP8 tiles as they read shared memory. The gradient
-loader multiplies the decoded values by the token scales in FP32 before
-rounding them to BF16. Two buffers of 64 scales take 512 bytes of shared
-memory. The writer applies the constant projection scale after FP32
-accumulation and restores the original weight layout.
+The first loader transposes native BF16 gradients. The second transposes
+FP8 activations and decodes them to BF16. The writer restores the original
+column order and applies the projection scale after FP32 accumulation.
 
 `verify_ffn_dw_y.py` differentiates the PyTorch projection with the same
 saved F and incoming dY. This isolates the GEMM from earlier quantization
@@ -100,30 +95,26 @@ errors. The check compares all entries and the relative RMS error.
 ### FFN activation gradient and GeGLU backward
 
 For each pair of scaled inputs `[g, u]`, `ffn_f_fwd` computes
-`F = GELU(g) * u`. During replay it also saves the two local derivatives
-in FP8 E4M3.
+`F = GELU(g) * u`. During replay it saves the two local derivatives
+in BF16 and keeps F in E4M3.
 The `ffn_d_f` kernel reads the original INT8 output weights and applies
 these derivatives in the epilogue of the output projection backward.
 
 ```text
-ffn_f_backvec    = [u * GELU′(g), GELU(g)]
-dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dY_fp8 @ (W_y_i8 / 8)
-ffn_d_f_pregate  = E4M3(0.5 * [dF * u * GELU′(g), dF * GELU(g)])
+ffn_f_backvec    = BF16([u * GELU′(g), GELU(g)])
+dF               = (GELU_VAR_FIX / sqrt(F_WIDTH)) * dY @ (W_y_i8 / 8)
+ffn_d_f_pregate  = BF16(dF[..., None] * ffn_f_backvec)
 ```
 
-`dF` stays in FP32 registers. The epilogue writes interleaved FP8
-`[dg, du]` pairs in the column order needed by the input projection's
-`dX` and `dW_f` matmuls. Both the cache and the gradient have shape
-`[tokens, 2 * F_WIDTH]`. At 16,384 tokens and width 2,048 each occupies
-64 MiB. The stack preloads each tile of factors before overwriting it
-with the gradient. The writer folds `FFN_DZ_SCALE = 0.5` into the
-projection constant to give the GeGLU products twice the headroom.
-The per-token scale buffer stays unchanged. Decode the stored gradient
-with `2 * grad_scale[t]`. The smallest components can now round to zero.
+`dF` stays in FP32 registers. Each lane loads eight BF16 factors for four
+features directly from global memory and replaces them with interleaved
+BF16 gradients `[dg, du]`. The cache and dZ share a single buffer of shape
+`[tokens, 2 * F_WIDTH]`. At 16,384 tokens and width 2,048 it occupies
+128 MiB. The graph reuses that allocation for packed dKV.
 
 `verify_ffn_df.py` checks the saved factors against PyTorch autograd,
-then checks the gradient using the stored factors. It also measures the
-combined error of both FP8 roundings against autograd with the same `dY`.
+then checks the gradient using the stored factors. A second comparison
+includes the effect of rounding the factors to BF16.
 
 ### FFN input weight gradient
 
@@ -131,45 +122,32 @@ combined error of both FP8 roundings against autograd with the same `dY`.
 quantized input to differentiate the first projection.
 
 ```text
-Z_mma[t] = BF16(ffn_d_f_pregate[t] * grad_scale[t])
-dW_f     = Z_mmaᵀ @ X_i8 * (2 / (8 * sqrt(MODEL_DIM)))
+dW_f = ffn_d_f_pregateᵀ @ X_i8 / (8 * sqrt(MODEL_DIM))
 
-ffn_d_f_pregate  [tokens, 2 * F_WIDTH]     FP8 E4M3
+ffn_d_f_pregate  [tokens, 2 * F_WIDTH]     BF16
 X_i8             [tokens, MODEL_DIM]       INT8 ×8
 dW_f             [2 * F_WIDTH, MODEL_DIM]  FP32
 ```
 
-Both weight gradients use the same tiled transpose and FP32 accumulation.
-For `dW_f`, the second loader expands signed INT8 bytes to BF16. The
-writer folds the inverse storage factor into the input scale after
-accumulation. Each pair of
-output rows corresponds to the gate and linear weights of one feature.
-
+The second loader expands signed INT8 bytes to BF16. Each pair of output
+rows corresponds to the gate and linear weights of one feature.
 `verify_ffn_dw_f.py` compares the entire matrix with PyTorch autograd
-using the same decoded X and saved FP8 preactivation gradients.
+using the same decoded X and stored BF16 preactivation gradients.
 
 ### FFN input gradient
 
-`ffn_d_x` and `ffn_d_f` share a [packed BF16 decoder](../cuda/gemm_b16.cuh).
-It takes two adjacent E4M3 gradient codes, aligns their sign and magnitude
-bits, then restores the exponent bias in both lanes with a single
-`fma.rn.bf16x2` using 2¹²⁰. The weight-gradient kernels use the same
-decoder on pairs from two tokens after transposing the tile.
-
-The transposed INT8 weight load gives each lane columns in order 0, 2, 1, 3.
-`E4m3EvenOddStore` repacks these in order 0, 1, 2, 3 for the FP8 store.
+`ffn_d_x` and `ffn_d_f` load native BF16 gradients. The transposed INT8
+weight load gives each lane columns in order 0, 2, 1, 3. Both writers
+restore contiguous column order before storing BF16.
 
 ```text
-dX_fp8 = E4M3((ffn_d_f_pregate @ W_f_i8) * (2 / (8 * sqrt(MODEL_DIM))))
-dX[t]  = dX_fp8[t] * grad_scale[t]
+dX = BF16(ffn_d_f_pregate @ W_f_i8 / (8 * sqrt(MODEL_DIM)))
 ```
 
-The reduction runs over features, so the token multiplier can stay in
-the original scale buffer. The output reuses the `dY` buffer. Its RMS
-can differ from 8 and it has no fixed bound of 448 before rounding.
-The next AttnRes step decodes `dX`, chooses a fresh scale for G and writes BF16 attention dY.
-[`verify_ffn_dx.py`](../verify_ffn_dx.py) checks the stored codes and
-decoded gradient against PyTorch autograd.
+The output reuses the `dY` buffer. The next AttnRes step reads `dX`
+directly, stores projected G in the history at RMS 8 and replaces
+`dX` with BF16 attention dY. [The dX check](../verify_ffn_dx.py)
+compares the result with FP32 autograd using the stored dZ.
 
 ### FFN Lion updates
 
@@ -179,8 +157,8 @@ for both weight gradients. Each thread reduces over all tokens for its
 weights, then updates the INT8 codes, signed INT16 remainders and BF16
 momenta in place. The update uses the [vocabulary Lion equations](backward.md#fused-lion-update).
 Each input gradient must read the pre-update weights, so the graph runs
-`dF → update W_y → dX → update W_f`. The two updates share the original
-token scales and leave the scale buffer intact until AttnRes consumes dX.
+`dF → update W_y → dX → update W_f`. Both updates consume full-magnitude
+BF16 gradients.
 
 ## Stack with Full Attention Residuals
 
@@ -219,9 +197,9 @@ workspace and needs no additional history slot.
 ```text
 History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
-    └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (E4M3 + FP32 scale)
-         ├─ optional AttnRes backward → final FFN dY (E4M3 + FP32 scale), dQ[63] (FP32)
-         │    └─ FFN replay and backward → update W_y and W_f, dX (E4M3 + same scale)
+    └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (BF16)
+         ├─ optional AttnRes backward → final FFN dY (BF16), dQ[63] (FP32)
+         │    └─ FFN replay and backward → update W_y and W_f, dX (BF16)
          │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
          │              └─ Attention projection backward → dA (BF16)
          │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
@@ -327,7 +305,7 @@ backward](backward.md#attention-backward-precision). It regenerates A
 with the forward rounding path and leaves the original folded offsets
 unchanged. Positional heads read V from the appropriate lag or sink.
 Replay replaces BF16 dA with BF16 G in place. At the default dimensions
-they share the GeGLU factor workspace and
+they share a 64 MiB buffer and
 FP32 dz reuses the AttnRes query reduction workspace. The [attention
 query kernel](backward.md#attention-query-and-temperature-gradients) reads
 G directly. It writes 60 MiB of BF16 query
@@ -342,17 +320,17 @@ needs its input, original weights and incoming gradient. It can skip
 reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
 replaces each retired history slot with G in E4M3 at RMS 8. Its cached
-key multiplier becomes the FP32 decode scale. FFN dY reuses the dX
-workspace with a new per-token scale. Attention dY uses a 64 MiB
-BF16 buffer that also holds the earlier 32 MiB FFN activation at the
-default dimensions. Earlier layers can
-still read G and replay the live history prefix.
+key multiplier becomes the FP32 decode scale. A shared 64 MiB BF16
+buffer holds vocabulary dX, FFN dY, FFN dX and attention dY in sequence.
+The 128 MiB dZ workspace later holds the 124 MiB packed dKV. During training,
+the 32 MiB E4M3 FFN activation uses the first half of the attention dA
+buffer. With backward disabled it uses the first half of vocabulary dX
+when the head is present.
 
-The stack currently replays the final FFN and the last attention scan. With the standard test
-inputs, `cargo test --bin x17ai history_only_forward -- --ignored` compares
-KV, A and F byte for byte with and without the optional writes. It also
-checks that overwriting the factors produces exactly the same preactivation
-gradient as using a separate output buffer.
+The stack currently replays the final FFN and the last attention scan.
+With the standard test inputs, `cargo test --bin x17ai history_only_forward -- --ignored`
+compares KV, A and F byte for byte with and without the optional writes.
+It also compares in-place dZ against a separate BF16 output byte for byte.
 
 ### Optional two-phase scheduling
 

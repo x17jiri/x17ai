@@ -115,7 +115,7 @@ impl FfnBackward {
 			df_kernel: create_ffn_df_kernel(device.clone(), dim, F_WIDTH, diag)?,
 			dw_f_kernel: create_ffn_dw_f_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
 			dx_kernel: create_ffn_dx_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
-			factors_or_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?,
+			factors_or_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::Bf16, device.clone())?,
 		})
 	}
 }
@@ -393,7 +393,7 @@ impl FfnLayer {
 		Ok(graph.add_kernel(&kernels.y, y_args, &[f])?)
 	}
 
-	/// Replace dY with dX at its existing scale and update both weights in place.
+	/// Replace BF16 dY with BF16 dX and update both weights in place.
 	pub fn add_backward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
@@ -402,19 +402,18 @@ impl FfnLayer {
 		bwd: &'a FfnBackward,
 		x: &'a Tensor,
 		dy: &'a Tensor,
-		grad_scale: &'a Tensor,
 		deps: &[Node],
 	) -> Result<Node> {
 		let opt = self.optimizer.as_ref().ok_or_else(|| invalid_data("FFN backward requires Lion state".into()))?;
 		let dz = &bwd.factors_or_dz;
 		let replay = self.add_geglu(graph, kernels, x, scratch, Some(dz), deps)?;
-		// Read W_y before updating it. Each dF tile preloads its factors before overwriting them.
+		// Read W_y before updating it. Each lane replaces its own BF16 factors with dZ.
 		let df = graph.add_kernel(&bwd.df_kernel, gemm::GemmArgs {
 			a: dy, b: &self.y, c: dz,
 			extra: gemm::GeGluExtraArgs { backvec: Some(dz) },
 		}, &[replay])?;
 		let dw_y = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
-			a: dy, b: &scratch.f, c: &self.y, extra: opt.y.args(Some(grad_scale)),
+			a: dy, b: &scratch.f, c: &self.y, extra: opt.y.args(None),
 		}, &[df])?;
 		// dX overwrites dY after its last reader and consumes the old W_f.
 		let dx = graph.add_kernel(&bwd.dx_kernel, gemm::GemmArgs {
@@ -422,7 +421,7 @@ impl FfnLayer {
 			extra: gemm::NoExtraArgs::new(),
 		}, &[dw_y])?;
 		Ok(graph.add_kernel(&bwd.dw_f_kernel, gemm::GemmArgs {
-			a: dz, b: x, c: &self.f, extra: opt.f.args(Some(grad_scale)),
+			a: dz, b: x, c: &self.f, extra: opt.f.args(None),
 		}, &[dx])?)
 	}
 }

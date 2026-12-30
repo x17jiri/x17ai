@@ -26,8 +26,8 @@ pub struct VocabKernel {
 pub use super::lion::Lion;
 
 pub enum VocabOp<'a> {
-	/// Writes FP32 loss in nats, base-2 L, E4M3 dX at RMS 8 and its FP32 decode scale.
-	ForwardDx { loss: &'a Tensor, dx: &'a Tensor, dx_scale: &'a Tensor },
+	/// Writes FP32 loss in nats, base-2 L, and full-magnitude BF16 dX.
+	ForwardDx { loss: &'a Tensor, dx: &'a Tensor },
 	/// Reads L from ForwardDx before overwriting all three weight buffers.
 	BackwardLion { remainder: &'a Tensor, momentum: &'a Tensor, params: Lion },
 }
@@ -95,29 +95,28 @@ impl<'a> GraphKernel<'a> for VocabKernel {
 		];
 		let block = [THREADS, 1, 1];
 		match op {
-			VocabOp::ForwardDx { loss, dx, dx_scale } => {
+			VocabOp::ForwardDx { loss, dx } => {
 				tensor_check::vector_shape(OP, "loss", loss, tokens, device, DType::F32)?;
-				tensor_check::vector_shape(OP, "dx_scale", dx_scale, tokens, device, DType::F32)?;
 				tensor_check::matrix_shape(
 					OP,
 					"dx",
 					dx,
 					[Some(tokens), Some(DIM)],
 					device,
-					DType::E4m3,
+					DType::Bf16,
 				)?;
 				if !tokens.is_multiple_of(8) || tensor_check::overlaps(loss, lse)
-					|| tensor_check::overlaps(dx_scale, loss) || tensor_check::overlaps(dx_scale, lse)
+					|| tensor_check::overlaps(dx, loss) || tensor_check::overlaps(dx, lse)
 				{
 					return Err(ErrPack::new(
 						TensorOpError::Other,
-						"forward_dx requires 8-token tiles and distinct loss, L and dX scale",
+						"forward_dx requires 8-token tiles and distinct loss, L and dX",
 					));
 				}
-				let [mut loss, mut dx, mut scale] = [loss, dx, dx_scale].map(Tensor::device_ptr);
+				let [mut loss, mut dx] = [loss, dx].map(Tensor::device_ptr);
 				let [x, w, ids, l] = common;
-				let mut raw = [x, w, ids, l, (&raw mut loss).cast(), (&raw mut dx).cast(), (&raw mut scale).cast()];
-				// SAFETY: Seven device pointers in forward_dx order, one block per eight tokens.
+				let mut raw = [x, w, ids, l, (&raw mut loss).cast(), (&raw mut dx).cast()];
+				// SAFETY: Six device pointers in forward_dx order, one block per eight tokens.
 				unsafe {
 					target.launch(
 						device,

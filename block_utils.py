@@ -31,7 +31,6 @@ F_WIDTH = int(config_value("F_WIDTH"))
 WINDOW_SIZE = int(config_value("WINDOW_SIZE"))
 L2_NORM_EPS = float(config_value("L2_NORM_EPS"))
 FIXED_I8_SCALE = 8.0
-FFN_DZ_SCALE = 0.5  # Extra storage factor for the GeGLU preactivation gradient.
 K_I8_SCALE = float(config_value("K_I8_SCALE"))
 ATTN_OUT_I8_SCALE = float(config_value("ATTN_OUT_I8_SCALE"))
 

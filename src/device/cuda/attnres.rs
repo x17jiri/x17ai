@@ -33,12 +33,8 @@ pub struct AttnResBackwardArgs<'a> {
 	/// FP32 [count - 1, tokens], one folded offset per query and token.
 	pub saved_m: &'a Tensor,
 	pub depth: usize,
-	/// E4M3 dX [tokens, D]. With no BF16 output, replaced by dY at RMS 8.
+	/// BF16 [tokens, D]. Replace full-magnitude dX with the gathered dY in place.
 	pub grad: &'a Tensor,
-	/// FP32 [tokens]. Decode multiplier for dX, reused for E4M3 dY.
-	pub grad_scale: &'a Tensor,
-	/// Write full-magnitude dY here for attention, leaving dX and its scale intact.
-	pub dy_bf16: Option<&'a Tensor>,
 	/// FP32 [min(tokens, QUERY_BLOCKS), D], shared across depths.
 	pub partials: &'a Tensor,
 	/// FP32 [count - 1, D]. Depth one skips dQ, later depths write row depth - 2.
@@ -54,7 +50,6 @@ pub struct AttnResKernel {
 	kernel: CudaKernel,
 	replay_kernel: CudaKernel,
 	backward_kernel: CudaKernel,
-	backward_bf16: CudaKernel,
 	reduce_kernel: CudaKernel,
 	model_dim: usize,
 }
@@ -113,9 +108,8 @@ impl AttnResKernel {
 		let kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "kernel", 0, diag)?;
 		let replay_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "replay", 0, diag)?;
 		let backward_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "backward", 0, diag)?;
-		let backward_bf16 = kernel_build::load_cubin_kernel(&device.stream, &cubin, "backward_bf16", 0, diag)?;
 		let reduce_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "reduce_query", 0, diag)?;
-		Ok(Self { device, kernel, replay_kernel, backward_kernel, backward_bf16, reduce_kernel, model_dim })
+		Ok(Self { device, kernel, replay_kernel, backward_kernel, reduce_kernel, model_dim })
 	}
 
 	/// Run from depth = count down to 1. Wait for all other readers of the
@@ -124,7 +118,7 @@ impl AttnResKernel {
 	pub fn add_backward<'a>(
 		&'a self, graph: &mut CudaGraph<'a>, args: AttnResBackwardArgs<'a>, deps: &[Node],
 	) -> Result<Node, ErrPack<TensorOpError>> {
-		let AttnResBackwardArgs { query, history, rrms, saved_m, depth, grad, grad_scale, dy_bf16, partials, dq } = args;
+		let AttnResBackwardArgs { query, history, rrms, saved_m, depth, grad, partials, dq } = args;
 		const OP: &str = "Full AttnRes backward";
 		let [count, tokens] = tensor_check::matrix_shape(
 			OP, "rrms", rrms, [None, None], &self.device, DType::F32,
@@ -142,31 +136,21 @@ impl AttnResKernel {
 		for (name, tensor, rows, cols, dtype) in [
 			("query", query, count - 1, dim, DType::F32),
 			("saved_m", saved_m, count - 1, tokens, DType::F32),
-			("grad", grad, tokens, dim, DType::E4m3),
+			("grad", grad, tokens, dim, DType::Bf16),
 			("partials", partials, blocks, dim, DType::F32),
 			("dq", dq, count - 1, dim, DType::F32),
 		] {
 			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
 		}
-		tensor_check::vector_shape(OP, "grad_scale", grad_scale, tokens, &self.device, DType::F32)?;
-		if tensor_check::overlaps(history, grad) {
-			return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires grad separate from history")));
-		}
-		let buffers = [query, rrms, saved_m, grad_scale, partials, dq];
-		if let Some(dy) = dy_bf16 {
-			tensor_check::matrix_shape(OP, "dy", dy, [Some(tokens), Some(dim)], &self.device, DType::Bf16)?;
-			if buffers.iter().chain(&[history, grad]).any(|t| tensor_check::overlaps(dy, t)) {
-				return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires a separate BF16 dY")));
-			}
-		}
+		let buffers = [query, history, rrms, saved_m, grad, partials, dq];
 		for (i, buf) in buffers.iter().enumerate() {
-			if buffers[..i].iter().any(|b| tensor_check::overlaps(b, buf)) {
-				return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires distinct FP32 buffers")));
+			if buffers[..i].iter().any(|t| tensor_check::overlaps(t, buf)) {
+				return Err(ErrPack::new(TensorOpError::Other, format!("{OP} requires distinct history, query and scratch buffers")));
 			}
 		}
 
-		let [mut q, mut y, mut r, mut m, mut g, mut s, mut p] =
-			[query, history, rrms, saved_m, grad, grad_scale, partials].map(Tensor::device_ptr);
+		let [mut q, mut y, mut r, mut m, mut g, mut p] =
+			[query, history, rrms, saved_m, grad, partials].map(Tensor::device_ptr);
 		let dim32 = |v| u32::try_from(v).map_err(|_| {
 			ErrPack::new(TensorOpError::Other, format!("{OP} dimension {v} exceeds u32"))
 		});
@@ -174,20 +158,17 @@ impl AttnResKernel {
 		let mut h = dim32(count)?;
 		let mut i = dim32(depth - 1)?;
 		let mut rows = dim32(blocks)?;
-		let mut dy = dy_bf16.map_or(std::ptr::null_mut(), |t| t.device_ptr().ptr);
-		let kernel = if dy_bf16.is_some() { &self.backward_bf16 } else { &self.backward_kernel };
 		let mut raw_args = [
 			(&raw mut q).cast(), (&raw mut y).cast(), (&raw mut r).cast(),
 			(&raw mut m).cast(), (&raw mut n).cast(), (&raw mut h).cast(),
-			(&raw mut i).cast(), (&raw mut g).cast(), (&raw mut s).cast(), (&raw mut p).cast(),
-			(&raw mut dy).cast(),
+			(&raw mut i).cast(), (&raw mut g).cast(), (&raw mut p).cast(),
 		];
 		// SAFETY: Types and dimensions match templates/attnres/kernel.cu.
 		// Only receivers with a query produce partials and select a dQ row.
 		unsafe {
 			let ready = (&mut *graph, deps).launch(
-				&self.device, kernel, [blocks, 1, 1], [THREADS, 1, 1], 0,
-				&mut raw_args[..10 + usize::from(dy_bf16.is_some())],
+				&self.device, &self.backward_kernel, [blocks, 1, 1], [THREADS, 1, 1], 0,
+				&mut raw_args,
 			)?;
 			if depth == 1 {
 				return Ok(ready);
@@ -312,8 +293,6 @@ mod tests {
 			let load = |name| Tensor::from_safetensors_file(path.join(name), device.clone());
 			let history = load("y.safetensors")?;
 			let query = load("q.safetensors")?;
-			let grad = load("dx.safetensors")?;
-			let grad_scale = load("dx_scales.safetensors")?;
 			let tokens = history.size(1);
 			let alloc = |shape: &[usize]| Tensor::new_empty(shape, DType::F32, device.clone());
 			let rrms = alloc(&[count, tokens])?;
@@ -321,13 +300,9 @@ mod tests {
 			let dq = alloc(&[count - 1, D])?;
 			let partials = alloc(&[tokens.min(QUERY_BLOCKS), D])?;
 			let output = Tensor::new_empty(&[tokens, D], DType::Int8, device.clone())?;
-			let grads = (0..count).map(|i| grad.select(i)).collect::<Result<Vec<_>, _>>()?;
-			let scales = (0..count).map(|i| grad_scale.select(i)).collect::<Result<Vec<_>, _>>()?;
-			// Odd sources are attention outputs. Leave the incoming dX intact for those rows.
-			let dy_bf16 = Tensor::new_empty(&[count/2, tokens, D], DType::Bf16, device.clone())?;
-			let attn_rows = (0..count/2).map(|i| dy_bf16.select(i)).collect::<Result<Vec<_>, _>>()?;
+			let dy = load("dx_bf16.safetensors")?;
+			let rows = (0..count).map(|i| dy.select(i)).collect::<Result<Vec<_>, _>>()?;
 			let last_y = history.select(count - 1)?;
-			let last_r = rrms.select(count - 1)?;
 			let mut graph = CudaGraph::new(&device)?;
 			let mut deps = vec![];
 			for depth in 1..=count {
@@ -337,21 +312,20 @@ mod tests {
 				};
 				deps = vec![graph.add_kernel(&kernel, (args, 2.0_f32.powi(-70)), &deps)?];
 			}
-			for (i, row) in grads.iter().enumerate().rev() {
+			for (i, row) in rows.iter().enumerate().rev() {
 				let args = AttnResBackwardArgs {
 					query: &query, history: &history, rrms: &rrms, saved_m: &saved_m,
-					depth: i + 1, grad: row, grad_scale: &scales[i],
-					dy_bf16: (i % 2 == 1).then(|| &attn_rows[i/2]), partials: &partials, dq: &dq,
+					depth: i + 1, grad: row, partials: &partials, dq: &dq,
 				};
 				if i == count - 1 {
 					assert!(kernel.add_backward(&mut graph, AttnResBackwardArgs { grad: &last_y, ..args }, &deps).is_err());
-					assert!(kernel.add_backward(&mut graph, AttnResBackwardArgs { grad_scale: &last_r, ..args }, &deps).is_err());
+					assert!(kernel.add_backward(&mut graph, AttnResBackwardArgs { partials: &dq, ..args }, &deps).is_err());
 				}
 				deps = vec![kernel.add_backward(&mut graph, args, &deps)?];
 			}
 			graph.instantiate()?.launch()?;
 			for (name, tensor) in [
-				("dy", grad), ("dy_scales", grad_scale), ("dy_bf16", dy_bf16),
+				("dy_bf16", dy),
 				("dq", dq), ("history", history), ("scales", rrms),
 			] {
 				let cpu = tensor.to_cpu()?;

@@ -38,9 +38,6 @@ const HEAD_DIM: usize = 32;
 const N_HEADS: usize = 64;
 const ATTN_WIDTH: usize = N_HEADS * HEAD_DIM;
 const F_WIDTH: usize = 2048;
-// Give the GeGLU preactivation gradient one extra bit of E4M3 headroom.
-// Consumers undo this in their constant projection scale, leaving grad_scale shared.
-const FFN_DZ_SCALE: f64 = 0.5;
 const FIXED_I8_SCALE: f64 = 8.0;
 const K_I8_SCALE: f64 = 16.0;
 const ATTN_OUT_I8_SCALE: f64 = 16.0;
@@ -109,12 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_f_proj_outputs = validate_ffn_f_inputs(&x, &ffn_f_weights, model_dim)?;
 	validate_y_weights("ffn", &ffn_y_weights, model_dim, F_WIDTH)?;
 	validate_y_weights("attn", &attn_y_weights, model_dim, ATTN_WIDTH)?;
-	// The same synthetic gradient is stored in each branch’s native format.
-	let attn_dy = Tensor::from_safetensors_file(tensor_path("attn_d_y_bf16.safetensors"), device.clone())?;
-	let dy = Tensor::from_safetensors_file(tensor_path("ffn_d_y_f8.safetensors"), device.clone())?;
-	let dy_scale = Tensor::from_safetensors_file(
-		tensor_path("ffn_d_y_scale_f32.safetensors"), device.clone(),
-	)?;
+	// Both standalone branches receive full-magnitude BF16 gradients.
+	let dy = Tensor::from_safetensors_file(tensor_path("d_y_bf16.safetensors"), device.clone())?;
 	let kv_weights = kv_weights.reshape(&[kv_proj_outputs, model_dim])?;
 
 	let q = Tensor::new_empty(&[n_inputs, q_proj_outputs], DType::Int8, device.clone())?;
@@ -125,8 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_m = Tensor::new_empty(&[learned_heads, n_inputs], DType::F32, device.clone())?;
 	let attn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
 	let ffn_f = Tensor::new_empty(&[n_inputs, F_WIDTH], DType::E4m3, device.clone())?;
-	let ffn_f_backvec = Tensor::new_empty(&[n_inputs, ffn_f_proj_outputs], DType::E4m3, device.clone())?;
-	let ffn_d_f_pregate = Tensor::new_empty(ffn_f_backvec.shape(), DType::E4m3, device.clone())?;
+	let ffn_f_backvec = Tensor::new_empty(&[n_inputs, ffn_f_proj_outputs], DType::Bf16, device.clone())?;
+	let ffn_d_f_pregate = Tensor::new_empty(ffn_f_backvec.shape(), DType::Bf16, device.clone())?;
 	let ffn_y = Tensor::new_empty(&[n_inputs, model_dim], DType::E4m3, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
@@ -252,10 +245,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_da_timer = CudaTimer::new(&device)?;
 	attn_da_timer.start()?;
 	attn_da_kernel.launch(gemm::GemmArgs {
-		a: &attn_dy, b: &attn_y_weights, c: &attn_da, extra: gemm::NoExtraArgs::new(),
+		a: &dy, b: &attn_y_weights, c: &attn_da, extra: gemm::NoExtraArgs::new(),
 	})?;
 	attn_da_timer.stop()?;
-	let attn_da_ops = attn_da_kernel.n_ops(&attn_dy, &attn_y_weights);
+	let attn_da_ops = attn_da_kernel.n_ops(&dy, &attn_y_weights);
 
 	// Keep the initial A for the byte-for-byte replay check.
 	let replay_a = Tensor::new_empty(attn_out.shape(), DType::Int8, device.clone())?;
@@ -290,11 +283,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_dw_y_timer = CudaTimer::new(&device)?;
 	attn_dw_y_timer.start()?;
 	attn_dw_y_kernel.launch(gemm::GemmArgs {
-		a: &attn_dy, b: &replay_a, c: &attn_dw_y,
+		a: &dy, b: &replay_a, c: &attn_dw_y,
 		extra: gemm::WeightGradExtraArgs { grad_scale: None },
 	})?;
 	attn_dw_y_timer.stop()?;
-	let attn_dw_y_ops = attn_dw_y_kernel.n_ops(&attn_dy, &attn_out);
+	let attn_dw_y_ops = attn_dw_y_kernel.n_ops(&dy, &attn_out);
 
 	let ffn_dw_y_timer = CudaTimer::new(&device)?;
 	ffn_dw_y_timer.start()?;
@@ -302,11 +295,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &dy,
 		b: &ffn_f,
 		c: &ffn_dw_y,
-		extra: gemm::WeightGradExtraArgs { grad_scale: Some(&dy_scale) },
+		extra: gemm::WeightGradExtraArgs { grad_scale: None },
 	})?;
 	ffn_dw_y_timer.stop()?;
 	let ffn_dw_y_ops = ffn_dw_y_kernel.n_ops(&dy, &ffn_f);
-	// dZ shares the dY token scales. Its extra fixed factor is folded into the writers.
+	// Fuse the GeGLU derivatives and store interleaved BF16 dZ pairs.
 	let ffn_df_timer = CudaTimer::new(&device)?;
 	ffn_df_timer.start()?;
 	ffn_df_kernel.launch(gemm::GemmArgs {
@@ -324,12 +317,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		a: &ffn_d_f_pregate,
 		b: &x,
 		c: &ffn_dw_f,
-		extra: gemm::WeightGradExtraArgs { grad_scale: Some(&dy_scale) },
+		extra: gemm::WeightGradExtraArgs { grad_scale: None },
 	})?;
 	ffn_dw_f_timer.stop()?;
 	let ffn_dw_f_ops = ffn_dw_f_kernel.n_ops(&ffn_d_f_pregate, &x);
 
-	// All dY consumers are done. Reuse its buffer and keep its per-token scale.
+	// All dY consumers are done. Reuse its BF16 buffer.
 	let ffn_dx = dy;
 	let ffn_dx_timer = CudaTimer::new(&device)?;
 	ffn_dx_timer.start()?;
@@ -343,7 +336,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_dx_ops = ffn_dx_kernel.n_ops(&ffn_d_f_pregate, &ffn_f_weights);
 
 	let ffn_dx = ffn_dx.to_cpu()?;
-	let ffn_dx_scale = dy_scale.to_cpu()?;
 	let ffn_dw_y = ffn_dw_y.to_cpu()?;
 	let ffn_dw_f = ffn_dw_f.to_cpu()?;
 	let ffn_f_backvec = ffn_f_backvec.to_cpu()?;
@@ -391,12 +383,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_dw_y.save_safetensors_file(output_path("attn_d_y_weights_f32.safetensors"))?;
 	ffn_f.save_safetensors_file(output_path("ffn_f_f8.safetensors"))?;
 	ffn_y.save_safetensors_file(output_path("ffn_y_f8.safetensors"))?;
-	ffn_f_backvec.save_safetensors_file(output_path("ffn_f_backvec_f8.safetensors"))?;
-	ffn_d_f_pregate.save_safetensors_file(output_path("ffn_d_f_pregate_f8.safetensors"))?;
+	ffn_f_backvec.save_safetensors_file(output_path("ffn_f_backvec_bf16.safetensors"))?;
+	ffn_d_f_pregate.save_safetensors_file(output_path("ffn_d_f_pregate_bf16.safetensors"))?;
 	ffn_dw_y.save_safetensors_file(output_path("ffn_d_y_weights_f32.safetensors"))?;
 	ffn_dw_f.save_safetensors_file(output_path("ffn_d_f_weights_f32.safetensors"))?;
-	ffn_dx.save_safetensors_file(output_path("ffn_d_x_f8.safetensors"))?;
-	ffn_dx_scale.save_safetensors_file(output_path("ffn_d_x_scale_f32.safetensors"))?;
+	ffn_dx.save_safetensors_file(output_path("ffn_d_x_bf16.safetensors"))?;
 
 	println!("loaded:");
 	println!("\tx: {:?} {:?}, {} bytes", x.shape(), x.dtype(), x.bytes());
@@ -542,10 +533,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("attn_d_gate_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_y_weights_f32.safetensors").display());
 	println!("\t{}", output_path("ffn_d_f_weights_f32.safetensors").display());
-	println!("\t{}", output_path("ffn_d_x_f8.safetensors").display());
-	println!("\t{}", output_path("ffn_d_x_scale_f32.safetensors").display());
-	println!("\t{}", output_path("ffn_f_backvec_f8.safetensors").display());
-	println!("\t{}", output_path("ffn_d_f_pregate_f8.safetensors").display());
+	println!("\t{}", output_path("ffn_d_x_bf16.safetensors").display());
+	println!("\t{}", output_path("ffn_f_backvec_bf16.safetensors").display());
+	println!("\t{}", output_path("ffn_d_f_pregate_bf16.safetensors").display());
 	println!("\t{}", output_path("ffn_d_y_weights_f32.safetensors").display());
 	println!("\t{}", output_path("q_i8.safetensors").display());
 	println!("\t{}", output_path("attn_gate_bf16.safetensors").display());
@@ -795,7 +785,7 @@ fn create_ffn_dw_y_kernel<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>>(
 	f_width: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<E>, Box<dyn std::error::Error>> {
-	// Differentiate with respect to the decoded weights. Both dY and F are E4M3.
+	// Differentiate with respect to the decoded weights. dY is BF16 and F is E4M3.
 	let scale = gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: ffn_y_scale(f_width),
@@ -803,7 +793,7 @@ fn create_ffn_dw_y_kernel<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>>(
 		},
 		out_scale: gemm::Scale { value: 1.0, description: "1.0".into() },
 	};
-	create_weight_grad_kernel(device, "ffn_d_y_weights", proj_outputs, f_width, (DType::E4m3, DType::E4m3), scale, diagnostics)
+	create_weight_grad_kernel(device, "ffn_d_y_weights", proj_outputs, f_width, (DType::Bf16, DType::E4m3), scale, diagnostics)
 }
 
 // The input gradient is dOutput @ W.
@@ -852,13 +842,13 @@ fn create_ffn_df_kernel(
 	f_width: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::GeGluEpilogue>, Box<dyn std::error::Error>> {
-	let config = input_grad_config(proj_outputs, f_width, DType::E4m3);
+	let config = input_grad_config(proj_outputs, f_width, DType::Bf16);
 	let scale = gemm::GeGluConfig {
 		inp_scale: gemm::Scale {
 			value: ffn_y_scale(f_width) / FIXED_I8_SCALE,
 			description: format!("sqrt(GELU_VAR_FIX_2 / {f_width}) / FIXED_I8_SCALE").into(),
 		},
-		out_scale: gemm::Scale { value: FFN_DZ_SCALE, description: "FFN_DZ_SCALE".into() },
+		out_scale: gemm::Scale { value: 1.0, description: "1.0".into() },
 	};
 	gemm::GemmKernel::new(device, "ffn_d_f", &config, &scale, diagnostics)
 		.map_err(|_| other_error("failed to generate ffn_d_f".to_owned()).into())
@@ -871,7 +861,7 @@ fn create_ffn_dw_f_kernel<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>>(
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<E>, Box<dyn std::error::Error>> {
 	create_weight_grad_kernel(
-		device, "ffn_d_f_weights", proj_outputs, model_dim, (DType::E4m3, DType::Int8),
+		device, "ffn_d_f_weights", proj_outputs, model_dim, (DType::Bf16, DType::Int8),
 		ffn_input_grad_scale(model_dim), diagnostics,
 	)
 }
@@ -882,20 +872,20 @@ fn create_ffn_dx_kernel(
 	model_dim: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
-	let config = input_grad_config(proj_outputs, model_dim, DType::E4m3);
+	let config = input_grad_config(proj_outputs, model_dim, DType::Bf16);
 	let scale = ffn_input_grad_scale(model_dim);
 	gemm::GemmKernel::new(device, "ffn_d_x", &config, &scale, diagnostics)
 		.map_err(|_| other_error("failed to generate ffn_d_x".to_owned()).into())
 }
 
-// Both projections decode one INT8 operand (X or W_f) and undo the dZ storage scale.
+// Both projections decode one INT8 operand (X or W_f).
 fn ffn_input_grad_scale(model_dim: usize) -> gemm::ScaleConfig {
 	gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: f64::inv_sqrt(model_dim as f64) / FIXED_I8_SCALE,
 			description: format!("inv_sqrt({model_dim}) / FIXED_I8_SCALE").into(),
 		},
-		out_scale: gemm::Scale { value: 1.0 / FFN_DZ_SCALE, description: "1 / FFN_DZ_SCALE".into() },
+		out_scale: gemm::Scale { value: 1.0, description: "1.0".into() },
 	}
 }
 
@@ -1183,7 +1173,7 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 		let f = alloc([n, F_WIDTH], DType::E4m3)?;
 		let rrms = save.then(|| alloc([n, N_HEADS], DType::F32)).transpose()?;
 		let saved_m = save.then(|| alloc([heads, n], DType::F32)).transpose()?;
-		let factors = save.then(|| alloc([n, 2 * F_WIDTH], DType::E4m3)).transpose()?;
+		let factors = save.then(|| alloc([n, 2 * F_WIDTH], DType::Bf16)).transpose()?;
 		let kv_args = gemm::GemmArgs {
 			a: &x, b: &wk, c: &kv, extra: gemm::RMSNormExtraArgs { rrms: rrms.as_ref() },
 		};
@@ -1206,19 +1196,19 @@ fn history_only_forward() -> Result<(), Box<dyn std::error::Error>> {
 			ffn.launch(ffn_args)?;
 		}
 		if let Some(cache) = factors {
-			let dy = load("ffn_d_y_f8.safetensors")?;
+			let dy = load("d_y_bf16.safetensors")?;
 			let wy = load("ffn_y_weights_i8.safetensors")?;
-			let dz = alloc([n, 2 * F_WIDTH], DType::E4m3)?;
+			let dz = alloc([n, 2 * F_WIDTH], DType::Bf16)?;
 			for out in [&dz, &cache] {
 				df.launch(gemm::GemmArgs {
 					a: &dy, b: &wy, c: out,
 					extra: gemm::GeGluExtraArgs { backvec: Some(&cache) },
 				})?;
 			}
-			let expected = dz.to_cpu()?;
-			let actual = cache.to_cpu()?;
+			let separate = dz.to_cpu()?;
+			let in_place = cache.to_cpu()?;
 			device.synchronize()?;
-			assert!(bytes(&expected) == bytes(&actual), "in-place GeGLU backward changed dZ");
+			assert!(bytes(&separate) == bytes(&in_place), "in-place GeGLU dZ differs from separate output");
 		}
 		let outputs = [kv.to_cpu()?, a.to_cpu()?, f.to_cpu()?];
 		device.synchronize()?;

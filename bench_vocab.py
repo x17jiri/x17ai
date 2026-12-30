@@ -15,7 +15,7 @@ BATCH = 512  # Bound memory used by the FP32 reference.
 SCALE = 8
 
 
-def check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw):
+def check_outputs(x, weights, targets, lse, loss, dx, dw):
 	x = x.float() / SCALE
 	weights = (weights.float() / SCALE).requires_grad_()
 	d = x.size(1)
@@ -40,13 +40,8 @@ def check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw):
 		codes = ((tiles - running).exp() * 255).round()
 		p = (codes / 255) * (running - ref_l[:, None, None]).exp()
 		mixed_dx = (p.flatten(1) @ weights - weights[targets[b]]) / math.sqrt(d)
-		ref_scale = mixed_dx.square().mean(-1).sqrt() / 8
-		torch.testing.assert_close(dx_scale[b], ref_scale, rtol=1e-4, atol=0)
-		# Match b8::f32_to_e4m3's flush-to-zero threshold.
-		encoded = mixed_dx / ref_scale[:, None].clamp_min(1e-30)
-		encoded = encoded.masked_fill(encoded.abs() < 31/2048, 0).to(dx.dtype).float()
-		mixed_dx = encoded * ref_scale[:, None]
-		actual = dx[b].float() * dx_scale[b, None]
+		mixed_dx = mixed_dx.bfloat16().float()
+		actual = dx[b].float()
 		stats[0] += (actual - ref_dx).square().sum()
 		stats[1] += ref_dx.square().sum()
 		stats[2] += (actual - mixed_dx).square().sum()
@@ -65,11 +60,11 @@ def check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw):
 	err, dx2, mixed_err, el, ece = stats.tolist()
 	dx_error, mixed_error = math.sqrt(err/dx2), math.sqrt(mixed_err/dx2)
 	rms = dx.float().square().mean(dim=1).sqrt()
-	torch.testing.assert_close(rms, torch.full_like(rms, 8), atol=0.1, rtol=0)
+	assert dx.dtype == torch.bfloat16 and torch.isfinite(rms).all()
 	print(f"max error in nats: L {el:.3g}, loss {ece:.3g}")
 	print(f"stored dX per-token RMS: {rms.min().item():.5f} to {rms.max().item():.5f}")
-	print(f"dX relative RMS error: autograd {100*dx_error:.5f}%, U8 + FP8 {100*mixed_error:.5f}%")
-	assert max(el, ece) < 3e-5 and dx_error < 0.04 and mixed_error < 0.002
+	print(f"dX relative RMS error: autograd {100*dx_error:.5f}%, U8 + BF16 {100*mixed_error:.5f}%")
+	assert max(el, ece) < 3e-5 and dx_error < 0.003 and mixed_error < 0.001
 
 	ref_dw = weights.grad
 	absent = torch.bincount(targets, minlength=len(weights)) == 0
@@ -88,10 +83,10 @@ def check(code):
 		raise RuntimeError(f"CUDA error {code}")
 
 
-def launch(lib, x, weights, ids, lse, loss, dx, dx_scale):
+def launch(lib, x, weights, ids, lse, loss, dx):
 	stream = ct.c_void_p(torch.cuda.current_stream().cuda_stream)
-	ptrs = tuple(ct.c_void_p(a.data_ptr()) for a in (x, weights, ids, lse, loss, dx, dx_scale))
-	check(lib.run_fp8(stream, ct.c_uint(len(x)), *ptrs))
+	ptrs = tuple(ct.c_void_p(a.data_ptr()) for a in (x, weights, ids, lse, loss, dx))
+	check(lib.run_bf16(stream, ct.c_uint(len(x)), *ptrs))
 
 
 def launch_dw(lib, x, weights, ids, lse, dw):
@@ -129,7 +124,7 @@ def check_lion(lib, x, weights, ids, lse, dw, remainder, momentum, params):
 	print(f"Lion: {(weights != before).sum().item()} INT8 codes changed")
 
 
-def check_token_scaling(lib, device):
+def check_token_magnitudes(lib, device):
 	# All logits are zero. Opposite weight pairs cancel exactly, leaving -W[target].
 	x = torch.zeros((8, 2048), device=device, dtype=torch.int8)
 	w = torch.zeros((32768, 2048), device=device, dtype=torch.int8)
@@ -138,14 +133,11 @@ def check_token_scaling(lib, device):
 	w[8:16] = -w[:8]
 	ids = torch.arange(8, device=device).to(torch.uint16)
 	lse = torch.empty(8, device=device)
-	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-	dx_scale = torch.empty_like(lse)
-	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx, dx_scale)
-	# Each nonzero row has one active warp, so its active channels must be -16 at RMS 8.
-	assert torch.equal(dx.float(), -16.0 * (w[:8] != 0))
+	dx = torch.empty_like(x, dtype=torch.bfloat16)
+	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx)
+	# Each nonzero row has one active warp and a different gradient magnitude.
 	expected = -w[:8].float() / (SCALE * math.sqrt(x.size(1)))
-	torch.testing.assert_close(dx.float() * dx_scale[:, None], expected, rtol=1e-6, atol=0)
-	assert dx_scale[0].item() == 0
+	assert torch.equal(dx, expected.bfloat16())
 
 
 def check_saturated_dw(lib, device):
@@ -155,12 +147,11 @@ def check_saturated_dw(lib, device):
 	w[0] = 13
 	ids = torch.zeros(16, device=device, dtype=torch.uint16)
 	lse = torch.empty(16, device=device)
-	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-	dx_scale = torch.empty_like(lse)
+	dx = torch.empty_like(x, dtype=torch.bfloat16)
 	dw = torch.empty_like(w, dtype=torch.float32)
-	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx, dx_scale)
+	launch(lib, x, w, ids, lse, torch.empty_like(lse), dx)
 	launch_dw(lib, x, w, ids, lse, dw)
-	assert dx.float().abs().max().item() == 0 and dx_scale.abs().max().item() == 0
+	assert dx.float().abs().max().item() == 0
 	assert dw.abs().max().item() == 0
 
 	# Repeated mismatches should add opposite contributions to the two rows.
@@ -211,17 +202,16 @@ def main():
 	for name, setup in (("forward + dX", lib.setup), ("dW", lib.setup_dw), ("dW + Lion", lib.setup_lion)):
 		check(setup(ct.byref(regs), ct.byref(blocks)))
 		print(f"{name}: {regs.value} registers/thread, {blocks.value} resident blocks/SM")
-	check_token_scaling(lib, device)
+	check_token_magnitudes(lib, device)
 	check_saturated_dw(lib, device)
 	check_lion_boundaries(lib, device)
 	lse = torch.empty(n, device=device)
 	loss = torch.empty_like(lse)
-	dx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-	dx_scale = torch.empty_like(lse)
+	dx = torch.empty_like(x, dtype=torch.bfloat16)
 	dw = torch.empty_like(weights, dtype=torch.float32)
 
 	def run():
-		launch(lib, x, weights, ids, lse, loss, dx, dx_scale)
+		launch(lib, x, weights, ids, lse, loss, dx)
 
 	def run_dw():
 		launch_dw(lib, x, weights, ids, lse, dw)
@@ -231,7 +221,7 @@ def main():
 	rust_loss, = load_file(ROOT / "tmp/block_rust/vocab_loss_f32.safetensors", device=device).values()
 	torch.testing.assert_close(loss, rust_loss, rtol=0, atol=3e-6)
 	print(f"Rust graph mean loss {rust_loss.mean().item():.6f} nats")
-	check_outputs(x, weights, targets, lse, loss, dx, dx_scale, dw)
+	check_outputs(x, weights, targets, lse, loss, dx, dw)
 
 	ops = 4*n*d*len(weights)
 	benchmark("forward + dX", run, ops)

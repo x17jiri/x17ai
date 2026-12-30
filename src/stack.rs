@@ -231,7 +231,6 @@ struct BackwardState {
 	partials: Tensor,
 	ffn: FfnBackward,
 	attn_projection: AttnProjectionBackward,
-	attn_dy: Tensor,
 	// Replay replaces BF16 dA with BF16 G in place.
 	attn_g: Tensor,
 	attn_dq: Tensor,
@@ -242,8 +241,6 @@ struct BackwardState {
 	// Preserve the FFN operands before the graph reuses their buffers.
 	#[cfg(test)]
 	ffn_dy: Tensor,
-	#[cfg(test)]
-	ffn_scale: Tensor,
 	#[cfg(test)]
 	ffn_x: Tensor,
 	#[cfg(test)]
@@ -324,12 +321,12 @@ impl ForwardState {
 		let backward = if input.head().is_some_and(VocabHead::training) {
 			let ffn = FfnBackward::new(device, dim, tokens, diag)?;
 			let partials = new_matrix(tokens.min(QUERY_BLOCKS), dim, DType::F32)?;
-			// Replay follows both the FFN weight updates and the AttnRes query reduction.
-			// At the default dimensions these two workspaces fit G and dz exactly.
-			let attn_g = if F_WIDTH == ATTN_WIDTH {
-				ffn.factors_or_dz.view_dtype(DType::Bf16, &[tokens, ATTN_WIDTH])?
+			// The FFN update finishes reading dZ before attention computes dKV.
+			let kv_width = heads * HEAD_DIM + ATTN_WIDTH;
+			let attn_dkv = if kv_width <= 2 * F_WIDTH {
+				ffn.factors_or_dz.prefix(&[tokens, kv_width])?
 			} else {
-				new_matrix(tokens, ATTN_WIDTH, DType::Bf16)?
+				new_matrix(tokens, kv_width, DType::Bf16)?
 			};
 			let attn_dz = if partials.elems() == tokens * N_HEADS {
 				partials.view_dtype(DType::F32, &[tokens, N_HEADS])?
@@ -340,32 +337,31 @@ impl ForwardState {
 				dq: new_matrix(count - 1, dim, DType::F32)?,
 				partials,
 				ffn,
-				attn_dy: new_matrix(tokens, dim, DType::Bf16)?,
-				attn_g,
+				attn_g: new_matrix(tokens, ATTN_WIDTH, DType::Bf16)?,
 				attn_dq: new_matrix(tokens, heads * HEAD_DIM, DType::Bf16)?,
-				attn_dkv: new_matrix(tokens, heads * HEAD_DIM + ATTN_WIDTH, DType::Bf16)?,
+				attn_dkv,
 				dt_partials: new_matrix(heads, tokens / 16, DType::F32)?,
 				attn_dt: new_matrix(N_HEADS, 1, DType::F32)?,
 				attn_dz,
 				attn_projection: AttnProjectionBackward::new(device, dim, diag)?,
 				#[cfg(test)]
-				ffn_dy: Tensor::new_empty(&[tokens, dim], DType::E4m3, PinnedCPUDevice::new(device.clone()))?,
-				#[cfg(test)]
-				ffn_scale: Tensor::new_empty(&[tokens], DType::F32, PinnedCPUDevice::new(device.clone()))?,
+				ffn_dy: Tensor::new_empty(&[tokens, dim], DType::Bf16, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
 				ffn_x: Tensor::new_empty(&[tokens, dim], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
 				ffn_f: Tensor::new_empty(&[tokens, F_WIDTH], DType::E4m3, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
-				ffn_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, PinnedCPUDevice::new(device.clone()))?,
+				ffn_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::Bf16, PinnedCPUDevice::new(device.clone()))?,
 			})
 		} else {
 			None
 		};
-		// Attention dY becomes live only after both FFN weight updates.
-		// Use its first half for the E4M3 activation until then.
-		let f = if let Some(bwd) = &backward && dim == F_WIDTH {
-			bwd.attn_dy.view_dtype(DType::E4m3, &[2, tokens, F_WIDTH])?.select(0)?
+		// During training the last reader of F is the FFN weight update, before dA.
+		// Without backward, F is dead by the time the vocabulary kernel writes dX.
+		let spare = backward.as_ref().map(|b| &b.attn_g)
+			.or_else(|| input.head().map(|head| &head.grad));
+		let f = if let Some(buf) = spare && buf.bytes() >= tokens * F_WIDTH {
+			buf.view_dtype(DType::E4m3, &[buf.bytes()])?.prefix(&[tokens, F_WIDTH])?
 		} else {
 			new_matrix(tokens, F_WIDTH, DType::E4m3)?
 		};
@@ -462,8 +458,6 @@ impl ForwardState {
 					saved_m: &self.saved_m,
 					depth: self.history_slots.len(),
 					grad: &head.grad,
-					grad_scale: &head.grad_scale,
-					dy_bf16: None,
 					partials: &bwd.partials,
 					dq: &bwd.dq,
 				};
@@ -474,10 +468,7 @@ impl ForwardState {
 				let mut deps = vec![dy];
 				deps.extend(previous_download);
 				#[cfg(test)]
-				{
-					deps.push(graph.add_download(&head.grad, &bwd.ffn_dy, &[dy])?);
-					deps.push(graph.add_download(&head.grad_scale, &bwd.ffn_scale, &[dy])?);
-				}
+				deps.push(graph.add_download(&head.grad, &bwd.ffn_dy, &[dy])?);
 				let replay = kernels.attnres.add_replay(
 					&mut graph,
 					AttnResArgs { output: x, ..mix(model.config.layers).0 },
@@ -486,7 +477,7 @@ impl ForwardState {
 				let (attn, ffn) = model.pairs.last().unwrap();
 				let ffn_done = ffn.add_backward(
 					&mut graph, &kernels.ffn, &self.ffn_scratch, &bwd.ffn,
-					x, &head.grad, &head.grad_scale, &[replay],
+					x, &head.grad, &[replay],
 				)?;
 				#[cfg(test)]
 				let ffn_done = graph.add_download(x, &bwd.ffn_x, &[ffn_done])?;
@@ -495,14 +486,12 @@ impl ForwardState {
 				#[cfg(test)]
 				let ffn_done = graph.add_download(&bwd.ffn.factors_or_dz, &bwd.ffn_dz, &[ffn_done])?;
 				let dy = kernels.attnres.add_backward(
-					&mut graph, AttnResBackwardArgs {
-						depth: model.config.layers, dy_bf16: Some(&bwd.attn_dy), ..backward
-					}, &[ffn_done],
+					&mut graph, AttnResBackwardArgs { depth: model.config.layers, ..backward }, &[ffn_done],
 				)?;
 				// The last layer's Q, KV and gate logits are still live. Earlier
 				// attention layers will need to replay their input projections.
 				let replay = attn.add_output_backward(
-					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &bwd.attn_dy,
+					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
 					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
 				)?;
 				// The output update, dQ and dKV all read replay results independently.
@@ -652,7 +641,7 @@ fn stack_forward() -> Result<()> {
 	}
 
 	// Recompute the final projection with the GeGLU factors enabled.
-	let factors = Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::E4m3, device.clone())?;
+	let factors = Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::Bf16, device.clone())?;
 	let y = Tensor::new_empty(output.shape(), DType::E4m3, device.clone())?;
 	let (_, ffn) = model.pairs.last().unwrap();
 	let mut graph = CudaGraph::new(&device)?;
@@ -871,7 +860,7 @@ fn vocab_fixture() -> Result<()> {
 	let bwd = state.backward.unwrap();
 	let dq = bwd.dq.select(last - 1)?.to_cpu()?;
 	let dq_ffn = bwd.dq.select(last - 2)?.to_cpu()?;
-	let dy = bwd.attn_dy.copy_to_cpu()?;
+	let dy = head.grad.copy_to_cpu()?;
 	let g = state.history_slots[last].select(0)?.to_cpu()?;
 	let g_scale = state.rrms.select(last)?.select(0)?.to_cpu()?;
 	let g_ffn = state.history_slots[last - 1].select(0)?.to_cpu()?;
@@ -894,10 +883,10 @@ fn vocab_fixture() -> Result<()> {
 	use x17ai::device::cuda::gemm;
 	let dim = model.config.model_dim;
 	let weight_gradient = |kernel: &gemm::GemmKernel<gemm::WeightGradEpilogue>,
-	                       a: &Tensor, b: &Tensor, weight: &Tensor, grad_scale: Option<&Tensor>| -> Result<Tensor> {
+	                       a: &Tensor, b: &Tensor, weight: &Tensor| -> Result<Tensor> {
 		let dw = Tensor::new_empty(weight.shape(), DType::F32, device.clone())?;
 		kernel.launch(gemm::GemmArgs {
-			a, b, c: &dw, extra: gemm::WeightGradExtraArgs { grad_scale },
+			a, b, c: &dw, extra: gemm::WeightGradExtraArgs { grad_scale: None },
 		})?;
 		let cpu = dw.to_cpu()?;
 		device.synchronize()?;
@@ -919,7 +908,7 @@ fn vocab_fixture() -> Result<()> {
 	old_y.copy_from_cpu(&before[0][0])?;
 	let ref_da = super::create_attn_da_kernel(device.clone(), dim, &mut diag)?;
 	ref_da.launch(gemm::GemmArgs {
-		a: &bwd.attn_dy, b: &old_y, c: &da, extra: gemm::NoExtraArgs::new(),
+		a: &head.grad, b: &old_y, c: &da, extra: gemm::NoExtraArgs::new(),
 	})?;
 	kernels.attn.attention.replay(
 		attn.attention_args(&state.attn_scratch, None),
@@ -949,14 +938,12 @@ fn vocab_fixture() -> Result<()> {
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
 	assert!(floats(&graph_dz) == floats(&direct_dz) && floats(&graph_dz).iter().any(|&v| v != 0.0));
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
-	let attn_dw = weight_gradient(&ref_attn, &bwd.attn_dy, a, &attn.y, None)?;
+	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
 
-	let scales = bwd.ffn_scale;
 	let dy = bwd.ffn_dy;
 	let f = bwd.ffn_f;
 	let x = bwd.ffn_x;
 	head.grad.copy_from_cpu(&dy)?;
-	head.grad_scale.copy_from_cpu(&scales)?;
 	state.ffn_scratch.f.copy_from_cpu(&f)?;
 	state.attn_scratch.out.copy_from_cpu(&x)?;
 	let dz = bwd.ffn_dz;
@@ -965,8 +952,8 @@ fn vocab_fixture() -> Result<()> {
 	let ref_f = super::create_ffn_dw_f_kernel(device.clone(), 2*F_WIDTH, dim, &mut diag)?;
 	let gradients = [
 		attn_dw,
-		weight_gradient(&ref_y, &head.grad, &state.ffn_scratch.f, &layer.y, Some(&head.grad_scale))?,
-		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f, Some(&head.grad_scale))?,
+		weight_gradient(&ref_y, &head.grad, &state.ffn_scratch.f, &layer.y)?,
+		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f)?,
 	];
 
 	fn words(t: &Tensor) -> &[i16] {
@@ -994,20 +981,21 @@ fn vocab_fixture() -> Result<()> {
 		}
 	}
 	let scale_y = super::ffn_y_scale(F_WIDTH);
-	let scale_f = 1.0 / (super::FFN_DZ_SCALE * FIXED_I8_SCALE * (model.config.model_dim as f64).sqrt());
+	let scale_f = 1.0 / (FIXED_I8_SCALE * (model.config.model_dim as f64).sqrt());
 	for (grad, activation, dw, factor) in [(&dy, &f, &gradients[1], scale_y), (&dz, &x, &gradients[2], scale_f)] {
 		let mut error = 0.0;
 		let mut norm = 0.0;
 		let a_codes = codes(activation);
-		let grad_codes = codes(grad);
+		let grad_words = words(grad);
 		for i in 0..16 {
 			let row = i * (grad.size(1) - 1) / 15;
 			let col = (i * 13 % 16) * (activation.size(1) - 1) / 15;
-			let expected = floats(&scales).iter().enumerate().map(|(t, &s)| {
-				let g = decode_e4m3(grad_codes[t * grad.size(1) + row]);
+			let expected = (0..grad.size(0)).map(|t| {
+				let bits = (grad_words[t * grad.size(1) + row] as u32) << 16;
+				let g = f64::from(f32::from_bits(bits));
 				let a = a_codes[t * activation.size(1) + col];
 				let v = if activation.dtype() == DType::E4m3 { decode_e4m3(a) } else { f64::from(a) };
-				g * f64::from(s) * v
+				g * v
 			}).sum::<f64>() * factor;
 			let actual = f64::from(floats(dw)[row * dw.size(1) + col]);
 			error += (expected - actual).powi(2);

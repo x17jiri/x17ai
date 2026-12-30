@@ -14,8 +14,9 @@ void kernel(
 	const f32 *grad_scale{% endif %}{% if lion %},
 	i16 *remainder, bf16 *momentum, Lion lion{% endif %}{% if writer.has_rrms_output %},
 	f32 *rrms{% endif %}{% if writer.has_residual_input %},
-	b8::FixedI8 *residual{% endif %}{% if writer.has_residual_input || writer.use_geglu %},
-	b8::E4m3 *backvec{% endif %}
+	b8::FixedI8 *residual,
+	b8::E4m3 *backvec{% else if writer.use_geglu %},
+	bf16 *backvec{% endif %}
 ) {
 	{% match b_rows -%}
 	{% when Some with (rows) %}
@@ -31,7 +32,7 @@ void kernel(
 	{% else if writer.has_residual_input %}
 	auto c_writer = Writer(c, residual, backvec, {{writer.c_stride_expr}});
 	{% else if writer.use_geglu %}
-	auto c_writer = Writer(c, backvec, {{writer.c_stride_expr}});
+	auto c_writer = Writer(c, backvec{% if writer.c_type != "bf16" %}, {{writer.c_stride_expr}}{% endif %});
 	{% else if writer.c_type == "bf16" && a_cpp_type != "bf16" %}
 	auto c_writer = Writer(c);
 	{% else %}

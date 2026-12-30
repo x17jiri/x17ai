@@ -56,9 +56,9 @@ namespace vocab {
 		sum += shuffle_xor_sync(sum, 2);
 	}
 
-	// Write FP32 base-2 log-sum-exp and loss in nats, plus E4M3 dX and its per-token scale.
+	// Write FP32 base-2 log-sum-exp and loss in nats, plus full-magnitude BF16 dX.
 	extern "C" X17_KERNEL(THREADS) void forward_dx(
-		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, b8::E4m3 *dx, f32 *dx_scale
+		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, bf16 *dx
 	) {
 		Accumulator o = {};
 		f32 m = -INFINITY, sum = 0;
@@ -76,10 +76,9 @@ namespace vocab {
 		// target bytes for the gradient and the target logit.
 		const usize col = warp * WIDTH + (lane%4)*4;
 		// Subtract in accumulator units so a saturated target cancels exactly.
-		// The common denominator only enters the per-token decode scale.
 		const f32 denom = PROB_SCALE * sum;
+		const f32 factor = math::fast::divide(INV_D / SCALE, denom);
 		i32 dot = 0;
-		f32 sq[4] = {};
 		X17_UNROLL for (usize i = 0; i < WIDTH / 16; ++i) {
 			const usize channel = col + 16*i;
 			const usize index = token*D + channel;
@@ -87,41 +86,23 @@ namespace vocab {
 			union { i32 word; i8 bytes[4]; } w;
 			w.word = *reinterpret_cast<const i32 *>(weights + target*D + channel);
 			dot = __dp4a(a, w.word, dot);
+			struct alignas(8) Four { bf16 x[4]; } grad;
 			X17_UNROLL for (usize j = 0; j < 4; ++j) {
 				const f32 g = o[i][j] - f32(w.bytes[j])*denom;
-				o[i][j] = g;
-				sq[j] = math::fma(g, g, sq[j]);
+				grad.x[j] = __float2bfloat16_rn(g * factor);
 			}
+			*reinterpret_cast<Four *>(dx + index) = grad;
 		}
 		dot += shuffle_xor_sync(dot, 1);
 		dot += shuffle_xor_sync(dot, 2);
-		f32 ss = (sq[0] + sq[1]) + (sq[2] + sq[3]);
-		ss += shuffle_xor_sync(ss, 1);
-		ss += shuffle_xor_sync(ss, 2);
 
-		// Reuse the first weight buffer for both reductions over the four warps.
+		// Reuse the first weight buffer to reduce the target logit over four warps.
 		static_assert(WARPS == 4);
 		const u32 ptr = (lane / 4) * sizeof(int4);
-		const u32 sq_ptr = ptr + M * sizeof(int4);
 		sync_threads();
-		if (lane%4 == 0) {
-			store_shared_1x32b(ptr + warp*sizeof(i32), __int_as_float(dot));
-			store_shared_1x32b(sq_ptr + warp*sizeof(f32), ss);
-		}
+		if (lane%4 == 0) store_shared_1x32b(ptr + warp*sizeof(i32), __int_as_float(dot));
 		sync_threads();
-		float4 sums;
-		load_shared_4x32b(sq_ptr, sums.x, sums.y, sums.z, sums.w);
-		const f32 total = (sums.x + sums.y) + (sums.z + sums.w);
-		const auto factors = b8::gradient_scale<D>(total);
-		X17_UNROLL for (usize i = 0; i < WIDTH / 16; ++i) {
-			union { f32 word; b8::E4m3 bytes[4]; } packed;
-			X17_UNROLL for (usize j = 0; j < 4; ++j) {
-				packed.bytes[j] = b8::f32_to_e4m3(o[i][j] * factors.encode);
-			}
-			store_gmem_1x32b(reinterpret_cast<f32 *>(dx + token*D + col + 16*i), packed.word);
-		}
 		if (warp == 0 && lane%4 == 0) {
-			dx_scale[token] = math::fast::divide(factors.decode * (INV_D / SCALE), denom);
 			int4 v = load_score<0>(ptr);
 			i32 target_dot = v.x + v.y + v.z + v.w;
 			f32 log_sum = math::fast::logb(sum);

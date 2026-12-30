@@ -369,11 +369,11 @@ namespace b8 {
 		static constexpr usize N_PER_BLOCK = _N_PER_BLOCK;
 		static constexpr usize SMEM_BYTES = 0;
 
-		E4m3Store backvec;
+		bf16 *backvec;
 
-		X17_DEVICE GeGluMatrixWriter(typename Store::Elem *gC, E4m3 *gBackvec, usize c_stride):
+		X17_DEVICE GeGluMatrixWriter(typename Store::Elem *gC, bf16 *gBackvec, usize c_stride):
 			Store(gC, c_stride),
-			backvec(gBackvec, 2 * c_stride)
+			backvec(gBackvec)
 		{}
 
 		template<const u32 CAP>
@@ -411,8 +411,8 @@ namespace b8 {
 			b32::Fragment_32x32<i32> (&acc)[M_TILES][N_TILES]
 		) {
 			// Branch once per epilogue so the history-only path can drop
-			// the unused GELU derivative and FP8 factor conversions.
-			if (backvec.gC) write_impl<true>(row, col, acc);
+			// the unused GELU derivative and BF16 factor conversions.
+			if (backvec) write_impl<true>(row, col, acc);
 			else write_impl<false>(row, col, acc);
 		}
 
@@ -430,18 +430,22 @@ namespace b8 {
 
 			X17_UNROLL for (usize mi = 0; mi < M_TILES; ++mi) {
 				Fragment_32x32<typename Store::Elem> t[N_TILES/2];
-				Fragment_32x32<E4m3> cache[N_TILES];
 				X17_UNROLL for (usize ni = 0; ni < N_TILES; ++ni) {
-					b32::Fragment_32x32<f32> factors;
 					PackedOut4 outputs[4];
 					X17_UNROLL for (usize j = 0; j < 4; ++j) {
 						X17_UNROLL for (usize i = 0; i < 4; ++i) {
 							auto &pair = acc[mi][ni].v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
-							auto &grad = factors.v16x32[i/2].h16x16[j/2].v8x16[i%2].h8x8[j%2];
+							b32::Fragment_8x8<f32> grad;
 							outputs[j].bytes[i] = geglu(pair, grad);
+							if constexpr (SAVE_FACTORS) {
+								// The accumulator already holds an interleaved gate/linear pair.
+								usize r = row + 32*mi + 8*i + (threadIdx.x % WARP_SIZE) / 4;
+								usize c = col + 32*ni + 8*j + 2*(threadIdx.x % 4);
+								*reinterpret_cast<__nv_bfloat162 *>(backvec + r * (2 * this->c_stride) + c) =
+									__floats2bfloat162_rn(grad.get0(), grad.get1());
+							}
 						}
 					}
-					if constexpr (SAVE_FACTORS) backvec.conv(factors, cache[ni]);
 
 					shuffle_4x4(outputs[0].data, outputs[1].data, outputs[2].data, outputs[3].data);
 					X17_UNROLL for (usize i = 0; i < 4; ++i) {
@@ -452,7 +456,6 @@ namespace b8 {
 						t[ni/2].v16x32[i/2].h16x16[ni%2].v8x16[i%2].data = v.data;
 					}
 				}
-				if constexpr (SAVE_FACTORS) backvec.direct_store(row + 32*mi, col, cache);
 				Store::direct_store(row + 32*mi, col / 2, t);
 			}
 		}

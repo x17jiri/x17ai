@@ -108,8 +108,8 @@ Restart the process after a device assertion. Use
 to time the lookup alone and verify every output row against the table.
 
 The [vocabulary head](src/vocab.rs) consumes the final AttnRes mixture of
-all 65 history entries. The graph keeps FP32 log-sum-exp, FP8 dX and
-its FP32 per-token scale on the GPU and downloads 64 KiB of FP32 cross-entropy values.
+all 65 history entries. The graph keeps FP32 log-sum-exp and BF16 dX
+on the GPU and downloads 64 KiB of FP32 cross-entropy values.
 The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
@@ -134,9 +134,11 @@ from the current codes with zero remainder. Momentum starts at zero.
 The graph runs [AttnRes backward](docs/backward.md#full-attnres-backward)
 through the final two queries. It replays the final FFN input and GeGLU,
 then runs the four FFN backward GEMMs with Lion fused into the two weight
-gradients. AttnRes writes the last attention dY to a 64 MiB BF16 buffer
-with token scales included. Its first half doubles as the FFN activation
-buffer, so the extra allocation is 32 MiB at the default widths.
+gradients. The graph reuses one 64 MiB BF16 buffer for vocabulary dX,
+FFN dY, FFN dX and attention dY. The E4M3 FFN activation shares the
+attention dA buffer. GeGLU replay saves BF16 factors in a 128 MiB buffer. Backward
+overwrites them with BF16 dZ, and the graph later uses the same allocation
+for 124 MiB of dKV.
 The graph computes BF16 dA using the old weights, replays
 the last attention scan and updates the attention output projection.
 Replay regenerates the gated INT8 output A, replaces dA with BF16 G
@@ -148,8 +150,8 @@ After timing the graph, `--lion` reports the temperature and gradient ranges
 for the final attention layer's learned heads. The Q, KV, gate, sink and temperature
 parameters remain unchanged.
 Earlier layers remain frozen. A reuses the FFN replay input buffer.
-The shared dA and G buffer reuses the 64 MiB GeGLU factor and preactivation
-gradient buffer. At the default dimensions dz reuses the 4 MiB AttnRes
+The shared dA and G buffer takes 64 MiB. At the default dimensions
+dz reuses the 4 MiB AttnRes
 query reduction buffer. The FFN optimizer takes 48 MiB and the attention projection
 optimizer takes 16 MiB. The graph keeps no FP32 weight-gradient buffers.
 
@@ -237,9 +239,9 @@ to U8 and reads the weight tile transposed. It skips the maximum reduction
 and accumulator rescaling when no lane sees a higher score. After the last
 tile, it reads the target row again to compute the target logit and subtract
 its contribution from dX. The kernel writes FP32 base-2 L and loss in nats.
-It scales each 2,048-channel dX row to RMS 8 before E4M3 rounding and
-saves an [FP32 multiplier](docs/backward.md#gradient-storage) to restore
-the gradient magnitude.
+The epilogue applies the softmax denominator and projection scale before
+writing BF16 dX. Only [gradient history](docs/backward.md#gradient-storage)
+uses per-token RMS scaling.
 
 The [weight gradient kernel](cuda/vocab_dw.cuh) uses the same double buffering
 with X and W exchanged. Its 4,096 blocks each handle eight vocabulary rows
@@ -250,7 +252,7 @@ for the second MMA. The reference path writes FP32 dW. The
 [fused Lion path](docs/backward.md#fused-lion-update) updates INT8 weights,
 INT16 remainders and BF16 momentum in place without storing dW.
 
-The benchmark checks decoded dX and summed-loss dW against FP32 PyTorch
+The benchmark checks BF16 dX and summed-loss dW against FP32 PyTorch
 autograd and separate simulations of the kernel rounding. It also checks
 zero gradients, saturated probabilities, repeated targets and vocabulary
 rows absent from the targets. It compares three consecutive Lion steps
@@ -340,9 +342,9 @@ The saved statistics now include `kv_rrms_f32` of shape `[16384, 64]`
 and `attn_m_f32` of shape `[60, 16384]`. Each learned head saves the
 base-2 maximum minus log2 of its output RMS multiplier.
 The test uses random temperatures for learned heads and zeros for positional heads.
-Both output matrices have MODEL_DIM rows. The standalone attention check
-uses `attn_d_y_bf16.safetensors`. The FFN check uses `ffn_d_y_f8.safetensors`
-and `ffn_d_y_scale_f32.safetensors`. To regenerate all three, run `python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
+Both output matrices have MODEL_DIM rows. The standalone FFN and attention
+backward checks share `d_y_bf16.safetensors`. Regenerate the gradient with
+`python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
 After `cargo run`, `python verify_attn_replay.py` compares `attn_replay_i8`
 byte for byte with `attn_out_i8` and checks `attn_g_bf16` and
 `attn_d_gate_f32` against PyTorch. The check uses `attn_norm_f32.bin`

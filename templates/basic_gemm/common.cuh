@@ -7,10 +7,8 @@
 #include "../../../cuda/utils.cuh"
 #include "../../../cuda/gemm_b8.cuh"
 #include "../../../cuda/gemm_b16.cuh"
-{% if weight_grad || bf16_grad %}
+{% if weight_grad || (bf16_grad && !writer.use_geglu) %}
 #include "../../../cuda/gemm_b32.cuh"
-{% else if input_grad && writer.use_geglu %}
-#include "../../../cuda/geglu_bwd_f8.cuh"
 {% endif %}
 
 namespace {
@@ -32,21 +30,21 @@ namespace {
 		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}), // {{writer.inp_scale_dscr}}
 		{{!bf16_grad}} // PAIRED_ROWS
 	>;
-	{% else if bf16_grad %}
-	using InputLoader = b16::{{a_loader}}<A_COLS, 64, K_STEP>;
-	using WeightLoader = b16::{{b_loader}}<B_COLS, K_STEP, 128>;
-	using Writer = b32::Bf16MatrixWriter<
-		InputLoader::M, WeightLoader::K,
-		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
-	>;
 	{% else if input_grad %}
 	using InputLoader = b16::{{a_loader}}<A_COLS, 64, K_STEP>;
+	{% if bf16_grad %}
+	using WeightLoader = b16::{{b_loader}}<B_COLS, K_STEP, 128>;
+	{% else %}
 	using WeightLoader = b16::{{b_loader}}<
 		B_COLS, K_STEP, 128, InputLoader::GMEM_PRELOAD, b16::KOrder::Natural
 	>;
+	{% endif %}
 	{% if writer.use_geglu %}
 	using Writer = b16::GeGluBackwardWriter<
-		InputLoader, WeightLoader,
+		2 * B_COLS, InputLoader::M, WeightLoader::K,
+	{% else if bf16_grad %}
+	using Writer = b32::Bf16MatrixWriter<
+		InputLoader::M, WeightLoader::K,
 	{% else %}
 	using Writer = b8::ScaledMatrixWriter<
 		b8::E4m3EvenOddStore, InputLoader::M, WeightLoader::K,

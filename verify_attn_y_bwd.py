@@ -20,7 +20,7 @@ def verify() -> None:
 		raise ValueError("unexpected attention output shape or dtype")
 	if da.dtype != torch.bfloat16 or da.shape != a.shape:
 		raise ValueError("unexpected attention gradient shape or dtype")
-	dy = load_safetensor("tmp/block_torch/attn_d_y_bf16.safetensors")
+	dy = load_safetensor("tmp/block_torch/d_y_bf16.safetensors")
 	if dy.dtype != torch.bfloat16 or dy.shape != (N_INPUTS, MODEL_DIM):
 		raise ValueError("unexpected output gradient shape or dtype")
 	a = decode_i8(a, a_path).requires_grad_()

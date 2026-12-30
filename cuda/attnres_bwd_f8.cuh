@@ -18,18 +18,27 @@ namespace attnres {
 			}
 		}
 
-		X17_DEVICE void load(const b8::E4m3 *p, f32 scale = 1.0f) {
+		X17_DEVICE void load(const b8::E4m3 *p) {
 			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
 				Codes codes;
 				codes.packed = reinterpret_cast<const int4 *>(p)[threadIdx.x + j*BLOCK];
 				X17_UNROLL for (usize i = 0; i < 16; ++i) {
-					v[16*j+i] = b8::e4m3_to_f32(codes.fp8[i]) * scale;
+					v[16*j+i] = b8::e4m3_to_f32(codes.fp8[i]);
 				}
 			}
 		}
 
+		struct alignas(16) Eight { bf16 x[8]; };
+
+		X17_DEVICE void load(const bf16 *p) {
+			X17_UNROLL for (usize i = 0; i < N; i += 8) {
+				const usize offset = 16*threadIdx.x + (i/16)*BLOCK*16 + i%16;
+				const Eight pack = *reinterpret_cast<const Eight *>(p + offset);
+				X17_UNROLL for (usize j = 0; j < 8; ++j) v[i+j] = f32(pack.x[j]);
+			}
+		}
+
 		X17_DEVICE void store_bf16(bf16 *p) const {
-			struct alignas(16) Eight { bf16 x[8]; };
 			X17_UNROLL for (usize i = 0; i < N; i += 8) {
 				Eight pack;
 				X17_UNROLL for (usize j = 0; j < 8; ++j) pack.x[j] = __float2bfloat16_rn(v[i+j]);
@@ -38,24 +47,22 @@ namespace attnres {
 			}
 		}
 
-		X17_DEVICE void store_gradient(b8::E4m3 *p, f32 *scale, const Channels *x = nullptr) const {
+		X17_DEVICE void store_gradient(b8::E4m3 *p, f32 *scale, const Channels &x) const {
 			auto factors = b8::gradient_scale<D>(dot(*this));
 			if (threadIdx.x == 0) *scale = factors.decode;
-			// Rounding G back onto the dX grid can undo the RMSNorm projection.
+			// Rounding G to E4M3 can undo the RMSNorm projection.
 			// Correct the rounding error along X twice. Each trial pack changes
 			// which channels round up, so the second pass measures the remainder.
 			Channels target;
 			X17_UNROLL for (usize i = 0; i < N; ++i) target.v[i] = v[i] * factors.encode;
 			Channels normalized = target;
-			if (x) {
-				X17_UNROLL for (usize pass = 0; pass < 2; ++pass) {
-					Channels error;
-					X17_UNROLL for (usize i = 0; i < N; ++i) {
-						auto code = b8::f32_to_e4m3(normalized.v[i]);
-						error.v[i] = b8::e4m3_to_f32(code) - target.v[i];
-					}
-					normalized.add(-error.dot(*x) * f32(RMS_FACTOR<D>), *x);
+			X17_UNROLL for (usize pass = 0; pass < 2; ++pass) {
+				Channels error;
+				X17_UNROLL for (usize i = 0; i < N; ++i) {
+					auto code = b8::f32_to_e4m3(normalized.v[i]);
+					error.v[i] = b8::e4m3_to_f32(code) - target.v[i];
 				}
+				normalized.add(-error.dot(x) * f32(RMS_FACTOR<D>), x);
 			}
 			X17_UNROLL for (usize j = 0; j < N/16; ++j) {
 				Codes codes;
@@ -79,11 +86,10 @@ namespace attnres {
 
 	// Process receiver/source i in descending order. history[0..i] still
 	// contains E4M3 values, history[i+1..count) contains projected gradients.
-	template<usize D, bool BF16_DY = false>
+	template<usize D>
 	X17_DEVICE void backward(
 		const f32 *queries, b8::E4m3 *history, f32 *rrms, const f32 *saved_m,
-		usize tokens, usize count, usize i, b8::E4m3 *grad, f32 *grad_scale, f32 *partials,
-		bf16 *dy_bf16 = nullptr
+		usize tokens, usize count, usize i, bf16 *grad, f32 *partials
 	) {
 		using Row = Channels<D>;
 		Row dq = {};
@@ -110,7 +116,7 @@ namespace attnres {
 				}
 			}
 			Row g;
-			g.load(grad + size_t(t)*D, grad_scale[t]);
+			g.load(grad + size_t(t)*D);
 			g.add(-g.dot(x) * f32(RMS_FACTOR<D>), x);
 
 			// Sum the contributions of all visible normalized keys to dQ.
@@ -148,10 +154,10 @@ namespace attnres {
 			// Differentiate the source key RMSNorm once, after summing dK.
 			dk.add(-dk.dot(y) * (key_scale * key_scale * f32(RMS_FACTOR<D>)), y);
 			dy.add(key_scale, dk);
-			// Keep G compact for earlier receivers. Attention consumes dY at its actual magnitude.
-			g.store_gradient(history + slot*D, rrms + slot, &x);
-			if constexpr (BF16_DY) dy.store_bf16(dy_bf16 + size_t(t)*D);
-			else dy.store_gradient(grad + size_t(t)*D, grad_scale + t);
+			// Keep G compact for earlier receivers. Each CTA owns complete
+			// token rows, so BF16 dY can replace its input dX in place.
+			g.store_gradient(history + slot*D, rrms + slot, x);
+			dy.store_bf16(grad + size_t(t)*D);
 		}
 		if (i == 0) return;
 		X17_UNROLL for (usize k = 0; k < Row::N; ++k) {

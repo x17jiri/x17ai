@@ -26,9 +26,7 @@ def create_inputs(path, count, tokens):
 	y[:, 2] = y[:, 1]
 	dx[:, 1] = torch.randn_like(dx[:, 1]) * 2**-12
 	dx[:, 2] = dx[:, 1] * 2**22
-	dx_scales = dx.square().mean(-1).sqrt() / 8
-	dx = e4m3_ftz(dx / dx_scales.clamp_min(1e-30).unsqueeze(-1)).to(F8_DTYPE)
-	for name, tensor in (("y", y), ("q", q), ("dx", dx), ("dx_scales", dx_scales)):
+	for name, tensor in (("y", y), ("q", q), ("dx_bf16", dx.bfloat16())):
 		save_file({"tensor": tensor}, path / f"{name}.safetensors")
 
 
@@ -38,7 +36,7 @@ def verify(path):
 
 	y = read("y").float().requires_grad_()
 	q = read("q").requires_grad_()
-	dx = read("dx").float() * read("dx_scales").unsqueeze(-1)
+	dx = read("dx_bf16").float()
 	# Differentiate ordinary softmax + RMSNorm in PyTorch independently of
 	# the kernel's folded base-2 offsets and reverse traversal.
 	keys = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + L2_NORM_EPS)
@@ -74,18 +72,14 @@ def verify(path):
 	actual_q = read("dq")
 	assert actual_q.shape == dq.shape
 	compare("dQ", actual_q, dq, 2e-5)
-	# Only FFN and embedding rows overwrite the original scaled E4M3 dX.
-	scratch = unpack("dy", "dy_scales")
-	compare("FP8 dY", scratch[::2], dy[::2], 0.06)
-	assert torch.equal(scratch[1::2], dx[1::2])
-	attn = read("dy_bf16")
-	assert attn.dtype == torch.bfloat16 and attn.shape == dy[1::2].shape
-	assert torch.equal(attn[:, 2].float(), attn[:, 1].float() * 2**22)
+	actual = read("dy_bf16")
+	assert actual.dtype == torch.bfloat16 and actual.shape == dy.shape
+	assert torch.equal(actual[:, 2].float(), actual[:, 1].float() * 2**22)
 	# The reference uses full-precision G for later receivers. CUDA reads E4M3 history.
-	compare("BF16 attention dY", attn.float(), dy[1::2], 0.04)
-	# The final receiver has zero dX for token 0. Its contribution is exact,
-	# so the last attention source isolates the BF16 output rounding.
-	compare("BF16 attention dY without history error", attn[-1:, 0].float(), dy[-2:-1, 0], 0.002)
+	compare("BF16 dY", actual.float(), dy, 0.04)
+	compare("final FFN dY", actual[-1:].float(), dy[-1:], 0.002)
+	# Token 0 receives no gradient from the final receiver, isolating the in-place BF16 path.
+	compare("attention dY without history error", actual[-2:-1, 0].float(), dy[-2:-1, 0], 0.002)
 	# History retains G for both branches.
 	x = torch.stack(x).detach()
 	g = dx - x * (dx*x).mean(-1, keepdim=True)
