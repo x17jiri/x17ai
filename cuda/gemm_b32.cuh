@@ -14,6 +14,7 @@ namespace b32 {
 		}
 	};
 
+	template<bool ADD>
 	struct Bf16Store {
 		bf16 *out;
 		usize stride;
@@ -22,9 +23,15 @@ namespace b32 {
 
 		X17_DEVICE void store4(usize index, const f32 (&g)[4]) {
 			struct alignas(8) Four { bf16 x[4]; };
+			auto *dst = reinterpret_cast<Four *>(out + index);
 			Four pack;
-			X17_UNROLL for (usize i = 0; i < 4; ++i) pack.x[i] = __float2bfloat16_rn(g[i]);
-			*reinterpret_cast<Four *>(out + index) = pack;
+			if constexpr (ADD) pack = *dst;
+			X17_UNROLL for (usize i = 0; i < 4; ++i) {
+				f32 value = g[i];
+				if constexpr (ADD) value += f32(pack.x[i]);
+				pack.x[i] = __float2bfloat16_rn(value);
+			}
+			*dst = pack;
 		}
 	};
 
@@ -90,6 +97,6 @@ namespace b32 {
 	template<usize M, usize N, f64 SCALE, bool PAIRED_ROWS = true>
 	using LionMatrixWriter = GradientWriter<LionStore, M, N, SCALE, PAIRED_ROWS>;
 
-	template<usize M, usize N, f64 SCALE>
-	using Bf16MatrixWriter = GradientWriter<Bf16Store, M, N, SCALE, false>;
+	template<usize M, usize N, f64 SCALE, bool ADD = false>
+	using Bf16MatrixWriter = GradientWriter<Bf16Store<ADD>, M, N, SCALE, false>;
 }

@@ -339,12 +339,14 @@ pub trait GemmLauncher<Epilogue: GemmEpilogue>: Sized {
 pub trait GemmEpilogue: Sized {
 	const WEIGHT_GRAD: bool = false;
 	const LION: bool = false;
+	const ADD: bool = false;
 	type Config: EpilogueConfig;
 	type Launcher: GemmLauncher<Self>;
 	type ExtraArgs<'a>;
 }
 
-pub struct ScaleEpilogue;
+/// ADD accumulates a BF16 input gradient into C after applying the projection scale.
+pub struct ScaleEpilogue<const ADD: bool = false>;
 pub struct WeightGradEpilogue;
 pub struct LionEpilogue;
 pub struct RMSNormEpilogue;
@@ -384,7 +386,8 @@ impl GemmEpilogue for WeightGradEpilogue {
 	type ExtraArgs<'a> = WeightGradExtraArgs<'a>;
 }
 
-impl GemmEpilogue for ScaleEpilogue {
+impl<const ADD: bool> GemmEpilogue for ScaleEpilogue<ADD> {
+	const ADD: bool = ADD;
 	type Config = ScaleConfig;
 	type Launcher = BasicGemmLauncher;
 	type ExtraArgs<'a> = NoExtraArgs<'a>;
@@ -536,6 +539,10 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			return Err(KernelGeneratorError);
 		}
 		let input_grad = !gemm_config.a.trans && !gemm_config.b.trans;
+		if Epilogue::ADD && !(input_grad && gemm_config.c_dtype == DType::Bf16) {
+			diag.add_error("Accumulation requires a BF16 input gradient".to_owned());
+			return Err(KernelGeneratorError);
+		}
 		let b_rows = gemm_config.b.rows;
 		if weight_grad {
 			let output = if Epilogue::LION { DType::Int8 } else { DType::F32 };
@@ -594,6 +601,7 @@ impl<Epilogue: GemmEpilogue> GemmKernel<Epilogue> {
 			&& gemm_config.a.dtype == DType::E4m3 && gemm_config.b.dtype == DType::Int8
 			&& !writer_template.use_geglu && !writer_template.use_residual && !writer_template.use_l2_norm;
 		let common = BasicGemmCommonTemplate {
+			add: Epilogue::ADD,
 			weight_grad,
 			lion: Epilogue::LION,
 			input_grad,
@@ -816,7 +824,7 @@ impl BasicGemmLauncher {
 	}
 }
 
-impl GemmLauncher<ScaleEpilogue> for BasicGemmLauncher {
+impl<const ADD: bool> GemmLauncher<ScaleEpilogue<ADD>> for BasicGemmLauncher {
 	fn new(
 		device: Rc<CudaDevice>,
 		gemm_config: &GemmConfig,
@@ -829,8 +837,11 @@ impl GemmLauncher<ScaleEpilogue> for BasicGemmLauncher {
 	}
 
 	fn submit<'a, T: LaunchTarget<'a>>(
-		&'a self, args: GemmArgs<'a, ScaleEpilogue>, target: T,
+		&'a self, args: GemmArgs<'a, ScaleEpilogue<ADD>>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		if ADD && (tensor_check::overlaps(args.a, args.c) || tensor_check::overlaps(args.b, args.c)) {
+			return Err(ErrPack::new(TensorOpError::Other, "Accumulated dX must be separate from both operands"));
+		}
 		self.launch_gemm(args.a, args.b, args.c, None, None, target)
 	}
 }

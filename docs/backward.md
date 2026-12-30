@@ -8,8 +8,8 @@ input from the live history prefix, then runs the input projection and
 GeGLU with the factor cache enabled. It skips the output projection.
 AttnRes consumes the FFN input gradient and produces the last attention
 layer's output gradient. Lion updates the vocabulary matrix, both
-projections of the final FFN and the final attention output projection
-in GPU memory.
+projections of the final FFN and the Q, KV and output projections of
+the final attention layer in GPU memory.
 
 The [standalone runner](../src/main.rs) tests the two branches with the
 same input `X` and the same synthetic `d_y_bf16.safetensors` gradient.
@@ -194,8 +194,7 @@ at ×8 and ×16 and folds both corrections into the epilogue.
 There is no global score matrix. The epilogue computes the temperature
 partial before rounding dQ, including when temperature is zero. One warp
 per head reduces the partials in fixed order and writes zero for each
-positional head. Only the gradients are computed here. The temperature
-optimizer and Q projection backward are pending. See the
+positional head. The temperature optimizer is pending. See the
 [temperature monitoring plan](../notes.md#attention-temperature-and-gradient-noise).
 
 With 16,384 tokens and 60 learned heads, decoded BF16 dQ takes 60 MiB.
@@ -235,15 +234,28 @@ integer dots to codes, so `r = kv_rrms × 8² × sqrt(MODEL_DIM) / c`.
 The learned dK accumulator already carries the factor 8² from V and Q.
 Learned V goes directly to the store.
 
-Both BF16 dQ and the packed BF16 KV projection gradient carry
-the full gradient magnitude. The projection GEMMs can load BF16 directly
-and accumulate in FP32 without a per-token scale. Keep the query and KV
-contributions separate until they can be added to the gate contribution,
-then pass the combined dX to AttnRes in BF16.
-
 The packed gradient mirrors the forward KV layout. It holds a K/V pair
 per learned head followed by V alone for each positional head. At the default dimensions this
 buffer takes 124 MiB (`16384 × 3968 × 2` bytes).
+
+## Q and KV input projections
+
+The [four projection GEMMs](design.md#attention-input-projection-backward)
+consume BF16 dQ and packed dKV at their original magnitude. They share the
+FFN input projection kernels and use BF16 MMA with FP32 accumulation.
+The default Q and KV widths are 1920 and 3968.
+
+After the output weight update consumes A and dY, the [graph](../src/stack.rs)
+replays AttnRes at depth 63 into A's INT8 buffer. The Q GEMM writes its
+BF16 input gradient into the former dY buffer. The KV GEMM adds its result
+there in the [epilogue](../cuda/gemm_b32.cuh), saving a 64 MiB intermediate
+and a separate sum. The graph stops before adding the gate contribution.
+
+Each weight GEMM uses the replayed X and waits for its own dX product to
+finish reading the original weights. The Q update can run alongside KV dX.
+The graph fuses Lion into both reductions. Signed INT16 remainders and
+BF16 momentum take 15 MiB for Q and 31 MiB for KV. The standalone runner
+exports FP32 weight gradients and both stages of the BF16 dX sum.
 
 ## Vocabulary input gradient
 
@@ -406,7 +418,7 @@ cancel a factor.
 |---|---|
 | Learned attention heads | [dQ and dTemperature](#attention-query-and-temperature-gradients) and [packed dKV](#packed-kv-projection-gradient) are implemented for the final attention layer. Sink K and V gradients remain pending. |
 | Fixed positional heads | The dKV kernel routes G by lag and differentiates projection RMSNorm. The sink V reduction remains pending. |
-| Q, gate and KV projections | **Pending.** Use BF16 dQ, FP32 dz and BF16 dKV for weight and input gradients. Sum all three input contributions. |
+| Gate projection | Use FP32 dz and the replayed X for the gate weight gradient. Add the gate input gradient to the [Q and KV sum](#q-and-kv-input-projections) before calling AttnRes. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
@@ -504,6 +516,9 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   and checks every positional source. Run `python verify_attn_dkv.py --full`
   to differentiate the online U8 forward for every source and receiver,
   including the gate and the unquantized projection RMSNorm.
+- The [Q and KV projection check](../verify_attn_qkv_bwd.py) uses the stored
+  BF16 dQ and dKV to check both FP32 weight gradients, Q dX, the in-place
+  KV addition and the combined BF16 dX against PyTorch autograd.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then includes the BF16 rounding of the factors in the comparison.
 - [Output weights](../verify_ffn_dw_y.py) and [input weights](../verify_ffn_dw_f.py)
@@ -512,9 +527,10 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 - The [input gradient check](../verify_ffn_dx.py) compares BF16 dX with
   FP32 autograd using the stored BF16 dZ.
 - `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice.
-  It checks the second Lion step for every FFN and attention output projection
-  master weight and momentum against the unfused FP32 gradients. It verifies
+  It checks the second Lion step for all five projection matrices of the
+  final pair against the unfused FP32 gradients. It verifies
   the regenerated `A`, reproduces `dA` with the old weights and compares
-  G, dz, dQ, dKV and dTemperature with direct launches. It also checks sampled FFN gradients
+  G, dz, dQ, dKV, dTemperature and Q + KV dX with direct launches. It also
+  checks the replayed attention input, sampled FFN and Q and KV gradients
   against the actual inputs and BF16 gradients, both query gradients,
   both retired history slots and the last attention dY.

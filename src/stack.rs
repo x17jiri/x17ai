@@ -17,7 +17,7 @@ use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
 use super::layers::{
-	AttnCache, AttnKernels, AttnLayer, AttnProjectionBackward, AttnScratch,
+	AttnCache, AttnInputBackward, AttnKernels, AttnLayer, AttnProjectionBackward, AttnScratch,
 	FfnBackward, FfnKernels, FfnLayer, FfnScratch, load_tensor,
 };
 use super::vocab::VocabHead;
@@ -231,6 +231,7 @@ struct BackwardState {
 	partials: Tensor,
 	ffn: FfnBackward,
 	attn_projection: AttnProjectionBackward,
+	attn_input: AttnInputBackward<x17ai::device::cuda::gemm::LionEpilogue>,
 	// Replay replaces BF16 dA with BF16 G in place.
 	attn_g: Tensor,
 	attn_dq: Tensor,
@@ -238,7 +239,13 @@ struct BackwardState {
 	dt_partials: Tensor,
 	attn_dt: Tensor,
 	attn_dz: Tensor,
-	// Preserve the FFN operands before the graph reuses their buffers.
+	// Preserve projection operands before the graph reuses their buffers.
+	#[cfg(test)]
+	attn_dy: Tensor,
+	#[cfg(test)]
+	attn_a: Tensor,
+	#[cfg(test)]
+	attn_x: Tensor,
 	#[cfg(test)]
 	ffn_dy: Tensor,
 	#[cfg(test)]
@@ -344,6 +351,13 @@ impl ForwardState {
 				attn_dt: new_matrix(N_HEADS, 1, DType::F32)?,
 				attn_dz,
 				attn_projection: AttnProjectionBackward::new(device, dim, diag)?,
+				attn_input: AttnInputBackward::new(device, dim, heads, diag)?,
+				#[cfg(test)]
+				attn_dy: Tensor::new_empty(&[tokens, dim], DType::Bf16, PinnedCPUDevice::new(device.clone()))?,
+				#[cfg(test)]
+				attn_a: Tensor::new_empty(&[tokens, ATTN_WIDTH], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
+				#[cfg(test)]
+				attn_x: Tensor::new_empty(&[tokens, dim], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
 				ffn_dy: Tensor::new_empty(&[tokens, dim], DType::Bf16, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
@@ -414,6 +428,12 @@ impl ForwardState {
 		for (i, (attn, ffn)) in model.pairs.iter().enumerate() {
 			let depth = 2 * i + 1;
 			let x_attn = graph.add_kernel(&kernels.attnres, mix(depth), &[ready])?;
+			#[cfg(test)]
+			let x_attn = if let Some(bwd) = self.backward.as_ref().filter(|_| i + 1 == model.config.pairs) {
+				graph.add_download(&self.x, &bwd.attn_x, &[x_attn])?
+			} else {
+				x_attn
+			};
 			let (attention, attn_y) = attn.add_forward(
 				&mut graph,
 				&kernels.attn,
@@ -490,18 +510,31 @@ impl ForwardState {
 				)?;
 				// The last layer's Q, KV and gate logits are still live. Earlier
 				// attention layers will need to replay their input projections.
-				let replay = attn.add_output_backward(
+				let (replay, updated) = attn.add_output_backward(
 					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
 					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
 				)?;
 				// The output update, dQ and dKV all read replay results independently.
 				let cache = self.cache.last().unwrap();
 				let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
-				kernels.attn.attention.add_dq(
+				let dq = kernels.attn.attention.add_dq(
 					&mut graph, args, bwd.attn_dq_args(), &[replay],
 				)?;
-				kernels.attn.attention.add_dkv(
+				let dkv = kernels.attn.attention.add_dkv(
 					&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
+				)?;
+				// The output update consumed A and dY. Reconstruct the input to
+				// attention in A's buffer using the still-live history prefix.
+				#[cfg(test)]
+				let updated = graph.add_download(&head.grad, &bwd.attn_dy, &[updated])?;
+				#[cfg(test)]
+				let updated = graph.add_download(&self.attn_scratch.out, &bwd.attn_a, &[updated])?;
+				let x = &self.attn_scratch.out;
+				let x_ready = kernels.attnres.add_replay(
+					&mut graph, AttnResArgs { output: x, ..mix(model.config.layers - 1).0 }, &[updated],
+				)?;
+				attn.add_input_backward(
+					&mut graph, &bwd.attn_input, (x, x_ready), (&bwd.attn_dq, dq), (&bwd.attn_dkv, dkv), &head.grad,
 				)?;
 			}
 		}
@@ -557,7 +590,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 		);
 		if let Some(bwd) = &state.backward {
 			println!(
-				"Applied one Lion step to the vocabulary, final FFN and final attention output projection in memory. Reported loss precedes the update."
+				"Applied one Lion step to the vocabulary, final FFN and final attention Q, KV and output projections in memory. Reported loss precedes the update."
 			);
 			// Only the learned heads contribute. Read these small vectors outside graph timing.
 			let heads = model.config.learned_heads();
@@ -820,7 +853,13 @@ fn vocab_fixture() -> Result<()> {
 		Tensor::new_empty(state.x.shape(), DType::E4m3, PinnedCPUDevice::new(device.clone()))?;
 	let exec = state.build_graph(&device, &model, &kernels, &input, &output, None)?;
 	let (attn, layer) = model.pairs.last().unwrap();
-	let initial_codes = [attn.y.copy_to_cpu()?, layer.y.copy_to_cpu()?, layer.f.copy_to_cpu()?];
+	let attn_opt = attn.optimizer.as_ref().unwrap();
+	let opt = layer.optimizer.as_ref().unwrap();
+	let params = [
+		(&attn.y, &attn_opt.y), (&layer.y, &opt.y), (&layer.f, &opt.f),
+		(&attn.q, &attn_opt.q), (&attn.kv, &attn_opt.kv),
+	];
+	let initial_codes = params.iter().map(|(w, _)| w.copy_to_cpu()).collect::<std::result::Result<Vec<_>, _>>()?;
 	device.synchronize()?;
 	exec.launch()?;
 
@@ -832,12 +871,9 @@ fn vocab_fixture() -> Result<()> {
 	head.host_loss.save_safetensors_file(output_path("vocab_loss_f32.safetensors"))?;
 	// Export X from the same launch as the loss, before the updates affect the next forward.
 	let x = state.x.copy_to_cpu()?;
-	let opt = layer.optimizer.as_ref().unwrap();
 	let snapshot = || -> Result<_> {
 		let mut result = Vec::new();
-		for (w, state) in [
-			(&attn.y, attn.y_optimizer.as_ref().unwrap()), (&layer.y, &opt.y), (&layer.f, &opt.f),
-		] {
+		for (w, state) in params {
 			result.push([w.copy_to_cpu()?, state.remainder.copy_to_cpu()?, state.momentum.copy_to_cpu()?]);
 		}
 		device.synchronize()?;
@@ -849,7 +885,7 @@ fn vocab_fixture() -> Result<()> {
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;
 	exec.launch()?;
 	let next_loss = head.mean_loss();
-	println!("Mean loss after the vocabulary, attention projection and FFN step {next_loss:.6} nats");
+	println!("Mean loss after the vocabulary, attention projections and FFN step {next_loss:.6} nats");
 	assert!(next_loss.is_finite() && next_loss != loss);
 	assert_eq!(codes(&output) != last_y, changed, "unexpected final FFN output on replay");
 	drop(exec);
@@ -860,7 +896,9 @@ fn vocab_fixture() -> Result<()> {
 	let bwd = state.backward.unwrap();
 	let dq = bwd.dq.select(last - 1)?.to_cpu()?;
 	let dq_ffn = bwd.dq.select(last - 2)?.to_cpu()?;
-	let dy = head.grad.copy_to_cpu()?;
+	let dy = &bwd.attn_dy;
+	let graph_dx = head.grad.copy_to_cpu()?;
+	let attn_x = state.attn_scratch.out.copy_to_cpu()?;
 	let g = state.history_slots[last].select(0)?.to_cpu()?;
 	let g_scale = state.rrms.select(last)?.select(0)?.to_cpu()?;
 	let g_ffn = state.history_slots[last - 1].select(0)?.to_cpu()?;
@@ -869,8 +907,17 @@ fn vocab_fixture() -> Result<()> {
 	for q in [floats(&dq), floats(&dq_ffn)] {
 		assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|&v| v != 0.0));
 	}
-	assert!(words(&dy).iter().all(|&v| v & 0x7f80 != 0x7f80));
-	assert!(words(&dy).iter().any(|&v| v != 0));
+	for grad in [dy, &graph_dx] {
+		assert!(words(grad).iter().all(|&v| v & 0x7f80 != 0x7f80));
+		assert!(words(grad).iter().any(|&v| v != 0));
+	}
+	// AttnRes replay reconstructs the scale from saved_m, which can move a rounding boundary.
+	let mut changed = 0;
+	for (&replay, &original) in codes(&attn_x).iter().zip(codes(&bwd.attn_x)) {
+		assert!(replay.abs_diff(original) <= 1);
+		changed += usize::from(replay != original);
+	}
+	assert!(changed < attn_x.elems() / 1000, "attention X replay changed {changed} codes");
 	for (row, scale) in [(&g, &g_scale), (&g_ffn, &g_ffn_scale)] {
 		// SAFETY: Each scale is a synchronized FP32 scalar on the CPU.
 		let scale = unsafe { *scale.device_ptr().as_ptr::<f32>() };
@@ -895,7 +942,8 @@ fn vocab_fixture() -> Result<()> {
 	let a = &state.attn_scratch.out;
 	// Direct replay uses disjoint dA and G to verify the in-place graph.
 	let da = Tensor::new_empty(a.shape(), DType::Bf16, device.clone())?;
-	let replayed = a.copy_to_cpu()?;
+	let replayed = &bwd.attn_a;
+	head.grad.copy_from_cpu(dy)?;
 	let graph_g = bwd.attn_g.copy_to_cpu()?;
 	let graph_dq = bwd.attn_dq.copy_to_cpu()?;
 	let graph_dkv = bwd.attn_dkv.copy_to_cpu()?;
@@ -924,7 +972,7 @@ fn vocab_fixture() -> Result<()> {
 	let direct_g = bwd.attn_g.copy_to_cpu()?;
 	let direct_dz = bwd.attn_dz.copy_to_cpu()?;
 	device.synchronize()?;
-	assert!(codes(&replayed) == codes(&forward), "attention replay changed A");
+	assert!(codes(replayed) == codes(&forward), "attention replay changed A");
 	for (name, graph, direct) in [
 		("G", &graph_g, &direct_g), ("dQ", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
 	] {
@@ -940,6 +988,26 @@ fn vocab_fixture() -> Result<()> {
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
 	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
 
+	// The graph reuses A for X and dY for dX. Reproduce the sum with the pre-update weights.
+	a.copy_from_cpu(&attn_x)?;
+	let ref_q = super::create_input_dw_kernel(device.clone(), "attn_d_q_weights", attn.q.size(0), dim, &mut diag)?;
+	let ref_kv = super::create_input_dw_kernel(device.clone(), "attn_d_kv_weights", attn.kv.size(0), dim, &mut diag)?;
+	let dw_q = weight_gradient(&ref_q, &bwd.attn_dq, a, &attn.q)?;
+	let dw_kv = weight_gradient(&ref_kv, &bwd.attn_dkv, a, &attn.kv)?;
+	let old_q = Tensor::new_empty(attn.q.shape(), DType::Int8, device.clone())?;
+	let old_kv = Tensor::new_empty(attn.kv.shape(), DType::Int8, device.clone())?;
+	old_q.copy_from_cpu(&before[3][0])?;
+	old_kv.copy_from_cpu(&before[4][0])?;
+	bwd.attn_input.dx_q.launch(gemm::GemmArgs {
+		a: &bwd.attn_dq, b: &old_q, c: &head.grad, extra: gemm::NoExtraArgs::new(),
+	})?;
+	bwd.attn_input.dx_kv.launch(gemm::GemmArgs {
+		a: &bwd.attn_dkv, b: &old_kv, c: &head.grad, extra: gemm::NoExtraArgs::new(),
+	})?;
+	let direct_dx = head.grad.copy_to_cpu()?;
+	device.synchronize()?;
+	assert!(words(&direct_dx) == words(&graph_dx), "Q + KV dX differs between graph and direct launches");
+
 	let dy = bwd.ffn_dy;
 	let f = bwd.ffn_f;
 	let x = bwd.ffn_x;
@@ -949,11 +1017,12 @@ fn vocab_fixture() -> Result<()> {
 	let dz = bwd.ffn_dz;
 	bwd.ffn.factors_or_dz.copy_from_cpu(&dz)?;
 	let ref_y = super::create_ffn_dw_y_kernel(device.clone(), dim, F_WIDTH, &mut diag)?;
-	let ref_f = super::create_ffn_dw_f_kernel(device.clone(), 2*F_WIDTH, dim, &mut diag)?;
+	let ref_f = super::create_input_dw_kernel(device.clone(), "ffn_d_f_weights", 2*F_WIDTH, dim, &mut diag)?;
 	let gradients = [
 		attn_dw,
 		weight_gradient(&ref_y, &head.grad, &state.ffn_scratch.f, &layer.y)?,
 		weight_gradient(&ref_f, &bwd.ffn.factors_or_dz, &state.attn_scratch.out, &layer.f)?,
+		dw_q, dw_kv,
 	];
 
 	fn words(t: &Tensor) -> &[i16] {
@@ -982,7 +1051,10 @@ fn vocab_fixture() -> Result<()> {
 	}
 	let scale_y = super::ffn_y_scale(F_WIDTH);
 	let scale_f = 1.0 / (FIXED_I8_SCALE * (model.config.model_dim as f64).sqrt());
-	for (grad, activation, dw, factor) in [(&dy, &f, &gradients[1], scale_y), (&dz, &x, &gradients[2], scale_f)] {
+	for (grad, activation, dw, factor) in [
+		(&dy, &f, &gradients[1], scale_y), (&dz, &x, &gradients[2], scale_f),
+		(&graph_dq, &attn_x, &gradients[3], scale_f), (&graph_dkv, &attn_x, &gradients[4], scale_f),
+	] {
 		let mut error = 0.0;
 		let mut norm = 0.0;
 		let a_codes = codes(activation);

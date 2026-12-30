@@ -130,6 +130,7 @@ def f8_ordered_int(bits: torch.Tensor) -> torch.Tensor:
 
 def check_weight_gradient(
 	name: str, actual: torch.Tensor, output: torch.Tensor, weights: torch.Tensor, grad: torch.Tensor,
+	*, atol: float = 2e-4,
 ) -> None:
 	if actual.shape != weights.shape or actual.dtype != torch.float32:
 		raise ValueError(f"unexpected {name} shape or dtype")
@@ -144,7 +145,7 @@ def check_weight_gradient(
 	# differently in the tensor cores' 1024 MMA steps and the CPU reduction.
 	if not relative_error < 4e-5:
 		raise ValueError(f"{name} relative RMS error exceeds the FP32 reduction tolerance")
-	torch.testing.assert_close(actual, rounded, rtol=6e-5, atol=2e-4)
+	torch.testing.assert_close(actual, rounded, rtol=6e-5, atol=atol)
 
 
 def check_f8_steps(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:

@@ -71,6 +71,26 @@ Between them the graph replays attention to regenerate A and differentiate
 the gate and output RMSNorm. The weight
 GEMM updates the decoded weights with [Lion](backward.md#fused-lion-update).
 
+### Attention input projection backward
+
+The attention kernels supply full-magnitude BF16 `dQ` and packed `dKV`.
+The latter already includes the RMSNorm derivatives for learned K and
+positional V. Let `X`, `W_q` and `W_kv` be the stored INT8 codes and
+`s = 1 / (8 × sqrt(MODEL_DIM))`.
+
+```text
+attn_d_x_q         dX   = BF16(s × (dQ @ W_q))
+attn_d_x_kv        dX   = BF16(dX + s × (dKV @ W_kv))
+attn_d_q_weights   dW_q  = s × (dQᵀ @ X)
+attn_d_kv_weights  dW_kv = s × (dKVᵀ @ X)
+```
+
+The four GEMMs convert the INT8 operand to BF16 and accumulate in FP32.
+The KV epilogue adds the stored Q contribution before rounding the sum.
+Each [Lion update](backward.md#q-and-kv-input-projections) follows the
+last read of its own old weights. The gate projection still needs to
+add its contribution to dX before the next AttnRes backward step.
+
 ### FFN output weight gradient
 
 `ffn_d_y_weights` computes the gradient of the decoded output projection
@@ -203,9 +223,11 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
          │              └─ Attention projection backward → dA (BF16)
          │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
-         │                        ├─ A and dY → update attention W_y
+         │                        ├─ A and dY → update W_y → replay AttnRes → X_attn (INT8 ×8)
          │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
+         │                        │    └─ dQ, W_q, X_attn → write dX (BF16), update W_q
          │                        └─ G, Q, KV, offsets and kv_rrms → packed dKV (BF16)
+         │                             └─ dKV, W_kv, X_attn → add to dX (BF16), update W_kv
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
               → overwrite W_vocab, INT16 remainder and BF16 momentum
 ```
@@ -313,7 +335,9 @@ gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
 The [KV gradient kernel](backward.md#packed-kv-projection-gradient) writes
 124 MiB of BF16 in the forward KV layout. It differentiates the projection
 RMSNorm for learned K and positional V before the store. Both dQ and dKV
-include the receiver scale and can feed the projection GEMMs directly.
+include the receiver scale and feed the [projection GEMMs](#attention-input-projection-backward)
+directly. After the output weight update, AttnRes replays the attention
+input into the 32 MiB buffer that held A.
 
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
@@ -321,7 +345,8 @@ reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
 replaces each retired history slot with G in E4M3 at RMS 8. Its cached
 key multiplier becomes the FP32 decode scale. A shared 64 MiB BF16
-buffer holds vocabulary dX, FFN dY, FFN dX and attention dY in sequence.
+buffer holds vocabulary dX, FFN dY, FFN dX, attention dY and the combined
+Q and KV input gradient in sequence.
 The 128 MiB dZ workspace later holds the 124 MiB packed dKV. During training,
 the 32 MiB E4M3 FFN activation uses the first half of the attention dA
 buffer. With backward disabled it uses the first half of vocabulary dX

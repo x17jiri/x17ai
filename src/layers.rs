@@ -12,18 +12,18 @@ use x17ai::tensor::Tensor;
 use super::{
 	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE,
 	create_attn_da_kernel, create_attn_dw_y_kernel, create_attn_kernel, create_attn_kv_kernel,
-	create_ffn_df_kernel, create_ffn_dw_f_kernel, create_ffn_dw_y_kernel, create_ffn_dx_kernel,
-	create_ffn_f_kernel, create_ffn_y_kernel, create_i8_projection_kernel, invalid_data,
+	create_ffn_df_kernel, create_ffn_dw_y_kernel, create_ffn_f_kernel, create_ffn_y_kernel,
+	create_i8_projection_kernel, create_input_dw_kernel, create_input_dx_kernel, invalid_data,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct AttnLayer {
-	q: Tensor,
+	pub q: Tensor,
 	gate: Tensor,
-	kv: Tensor,
+	pub kv: Tensor,
 	pub y: Tensor,
-	pub y_optimizer: Option<LionState>,
+	pub optimizer: Option<AttnOptimizer>,
 	sinks_k: Tensor,
 	sinks_v: Tensor,
 	pub temperature: Tensor,
@@ -48,6 +48,12 @@ impl LionState {
 			grad_scale, remainder: &self.remainder, momentum: &self.momentum, params: super::LION,
 		}
 	}
+}
+
+pub struct AttnOptimizer {
+	pub q: LionState,
+	pub kv: LionState,
+	pub y: LionState,
 }
 
 pub struct FfnOptimizer {
@@ -85,6 +91,27 @@ pub struct FfnScratch {
 	pub f: Tensor,
 }
 
+/// The graph fuses both weight updates. The standalone runner exports FP32 dW.
+pub struct AttnInputBackward<E: gemm::GemmEpilogue> {
+	pub dx_q: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	pub dx_kv: gemm::GemmKernel<gemm::ScaleEpilogue<true>>,
+	pub dw_q: gemm::GemmKernel<E>,
+	pub dw_kv: gemm::GemmKernel<E>,
+}
+
+impl<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>> AttnInputBackward<E> {
+	pub fn new(device: &Rc<CudaDevice>, dim: usize, heads: usize, diag: &mut Diagnostics) -> Result<Self> {
+		let q = heads * HEAD_DIM;
+		let kv = q + ATTN_WIDTH;
+		Ok(Self {
+			dx_q: create_input_dx_kernel(device.clone(), "attn_d_x_q", q, dim, diag)?,
+			dx_kv: create_input_dx_kernel(device.clone(), "attn_d_x_kv", kv, dim, diag)?,
+			dw_q: create_input_dw_kernel(device.clone(), "attn_d_q_weights", q, dim, diag)?,
+			dw_kv: create_input_dw_kernel(device.clone(), "attn_d_kv_weights", kv, dim, diag)?,
+		})
+	}
+}
+
 pub struct AttnProjectionBackward {
 	da_kernel: gemm::GemmKernel<gemm::ScaleEpilogue>,
 	dw_y_kernel: gemm::GemmKernel<gemm::LionEpilogue>,
@@ -113,8 +140,8 @@ impl FfnBackward {
 		Ok(Self {
 			dw_y_kernel: create_ffn_dw_y_kernel(device.clone(), dim, F_WIDTH, diag)?,
 			df_kernel: create_ffn_df_kernel(device.clone(), dim, F_WIDTH, diag)?,
-			dw_f_kernel: create_ffn_dw_f_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
-			dx_kernel: create_ffn_dx_kernel(device.clone(), 2 * F_WIDTH, dim, diag)?,
+			dw_f_kernel: create_input_dw_kernel(device.clone(), "ffn_d_f_weights", 2 * F_WIDTH, dim, diag)?,
+			dx_kernel: create_input_dx_kernel(device.clone(), "ffn_d_x", 2 * F_WIDTH, dim, diag)?,
 			factors_or_dz: Tensor::new_empty(&[tokens, 2 * F_WIDTH], DType::Bf16, device.clone())?,
 		})
 	}
@@ -188,14 +215,21 @@ impl AttnLayer {
 		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
 		let q_width = heads * HEAD_DIM;
 		let y_shape = [dim, ATTN_WIDTH];
-		let y_optimizer = if train {
+		let optimizer = if train {
 			let state = dir.join("lion");
-			if !state.is_dir() {
+			for name in ["q", "kv", "y"] {
+				if state.join(format!("{name}_remainder.safetensors")).is_file() {
+					continue;
+				}
 				return Err(invalid_data(format!(
-					"Missing {}. Run python init_model.py --add-attn-lion for this model", state.display(),
+					"Missing {name} Lion state in {}. Run python init_model.py --add-attn-lion for this model", state.display(),
 				)).into());
 			}
-			Some(LionState::load(&state, "y_", device, y_shape)?)
+			Some(AttnOptimizer {
+				q: LionState::load(&state, "q_", device, [q_width, dim])?,
+				kv: LionState::load(&state, "kv_", device, [q_width + ATTN_WIDTH, dim])?,
+				y: LionState::load(&state, "y_", device, y_shape)?,
+			})
 		} else {
 			None
 		};
@@ -204,7 +238,7 @@ impl AttnLayer {
 			gate: i8("gate", [N_HEADS, dim])?,
 			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
 			y: i8("y", y_shape)?,
-			y_optimizer,
+			optimizer,
 			sinks_k: i8("sinks_k", [heads, HEAD_DIM])?,
 			sinks_v: i8("sinks_v", [N_HEADS, HEAD_DIM])?,
 			temperature: load_tensor(dir, "temperature", device, [N_HEADS, 1], DType::F32)?,
@@ -300,7 +334,7 @@ impl AttnLayer {
 
 	/// Read W_y before Lion updates it. Replay consumes full-magnitude BF16 dA
 	/// and regenerates the gated INT8 input needed by the weight reduction.
-	/// Return the replay node so dQ and dKV can run alongside the weight update.
+	/// Return the replay and update nodes. The update is the last reader of A and dY.
 	pub fn add_output_backward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
@@ -310,8 +344,8 @@ impl AttnLayer {
 		dy: &'a Tensor,
 		gradients: attn::AttnReplayArgs<'a>,
 		dy_ready: Node,
-	) -> Result<Node> {
-		let opt = self.y_optimizer.as_ref()
+	) -> Result<(Node, Node)> {
+		let opt = self.optimizer.as_ref()
 			.ok_or_else(|| invalid_data("attention output backward requires Lion state".into()))?;
 		let da_done = graph.add_kernel(&bwd.da_kernel, gemm::GemmArgs {
 			a: dy, b: &self.y, c: gradients.da, extra: gemm::NoExtraArgs::new(),
@@ -319,10 +353,39 @@ impl AttnLayer {
 		let replay = kernels.attention.add_replay(
 			graph, self.attention_args(scratch, None), gradients, &[da_done],
 		)?;
-		graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
-			a: dy, b: &scratch.out, c: &self.y, extra: opt.args(None),
+		let updated = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
+			a: dy, b: &scratch.out, c: &self.y, extra: opt.y.args(None),
 		}, &[replay])?;
-		Ok(replay)
+		Ok((replay, updated))
+	}
+
+	/// X replay follows the output update, freeing dY for the partial input gradient.
+	/// Each Lion writer waits until its own dX product has read the old weights.
+	pub fn add_input_backward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		bwd: &'a AttnInputBackward<gemm::LionEpilogue>,
+		(x, x_ready): (&'a Tensor, Node),
+		(dq, q_ready): (&'a Tensor, Node),
+		(dkv, kv_ready): (&'a Tensor, Node),
+		dx: &'a Tensor,
+	) -> Result<[Node; 2]> {
+		let opt = self.optimizer.as_ref()
+			.ok_or_else(|| invalid_data("attention input backward requires Lion state".into()))?;
+		let dx_q = graph.add_kernel(&bwd.dx_q, gemm::GemmArgs {
+			a: dq, b: &self.q, c: dx, extra: gemm::NoExtraArgs::new(),
+		}, &[q_ready, x_ready])?;
+		let dw_q = graph.add_kernel(&bwd.dw_q, gemm::GemmArgs {
+			a: dq, b: x, c: &self.q, extra: opt.q.args(None),
+		}, &[dx_q])?;
+		// Add the KV contribution in the epilogue. The gate contribution is still pending.
+		let dx_kv = graph.add_kernel(&bwd.dx_kv, gemm::GemmArgs {
+			a: dkv, b: &self.kv, c: dx, extra: gemm::NoExtraArgs::new(),
+		}, &[kv_ready, dx_q])?;
+		let dw_kv = graph.add_kernel(&bwd.dw_kv, gemm::GemmArgs {
+			a: dkv, b: x, c: &self.kv, extra: opt.kv.args(None),
+		}, &[dx_kv])?;
+		Ok([dw_q, dw_kv])
 	}
 }
 

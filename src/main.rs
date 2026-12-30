@@ -44,6 +44,17 @@ const ATTN_OUT_I8_SCALE: f64 = 16.0;
 const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
 
+fn time_gemm<'d, 'a, E: gemm::GemmEpilogue>(
+	device: &'d CudaDevice, kernel: &'a gemm::GemmKernel<E>, args: gemm::GemmArgs<'a, E>,
+) -> Result<(CudaTimer<'d>, f64), Box<dyn std::error::Error>> {
+	let ops = kernel.n_ops(args.a, args.b);
+	let timer = CudaTimer::new(device)?;
+	timer.start()?;
+	kernel.launch(args)?;
+	timer.stop()?;
+	Ok((timer, ops))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(mode) = args.next() {
@@ -143,6 +154,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (attn_da_kernel, attn_dw_y_kernel) = (attn_da_kernel?, attn_dw_y_kernel?);
 	let attn_da = Tensor::new_empty(attn_out.shape(), DType::Bf16, device.clone())?;
 	let attn_dw_y = Tensor::new_empty(attn_y_weights.shape(), DType::F32, device.clone())?;
+	let projections = layers::AttnInputBackward::<gemm::WeightGradEpilogue>::new(
+		&device, model_dim, learned_heads, &mut diagnostics,
+	);
+	print_diagnostics(&diagnostics);
+	let projections = projections?;
+	let attn_dx = Tensor::new_empty(x.shape(), DType::Bf16, device.clone())?;
+	let attn_dw_q = Tensor::new_empty(q_weights.shape(), DType::F32, device.clone())?;
+	let attn_dw_kv = Tensor::new_empty(kv_weights.shape(), DType::F32, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
 	let ffn_dw_y_kernel = create_ffn_dw_y_kernel::<gemm::WeightGradEpilogue>(device.clone(), model_dim, F_WIDTH, &mut diagnostics);
@@ -156,13 +175,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ffn_df_kernel = ffn_df_kernel?;
 
 	let mut diagnostics = Diagnostics::new();
-	let ffn_dw_f_kernel = create_ffn_dw_f_kernel::<gemm::WeightGradEpilogue>(device.clone(), ffn_f_proj_outputs, model_dim, &mut diagnostics);
+	let ffn_dw_f_kernel = create_input_dw_kernel::<gemm::WeightGradEpilogue>(device.clone(), "ffn_d_f_weights", ffn_f_proj_outputs, model_dim, &mut diagnostics);
 	print_diagnostics(&diagnostics);
 	let ffn_dw_f_kernel = ffn_dw_f_kernel?;
 	let ffn_dw_f = Tensor::new_empty(ffn_f_weights.shape(), DType::F32, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
-	let ffn_dx_kernel = create_ffn_dx_kernel(device.clone(), ffn_f_proj_outputs, model_dim, &mut diagnostics);
+	let ffn_dx_kernel = create_input_dx_kernel::<false>(device.clone(), "ffn_d_x", ffn_f_proj_outputs, model_dim, &mut diagnostics);
 	print_diagnostics(&diagnostics);
 	let ffn_dx_kernel = ffn_dx_kernel?;
 
@@ -289,6 +308,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_dw_y_timer.stop()?;
 	let attn_dw_y_ops = attn_dw_y_kernel.n_ops(&dy, &attn_out);
 
+	// Snapshot just the Q contribution for the standalone check. KV adds to dX in place.
+	let dx_q_time = time_gemm(&device, &projections.dx_q, gemm::GemmArgs {
+		a: &attn_dq, b: &q_weights, c: &attn_dx, extra: gemm::NoExtraArgs::new(),
+	})?;
+	let attn_dx_q = attn_dx.copy_to_cpu()?;
+	let dx_kv_time = time_gemm(&device, &projections.dx_kv, gemm::GemmArgs {
+		a: &attn_dkv, b: &kv_weights, c: &attn_dx, extra: gemm::NoExtraArgs::new(),
+	})?;
+	let dw_q_time = time_gemm(&device, &projections.dw_q, gemm::GemmArgs {
+		a: &attn_dq, b: &x, c: &attn_dw_q, extra: gemm::WeightGradExtraArgs { grad_scale: None },
+	})?;
+	let dw_kv_time = time_gemm(&device, &projections.dw_kv, gemm::GemmArgs {
+		a: &attn_dkv, b: &x, c: &attn_dw_kv, extra: gemm::WeightGradExtraArgs { grad_scale: None },
+	})?;
+
 	let ffn_dw_y_timer = CudaTimer::new(&device)?;
 	ffn_dw_y_timer.start()?;
 	ffn_dw_y_kernel.launch(gemm::GemmArgs {
@@ -355,6 +389,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_y = attn_y.to_cpu()?;
 	let attn_da = attn_da.to_cpu()?;
 	let attn_dw_y = attn_dw_y.to_cpu()?;
+	let input_grads = [
+		("attn_d_x_q_bf16.safetensors", attn_dx_q),
+		("attn_d_x_qkv_bf16.safetensors", attn_dx.to_cpu()?),
+		("attn_d_q_weights_f32.safetensors", attn_dw_q.to_cpu()?),
+		("attn_d_kv_weights_f32.safetensors", attn_dw_kv.to_cpu()?),
+	];
 	let ffn_f = ffn_f.to_cpu()?;
 	let ffn_y = ffn_y.to_cpu()?;
 	device.synchronize()?;
@@ -381,6 +421,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_y.save_safetensors_file(output_path("attn_y_f8.safetensors"))?;
 	attn_da.save_safetensors_file(output_path("attn_d_a_bf16.safetensors"))?;
 	attn_dw_y.save_safetensors_file(output_path("attn_d_y_weights_f32.safetensors"))?;
+	for (name, tensor) in &input_grads {
+		tensor.save_safetensors_file(output_path(name))?;
+	}
 	ffn_f.save_safetensors_file(output_path("ffn_f_f8.safetensors"))?;
 	ffn_y.save_safetensors_file(output_path("ffn_y_f8.safetensors"))?;
 	ffn_f_backvec.save_safetensors_file(output_path("ffn_f_backvec_bf16.safetensors"))?;
@@ -515,6 +558,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\tattn_d_kv in {:.4} ms, {:.3} TOP/s", seconds * 1000.0, ops / seconds / 1e12);
 	let seconds = attn_dw_y_timer.elapsed_seconds()?;
 	println!("\tattn_d_y_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, attn_dw_y_ops / seconds / 1e12);
+	for (name, (timer, ops)) in [
+		(&projections.dx_q.name, dx_q_time), (&projections.dx_kv.name, dx_kv_time),
+		(&projections.dw_q.name, dw_q_time), (&projections.dw_kv.name, dw_kv_time),
+	] {
+		let seconds = timer.elapsed_seconds()?;
+		println!("\t{name} in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ops / seconds / 1e12);
+	}
 	let seconds = ffn_dw_y_timer.elapsed_seconds()?;
 	println!("\tffn_d_y_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ffn_dw_y_ops / seconds / 1e12);
 	let seconds = ffn_df_timer.elapsed_seconds()?;
@@ -532,6 +582,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("attn_d_temperature_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_gate_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_y_weights_f32.safetensors").display());
+	for (name, _) in &input_grads {
+		println!("\t{}", output_path(name).display());
+	}
 	println!("\t{}", output_path("ffn_d_f_weights_f32.safetensors").display());
 	println!("\t{}", output_path("ffn_d_x_bf16.safetensors").display());
 	println!("\t{}", output_path("ffn_f_backvec_bf16.safetensors").display());
@@ -854,32 +907,34 @@ fn create_ffn_df_kernel(
 		.map_err(|_| other_error("failed to generate ffn_d_f".to_owned()).into())
 }
 
-fn create_ffn_dw_f_kernel<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>>(
+fn create_input_dw_kernel<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>>(
 	device: Rc<CudaDevice>,
+	name: &str,
 	proj_outputs: usize,
 	model_dim: usize,
 	diagnostics: &mut Diagnostics,
 ) -> Result<gemm::GemmKernel<E>, Box<dyn std::error::Error>> {
 	create_weight_grad_kernel(
-		device, "ffn_d_f_weights", proj_outputs, model_dim, (DType::Bf16, DType::Int8),
-		ffn_input_grad_scale(model_dim), diagnostics,
+		device, name, proj_outputs, model_dim, (DType::Bf16, DType::Int8),
+		input_projection_grad_scale(model_dim), diagnostics,
 	)
 }
 
-fn create_ffn_dx_kernel(
+fn create_input_dx_kernel<const ADD: bool>(
 	device: Rc<CudaDevice>,
+	name: &str,
 	proj_outputs: usize,
 	model_dim: usize,
 	diagnostics: &mut Diagnostics,
-) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue>, Box<dyn std::error::Error>> {
+) -> Result<gemm::GemmKernel<gemm::ScaleEpilogue<ADD>>, Box<dyn std::error::Error>> {
 	let config = input_grad_config(proj_outputs, model_dim, DType::Bf16);
-	let scale = ffn_input_grad_scale(model_dim);
-	gemm::GemmKernel::new(device, "ffn_d_x", &config, &scale, diagnostics)
-		.map_err(|_| other_error("failed to generate ffn_d_x".to_owned()).into())
+	let scale = input_projection_grad_scale(model_dim);
+	gemm::GemmKernel::new(device, name, &config, &scale, diagnostics)
+		.map_err(|_| other_error(format!("failed to generate {name}")).into())
 }
 
-// Both projections decode one INT8 operand (X or W_f).
-fn ffn_input_grad_scale(model_dim: usize) -> gemm::ScaleConfig {
+// Q, KV and FFN input projections decode one INT8 operand (X or W).
+fn input_projection_grad_scale(model_dim: usize) -> gemm::ScaleConfig {
 	gemm::ScaleConfig {
 		inp_scale: gemm::Scale {
 			value: f64::inv_sqrt(model_dim as f64) / FIXED_I8_SCALE,

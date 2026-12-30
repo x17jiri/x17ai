@@ -49,7 +49,7 @@ namespace {
 	using Writer = b8::ScaledMatrixWriter<
 		b8::E4m3EvenOddStore, InputLoader::M, WeightLoader::K,
 	{% endif %}
-		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}) // {{writer.inp_scale_dscr}}
+		({{writer.inp_scale_val}}) * ({{writer.out_scale_val}}){% if add %}, true{% endif %} // {{writer.inp_scale_dscr}}
 	>;
 	{% else %}
 	static constexpr usize B_ROWS = {{b_rows.unwrap()}};

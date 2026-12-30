@@ -137,12 +137,16 @@ def pair_samples(rng: torch.Generator) -> dict[str, torch.Tensor]:
 def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) -> None:
 	"""Add state without changing the existing projection weight codes."""
 	directory = pair / branch
-	names = {"ffn": ("f", "y"), "attn": ("y",)}[branch]
+	names = {"ffn": ("f", "y"), "attn": ("q", "kv", "y")}[branch]
 	state = directory / "lion"
-	if state.exists():
-		raise FileExistsError(f"{state} already exists")
 	with TemporaryDirectory(dir=directory) as tmp:
 		for name in names:
+			# Older attention checkpoints already contain the output projection.
+			present = [(state / f"{name}_{kind}.safetensors").exists() for kind in ("remainder", "momentum")]
+			if all(present):
+				continue
+			if any(present):
+				raise ValueError(f"incomplete Lion state for {state}/{name}")
 			values = samples[f"{branch}/{name}"]
 			codes = load_file(str(directory / f"{name}.safetensors"))[name]
 			if codes.dtype != torch.int8 or codes.shape != values.shape:
@@ -158,7 +162,11 @@ def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) 
 			for kind, tensor in (("remainder", remainder), ("momentum", momentum)):
 				key = f"{name}_{kind}"
 				save_file({key: tensor}, str(Path(tmp) / f"{key}.safetensors"))
-		Path(tmp).rename(state)
+		if state.exists():
+			for path in Path(tmp).iterdir():
+				(state / path.name).hardlink_to(path)
+		else:
+			Path(tmp).rename(state)
 
 
 def add_projection_lion(output: Path, branch: str) -> None:
@@ -166,9 +174,6 @@ def add_projection_lion(output: Path, branch: str) -> None:
 	if config["FIXED_I8_SCALE"] != FIXED_I8_SCALE or config["pairs"] < 1:
 		raise ValueError("incompatible projection configuration")
 	last = output / f"layer_{config['pairs'] - 1}"
-	state = last / branch / "lion"
-	if state.exists():
-		raise FileExistsError(f"{state} already exists")
 	rng = torch.Generator(device="cpu").manual_seed(config["seed"])
 	for _ in range(config["pairs"] - 1):
 		pair_samples(rng)
@@ -243,7 +248,7 @@ if __name__ == "__main__":
 	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
-	extend.add_argument("--add-attn-lion", action="store_true", help="Add Lion state for the final attention output projection")
+	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for the final Q, KV and attention output projections")
 	extend.add_argument("--add-ffn-lion", action="store_true", help="Add Lion state for the final FFN of an existing stack")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
@@ -264,7 +269,7 @@ if __name__ == "__main__":
 		if args.add_ffn_lion or args.add_attn_lion:
 			branch = "ffn" if args.add_ffn_lion else "attn"
 			add_projection_lion(args.output, branch)
-			print(f"Added Lion state for the final {branch} projections to {args.output}")
+			print(f"Lion state ready for the final {branch} projections in {args.output}")
 			raise SystemExit(0)
 		if args.add_vocab:
 			add_vocab(args.output)

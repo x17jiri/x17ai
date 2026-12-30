@@ -38,6 +38,7 @@ pub struct BasicGemmWriterTemplate {
 #[derive(Template)]
 #[template(escape = "none", path = "basic_gemm/common.cuh")]
 pub struct BasicGemmCommonTemplate<'a> {
+	pub add: bool,
 	pub a_cols: usize,
 	pub b_rows: Option<NonZeroUsize>,
 	pub b_cols: usize,
