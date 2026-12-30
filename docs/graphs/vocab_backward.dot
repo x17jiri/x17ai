@@ -1,4 +1,4 @@
-// Production --lion graph, 64 layers. Edges are direct CUDA dependencies.
+// Production --lion graph, 56 layers. Edges are direct CUDA dependencies.
 // A -> B means B waits for A. The dashed node repeats the preceding launch.
 // Only kernel nodes are shown. Copy prerequisites are noted on the waiting kernel.
 // src/stack.rs, src/vocab.rs, src/device/cuda/attnres.rs
@@ -7,7 +7,7 @@
 digraph vocab_backward {
     graph [rankdir=TB bgcolor="white" pad=0.28 nodesep=0.35 ranksep=0.36
            dpi=160 labelloc=t fontname="Lato" fontcolor="#132E48"
-           label=<<FONT POINT-SIZE="23"><B>Vocabulary backward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Vocabulary head  ·  AttnRes depth 65</FONT><BR/> >];
+           label=<<FONT POINT-SIZE="23"><B>Vocabulary backward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Vocabulary head  ·  AttnRes depth 57</FONT><BR/> >];
     node [shape=box style="rounded,filled" fontname="Lato" fontsize=15
           penwidth=1.35 color="#4F80B4" fillcolor="#ECF4FE" fontcolor="#173F6A"
           margin="0.19,0.12" width=2.52];

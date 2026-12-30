@@ -210,18 +210,18 @@ and INT8 layer inputs are project choices. Validate their scales across depth.
 
 Store the FP32 queries in execution order in `model/attnres/attnres_q.safetensors`.
 Depth one has no query. Starting at depth two, forward and replay use
-row `depth - 2`. Row 0 feeds the first FFN. Row 63 mixes the embedding
-and all 64 layer outputs for the [vocabulary head](../src/vocab.rs).
+row `depth - 2`. Row 0 feeds the first FFN. Row 55 mixes the embedding
+and all 56 layer outputs for the [vocabulary head](../src/vocab.rs).
 This final mixture reuses the X
 workspace and needs no additional history slot.
 
 ```text
-History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
+History[0..56] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
   X_vocab, W_vocab (INT8 ×8), next-token IDs (u16)
     └─ forward_dx → loss (FP32 nats), L (FP32 base 2), dX (BF16)
-         ├─ optional AttnRes backward → final FFN dY (BF16), dQ[63] (FP32)
+         ├─ optional AttnRes backward → final FFN dY (BF16), dQ[55] (FP32)
          │    └─ FFN replay and backward → update W_y and W_f, dX (BF16)
-         │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
+         │         └─ AttnRes backward → last attention dY (BF16), dQ[54] (FP32)
          │              ├─ Replay AttnRes → X_attn (INT8 ×8) → Q, gate logits and KV
          │              ├─ Attention projection backward → dA (BF16)
          │              └─ Replay attention with Q, gate logits, KV and dA
@@ -280,8 +280,8 @@ another call consumes it.
 ### Folded offset for replay
 
 Starting at depth two, forward stores one FP32 value per query and token in
-`saved_m[depth - 2, token]`. Row 0 belongs to the first FFN and row 63 to
-the vocabulary head in the 64-layer stack. With base-2 scores, running maximum `m`
+`saved_m[depth - 2, token]`. Row 0 belongs to the first FFN and row 55 to
+the vocabulary head in the 56-layer stack. With base-2 scores, running maximum `m`
 and decoded E4M3 history values `Y_i`, compute
 
 ```text
@@ -296,30 +296,31 @@ RMS normalization cancels the common softmax denominator. The kernel
 adds epsilon to guard against a zero sum. Only the final store applies
 the INT8 scale of eight.
 
-At depths two and above, replay reads all source RRMS values and the saved offset, skips the running
-maximum and final RMS reduction, and rounds X to INT8. The different FP32
-operation order can change rounding near a quantization boundary.
-Backward can recover softmax probabilities by dividing the folded weights
-by their sum when needed.
+[AttnRes backward](backward.md#full-attnres-backward) uses the folded
+weights to reconstruct the mixture and compute gradients. The standalone
+cached replay also uses them to reconstruct INT8 X, skipping the running
+maximum and final RMS reduction. This changes the FP32 operation order and
+can change rounding near a quantization boundary. The training graph
+repeats the original forward computation for both branch inputs.
 
 ### Training with history and cached statistics
 
 Keep the embedding and layer outputs in E4M3 history, plus their per-token
-FP32 score multipliers. At 16,384 tokens and width 2,048, 64 layers plus the
-embedding take 2,080 MiB of codes and about 4 MiB of source statistics.
-The 64 rows of folded offsets use another 4 MiB. Reuse
+FP32 score multipliers. At 16,384 tokens and width 2,048, 56 layers plus the
+embedding take 1,824 MiB of codes and 3.5625 MiB of source statistics.
+The 56 rows of folded offsets use another 3.5 MiB. Reuse
 one workspace across layers for the normalized input and branch tensors.
 
 | Forward kernel | Initial pass | Recompute before backward |
 |---|---|---|
-| AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Use the folded offset for FFN replay and repeat forward arithmetic for attention |
+| AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Run the same kernel on the live history prefix for both FFN and attention |
 | Q and gate projections | Write Q and BF16 gate logits to scratch | Recompute both from X |
 | KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
 | Attention | Keep folded offsets, reuse A after the output projection | Replay A and compute G and dz in the epilogue |
 | FFN input projection | Write F, omit `backvec` | Also save both GeGLU factors |
 | Output projection | Append Y to history | Skip this projection |
 
-The 32 attention layers share one 32 MiB INT8 output buffer at 16,384
+The 28 attention layers share one 32 MiB INT8 output buffer at 16,384
 tokens and width 2,048. FFN backward borrows it for the FFN input while
 the vocabulary update reads X. Once that update finishes, attention
 backward can reuse X. Every attention layer follows the same replay
@@ -362,8 +363,11 @@ the 32 MiB E4M3 FFN activation uses the first half of the attention dA
 buffer. With backward disabled it uses the first half of vocabulary dX
 when the head is present.
 
-The standard model currently provides Lion state for the final pair.
-The [backward graph](graphs/attn_backward.png) shows its dependencies.
+The standard model keeps [Lion state](backward.md#resident-training-buffers)
+for all 28 pairs and the vocabulary head on the GPU during training.
+The [backward graph](graphs/attn_backward.png) shows the final attention
+layer. Its two input weight updates release the shared scratch for the
+preceding pair. Repeat through the first attention layer.
 With the standard test inputs, `cargo test --bin x17ai history_only_forward -- --ignored`
 compares KV, A and F byte for byte with and without the optional writes.
 It also compares in-place dZ against a separate BF16 output byte for byte.

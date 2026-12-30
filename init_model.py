@@ -195,19 +195,17 @@ def add_projection_lion(output: Path, branch: str) -> None:
 	config = json.loads((output / "config.json").read_text())
 	if config["FIXED_I8_SCALE"] != FIXED_I8_SCALE or config["pairs"] < 1:
 		raise ValueError("incompatible projection configuration")
-	last = output / f"layer_{config['pairs'] - 1}"
 	rng = torch.Generator(device="cpu").manual_seed(config["seed"])
-	for _ in range(config["pairs"] - 1):
-		pair_samples(rng)
-	samples = pair_samples(rng)
-	if branch == "attn":
-		gate_rng = torch.Generator(device="cpu").manual_seed(config["seed"] + 3)
-		for _ in range(config["pairs"]):
+	gate_rng = torch.Generator(device="cpu").manual_seed(config["seed"] + 3)
+	# Consume the original draws even for pairs that already have state.
+	for i in range(config["pairs"]):
+		samples = pair_samples(rng)
+		if branch == "attn":
 			samples["attn/gate"] = torch.randn(N_HEADS, MODEL_DIM, generator=gate_rng, dtype=torch.float32)
-	init_branch_lion(last, branch, samples)
+		init_branch_lion(output / f"layer_{i}", branch, samples)
 
 
-def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator, *, train: bool = False) -> None:
+def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator) -> None:
 	def save(name: str, tensor: torch.Tensor) -> None:
 		path = directory / f"{name}.safetensors"
 		save_file({path.stem: tensor}, str(path))
@@ -229,9 +227,8 @@ def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator, 
 	temperature = torch.zeros(N_HEADS, 1, dtype=torch.float32)
 	temperature[:N_LEARNED_HEADS] = 1.0
 	save("attn/temperature", temperature)
-	if train:
-		init_branch_lion(directory, "ffn", samples)
-		init_branch_lion(directory, "attn", samples)
+	init_branch_lion(directory, "ffn", samples)
+	init_branch_lion(directory, "attn", samples)
 
 
 def init_model(output: Path, layers: int, seed: int) -> None:
@@ -262,7 +259,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		gate_rng = torch.Generator(device="cpu").manual_seed(seed + 3)
 		for i in range(pairs):
-			init_pair(root / f"layer_{i}", rng, gate_rng, train=i == pairs - 1)
+			init_pair(root / f"layer_{i}", rng, gate_rng)
 		(root / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 		root.rename(output)
 
@@ -270,14 +267,14 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 if __name__ == "__main__":
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--output", type=Path, default=ROOT / "model")
-	parser.add_argument("--layers", type=int, default=64, help="Attention and FFN each count as one layer")
+	parser.add_argument("--layers", type=int, default=56, help="Attention and FFN each count as one layer (default: %(default)s)")
 	parser.add_argument("--seed", type=int, default=42)
 	extend = parser.add_mutually_exclusive_group()
 	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
-	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for the final attention projections and sinks")
-	extend.add_argument("--add-ffn-lion", action="store_true", help="Add Lion state for the final FFN of an existing stack")
+	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for all attention projections and sinks")
+	extend.add_argument("--add-ffn-lion", action="store_true", help="Add missing Lion state for all FFN projections")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
 	try:
@@ -297,7 +294,7 @@ if __name__ == "__main__":
 		if args.add_ffn_lion or args.add_attn_lion:
 			branch = "ffn" if args.add_ffn_lion else "attn"
 			add_projection_lion(args.output, branch)
-			print(f"Lion state ready for the final {branch} projections in {args.output}")
+			print(f"Lion state ready for all {branch} layers in {args.output}")
 			raise SystemExit(0)
 		if args.add_vocab:
 			add_vocab(args.output)

@@ -1,15 +1,15 @@
-// Production --lion graph, 64 layers. Edges are direct CUDA dependencies.
-// A -> B means B waits for A. Dashed nodes repeat launches from earlier graphs.
+// Production --lion graph, 56 layers. Edges are direct CUDA dependencies.
+// A -> B means B waits for A. Dashed nodes show launches outside this layer.
 // Only kernel nodes are shown. Copy prerequisites are noted on the waiting kernel.
 // src/stack.rs, src/layers.rs (AttnLayer), src/device/cuda/attn.rs
 // The vocabulary update releases X. AttnRes repeats forward arithmetic for exact INT8 codes.
 // add_dq returns reduce_sinks. The Q and gate GEMM waits for it and the last read of dY.
 // The Q and gate weight update and the KV input gradient can run concurrently.
-// The production graph currently ends at the two Lion weight updates.
+// Both input weight updates must finish before the preceding pair starts.
 digraph attn_backward {
     graph [rankdir=TB bgcolor="white" pad=0.28 nodesep=0.35 ranksep=0.36
            dpi=160 labelloc=t fontname="Lato" fontcolor="#132E48"
-           label=<<FONT POINT-SIZE="23"><B>Attention backward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Final pair  ·  AttnRes depth 63</FONT><BR/> >];
+           label=<<FONT POINT-SIZE="23"><B>Attention backward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Final pair  ·  AttnRes depth 55</FONT><BR/> >];
     node [shape=box style="rounded,filled" fontname="Lato" fontsize=15
           penwidth=1.35 color="#4F80B4" fillcolor="#ECF4FE" fontcolor="#173F6A"
           margin="0.19,0.12" width=3.0];
@@ -39,6 +39,8 @@ digraph attn_backward {
     attn_d_x_kv [label=<<B>KV input gradient</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_d_x_kv</FONT>>];
     attn_d_kv_weights_lion [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
         label=<<B>KV weight update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_d_kv_weights_lion</FONT>>];
+    attnres_backward [style="rounded,dashed,filled" fillcolor="#F6F7F9" color="#98A6B6" fontcolor="#45576B"
+        label=<<B>AttnRes backward for preceding FFN</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.backward</FONT>>];
 
     { rank=same; backward_lion; reduce_query; }
     { rank=same; attn_q_fwd; attn_gate_fwd; attn_kv_fwd; attn_d_a; }
@@ -56,4 +58,5 @@ digraph attn_backward {
     attn_d_x_qg -> attn_d_qg_weights_lion;
     { attn_d_x_qg attn_dkv } -> attn_d_x_kv;
     attn_d_x_kv -> attn_d_kv_weights_lion;
+    { attn_d_qg_weights_lion attn_d_kv_weights_lion } -> attnres_backward;
 }

@@ -1,15 +1,50 @@
 # Backward kernel status
 
+The [stack graph](../src/stack.rs) with `--lion` runs all 28 attention/FFN
+pairs forward. Backward starts at the [vocabulary head](graphs/vocab_backward.png),
+runs [FFN](graphs/ffn_backward.png) then [attention](graphs/attn_backward.png)
+for pairs 27 through 0, and stops at the first attention input gradient.
+Lion updates the vocabulary matrix, both FFN projections, the attention
+Q, gate, KV and output projections, and the attention sinks in GPU memory.
+The [remaining work](#remaining-work-for-full-attnres) includes updates
+for embeddings, AttnRes queries and temperatures.
+
+Both branches rerun the original AttnRes forward kernel on the live
+history prefix to reproduce their INT8 inputs exactly. AttnRes backward
+still uses the saved folded offsets to compute gradients.
+
+## Resident training buffers
+
+The default 56-layer model uses 16,384 tokens, width 2,048 and vocabulary
+size 32,768. The table counts shared allocations once. Projection and
+vocabulary optimizer state includes INT16 remainders and BF16 momentum.
+Sinks have FP32 masters and BF16 momentum.
+
+| GPU tensors | 56 layers (MiB) | 64 layers (MiB) |
+|---|---:|---:|
+| Parameters including both token tables | 902.05 | 1,012.63 |
+| Lion for all attention projections and sinks | 1,750.64 | 2,000.73 |
+| Lion for all FFN projections | 1,344.00 | 1,536.00 |
+| Lion for vocabulary projection | 256.00 | 256.00 |
+| E4M3 history, reused for gradients | 1,824.00 | 2,080.00 |
+| AttnRes and attention forward statistics | 224.06 | 256.06 |
+| Shared scratch, token IDs, loss and gradients | 480.88 | 480.94 |
+| **Total** | **6,781.63** | **7,622.36** |
+
+During a complete step on an 8 GiB RTX 3060 Ti, `nvidia-smi` reported a
+peak of 7,031 MiB used and 941 MiB free at 56 layers. At 64 layers it
+reported 7,907 MiB used and 65 MiB free. The driver reserved about 220 MiB.
+The default graph reuses scratch across pairs and keeps all 3,350.64 MiB
+of current optimizer state on the GPU. The budget excludes future optimizer
+state for embeddings, queries and temperatures. BF16 momentum for the
+embedding table alone would take another 128 MiB.
+
 ## FFN projections
 
-The [stack graph](../src/stack.rs) with `--lion` computes both weight
-gradients and the input gradient of the final FFN. It replays the FFN
-input from the live history prefix, then runs the input projection and
-GeGLU with the factor cache enabled. It skips the output projection.
-AttnRes consumes the FFN input gradient and produces the last attention
-layer's output gradient. Lion updates the vocabulary matrix, both
-projections of the final FFN and the Q, gate, KV and output projections and sinks
-of the final attention layer in GPU memory.
+The graph recomputes the input projection and GeGLU with the factor
+cache enabled. It skips the output projection during replay.
+AttnRes consumes the FFN input gradient and produces the preceding attention
+layer's output gradient.
 
 The [standalone runner](../src/main.rs) tests the two branches with the
 same input `X` and the same synthetic `d_y_bf16.safetensors` gradient.
@@ -107,9 +142,9 @@ All variants produced identical E4M3 activations F.
 
 ## Attention output projection
 
-The second AttnRes backward step rounds the gathered FP32 gradient directly
+The second AttnRes backward step in each pair rounds the gathered FP32 gradient directly
 to BF16. Each token's magnitude is already included in `dY`.
-The graph runs the following sequence for the last attention layer.
+The graph runs the following sequence for every attention layer.
 
 ```text
 AttnRes → X → Q, gate and KV projections ─┐
@@ -276,12 +311,13 @@ rows of one GPU allocation. The KV width stays 3968.
 
 The [graph](../src/stack.rs) reuses the vocabulary input buffer for X once
 the vocabulary update has finished reading it. AttnRes repeats the original
-forward calculation at depth 63 so that the INT8 input matches forward exactly.
+forward calculation at each depth so that the INT8 input matches forward exactly.
 X stays live through both input weight updates. After the output update has
 consumed dY and the sink reduction has finished, the Q and gate GEMM writes its
 BF16 input gradient into the former dY buffer. The KV GEMM adds its result
 there in the [epilogue](../cuda/gemm_b32.cuh), saving a 64 MiB intermediate
-and a separate sum. The graph currently stops at this complete attention dX.
+and a separate sum. Once both input weight updates finish, the preceding
+pair consumes this dX in AttnRes backward.
 
 Each weight GEMM uses the replayed X and waits for its own dX product to
 finish reading the original weights. The joint Q and gate update can run alongside KV dX.
@@ -394,14 +430,14 @@ when choosing the end of the learning rate schedule.
 ## Full AttnRes backward
 
 The [CUDA kernel](../cuda/attnres_bwd_f8.cuh) processes one depth per
-call. The [stack graph](../src/stack.rs) runs the last two steps with `--lion`.
-The vocabulary head supplies BF16 `dX[64]`. The first step produces BF16
-`dY[64]` for the final FFN and FP32 `dQ[63]` for the vocabulary query.
-The FFN supplies BF16 `dX[63]` for the second step, which produces `dQ[62]`
-and gathers BF16 `dY[63]` for the last attention layer from both receivers.
+call. The [stack graph](../src/stack.rs) runs depths 57 down to 2 with `--lion`.
+The vocabulary head supplies BF16 `dX[56]`. The first step produces BF16
+`dY[56]` for the final FFN and FP32 `dQ[55]` for the vocabulary query.
+The FFN supplies BF16 `dX[55]` for the second step, which produces `dQ[54]`
+and gathers BF16 `dY[55]` for the last attention layer from both receivers.
 The isolated test supplies independent upstream gradients at every depth.
 
-Number sources from the embedding at 0 to the final FFN at 64. Receiver
+Number sources from the embedding at 0 to the final FFN at 56. Receiver
 `j > 0` uses query row `j - 1` to mix sources `0..j` inclusive.
 Receiver 0 uses only the embedding. For one token, let `Y_i` be the
 decoded E4M3 source, `r_i = rrms_i / log2(e)` and `K_i = r_i × Y_i`.
@@ -449,7 +485,7 @@ remaining error. The current FP32 query and source gradients stay unchanged.
 
 At width 2,048, up to 512 blocks accumulate FP32 partial query gradients
 in 4 MiB of reusable scratch. A second kernel sums them in a fixed order
-into the 64 × 2,048 FP32 query gradient table (512 KiB). No additional
+into the 56 × 2,048 FP32 query gradient table (448 KiB). No additional
 history allocation is needed.
 
 ## Remaining work for Full AttnRes
@@ -464,8 +500,9 @@ cancel a factor.
 
 | Stage | Status and dependencies |
 |---|---|
-| Temperature | Gradients are available for the last attention layer. The optimizer update remains pending. |
-| Stack integration | **Partial.** The reverse loop covers pairs with loaded Lion state. The launcher loads only the final pair's state. Earlier pairs need optimizer storage. Embedding gradients and the query update after the sweep remain pending. |
+| Temperature | Each attention layer has its own FP32 gradient. The optimizer update remains pending. [Try one tenth of the base learning rate](../notes.md#attention-temperature-and-gradient-noise). |
+| AttnRes queries | The graph computes all 56 FP32 query gradients. Update the queries after the reverse sweep so earlier steps can still use their original values. |
+| Embedding | Run the depth-one AttnRes backward step, sum gradients for repeated token IDs and update the embedding table. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
@@ -572,12 +609,16 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   independent copies of the prepared pair. It checks that backward recovers
   the first attention output exactly after the second pair overwrote Q, KV
   and gate logits, and that both pairs produce query gradients.
-- `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice.
+- `cargo test --bin x17ai lion_all_pairs -- --ignored` runs the complete
+  sweep, samples momentum before and after the step for every pair and
+  checks every AttnRes query gradient.
+- `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice
+  with only the final pair enabled for backward so its scratch stays live.
   It checks the second Lion step for all six projection matrices of the
   final pair against the unfused FP32 gradients. It verifies sink masters,
   momentum and re-encoded INT8 sinks against a CPU reference, checks
   the regenerated `A`, reproduces `dA` with the old weights and compares
   G, dQG, dKV, dTemperature, sink gradients and full dX with direct launches. It also
-  checks the replayed attention input, sampled projection gradients
+  checks both replayed INT8 inputs byte for byte, sampled projection gradients
   against the actual inputs and BF16 gradients, both query gradients,
   both retired history slots and the last attention dY.

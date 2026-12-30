@@ -34,12 +34,14 @@ advance by 16,384 IDs. The stack launcher processes the first such sequence.
 
 Run `python init_model.py` from the repository root to create `model/`
 with seed 42. For another initialization, use a fresh destination such as
-`python init_model.py --layers 64 --seed 43 --output tmp/model_43`.
+`python init_model.py --layers 56 --seed 43 --output tmp/model_43`.
 The generator leaves existing directories untouched. The default generated
 weights are excluded from Git.
 
 Attention and FFN count as separate AttnRes layers. Each directory holds
-one pair, so the 64-layer stack uses `layer_0` through `layer_31`.
+one pair, so the default 56-layer stack uses `layer_0` through `layer_27`.
+Use `--layers` to choose another positive even layer count. The launcher
+reads the depth from the model and accepts existing 64-layer stacks.
 `model/config.json` records the dimensions, counts, scales and seed.
 Each file contains one tensor named after the file stem. The default
 layout follows the dimensions in `block.config.json`.
@@ -58,9 +60,9 @@ the old lookup kernel's rounding rule, preserving the bytes in history.
 Fresh models round the original floating-point samples directly to E4M3.
 
 `model/attnres/attnres_q.safetensors` holds all queries in one zero-initialized
-FP32 tensor of shape `[64, 2048]`. The first attention layer just normalizes
+FP32 tensor of shape `[56, 2048]`. The first attention layer just normalizes
 the embedding. For `layer_N`, row `2*N - 1` feeds attention when `N > 0`
-and row `2*N` feeds the FFN. Row 63 feeds the vocabulary projection.
+and row `2*N` feeds the FFN. Row 55 feeds the vocabulary projection.
 Run `python init_model.py --compact-queries` to drop the unused first
 row of a legacy query table. This preserves the order of the remaining rows.
 To extend an older stack with an embedding table, run
@@ -108,23 +110,23 @@ Restart the process after a device assertion. Use
 to time the lookup alone and verify every output row against the table.
 
 The [vocabulary head](src/vocab.rs) consumes the final AttnRes mixture of
-all 65 history entries. The graph keeps FP32 log-sum-exp and BF16 dX
+all 57 history entries. The graph keeps FP32 log-sum-exp and BF16 dX
 on the GPU and downloads 64 KiB of FP32 cross-entropy values.
 The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
-Append `--lion` to update the vocabulary matrix, both matrices of the
-final FFN and the last attention layer's Q, gate, KV and output projections
-and sinks. Each launch applies
+Append `--lion` to update the vocabulary matrix, both projections of every
+FFN, and the Q, gate, KV and output projections and sinks of every
+attention layer. Each launch applies
 one step per sequence with learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
 decay 0.1. Loss is measured before the update.
 The updated weights and optimizer state live in GPU memory and
 are discarded when the process exits.
 
-New models include optimizer state for the last pair. In the default
-stack, `layer_31/ffn/lion/` holds `f_remainder.safetensors`,
+New models include optimizer state for all pairs. In each pair,
+`layer_N/ffn/lion/` holds `f_remainder.safetensors`,
 `f_momentum.safetensors` and the corresponding `y_*` files.
-`layer_31/attn/lion/` holds the same pairs for `q`, `gate`, `kv` and `y`.
+`layer_N/attn/lion/` holds the same pairs for `q`, `gate`, `kv` and `y`.
 It also holds `sinks_master.safetensors` in FP32 and
 `sinks_momentum.safetensors` in BF16, with learned K rows followed by all V rows.
 For older models, run `python init_model.py --add-attn-lion` to add missing
@@ -137,9 +139,15 @@ from the current codes with zero remainder. Sink masters use the original
 unnormalized vectors for matching rows and decoded codes for changed rows.
 New momentum starts at zero. Existing complete optimizer pairs are preserved.
 
+The default 56-layer stack with 16,384 tokens uses about 6,782 MiB of
+[resident tensors](docs/backward.md#resident-training-buffers) with Lion.
+The 8 GiB RTX 3060 Ti had 941 MiB free during a training step.
+Run GPU tests one at a time.
+
 The graph runs [AttnRes backward](docs/backward.md#full-attnres-backward)
-through the final two queries. It replays the final FFN input and GeGLU,
-then runs the four FFN backward GEMMs with Lion fused into the two weight
+through all 56 queries. In each pair it reruns the original AttnRes forward
+kernel to recover the FFN input exactly, then replays the input projection
+and GeGLU. It runs the four FFN backward GEMMs with Lion fused into the two weight
 gradients. The graph reuses one 64 MiB BF16 buffer for vocabulary dX,
 FFN dY, FFN dX, attention dY and the Q + gate + KV input gradient. The E4M3 FFN activation shares the
 attention dA buffer. GeGLU replay saves BF16 factors in a 128 MiB buffer. Backward
@@ -152,7 +160,7 @@ input. The graph recomputes Q, gate logits and KV from X even for the last
 layer. Attention replay waits for these three projections and dA.
 Replay regenerates the gated INT8 output A, replaces dA with BF16 G
 in place and writes BF16 dz into the 64-column suffix of dQG. In parallel with
-the output weight update, the graph computes the last attention layer's
+the output weight update, the graph computes the current attention layer's
 BF16 query gradient (60 MiB), BF16 packed KV gradient (124 MiB) and
 FP32 per-head temperature gradients. The dQ kernel also sums learned sink
 gradients per block. A reduction kernel finishes those sums, handles the
@@ -161,12 +169,14 @@ Once the output update has read A and dY and the sink reduction has finished,
 Q and gate jointly write BF16 dX into the dY buffer and the KV
 projection adds to it in place. Each weight update uses X and starts
 after its dX product has read the old weights.
-After timing the graph, `--lion` reports the temperature and gradient ranges
-for the final attention layer's learned heads. Temperature parameters remain unchanged.
-Earlier layers remain frozen. A reuses the FFN replay input buffer.
+After both input weight updates finish, the preceding pair reuses the same
+scratch. The sweep ends at the first attention input gradient. Embeddings,
+AttnRes queries and temperatures remain unchanged. After timing the graph,
+`--lion` reports the temperature and gradient ranges for the final attention
+layer's learned heads. A reuses the FFN replay input buffer.
 The shared dA and G buffer takes 64 MiB. At the default dimensions
 the 3.75 MiB of learned sink partials reuse the 4 MiB AttnRes
-query reduction buffer. The FFN optimizer takes 48 MiB and the attention projection
+query reduction buffer. Per pair the FFN optimizer takes 48 MiB and the attention projection
 optimizer takes 62.5 MiB plus about 23 KiB for the sinks. The graph keeps no FP32 weight-gradient buffers.
 
 Run `cargo run -- --model model` to upload `tmp/block_torch/x_f8.safetensors`
@@ -181,11 +191,11 @@ targets the graph ends at the last FFN.
 
 [AttnLayer and FfnLayer](src/layers.rs) load the two subdirectories in
 each pair. The [stack launcher](src/stack.rs) loads the query matrix once
-and builds one CUDA graph. The default stack has 288 layer kernels
+and builds one CUDA graph. The default stack has 252 forward layer kernels
 and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
-download and optionally one vocabulary Lion kernel, two AttnRes backward steps
-(two kernels each), seven replay kernels, four FFN backward GEMMs,
+download and optionally one vocabulary Lion kernel. With Lion, each pair
+adds two AttnRes backward steps (two kernels each), seven replay kernels, four FFN backward GEMMs,
 six attention projection backward GEMMs, dQ, dKV and separate temperature and sink reductions.
 Each AttnRes node waits for the newest history slot. Q, gate and KV can
 run concurrently once their input is ready. Attention waits for all three
@@ -196,7 +206,7 @@ directly to slots `2*N + 1` and `2*N + 2` for pair `N`.
 The forward pass reuses scratch buffers and retains history, AttnRes
 score multipliers and offsets, KV normalization multipliers and folded
 attention offsets on the GPU.
-The normal graph skips the 1 GiB pinned attention cache and all transfers
+The normal graph skips the 896 MiB pinned attention cache and all transfers
 of the pre-projection head values. GeGLU skips the backward factors during
 the initial pass. The timer measures one
 synchronized graph launch including all transfers. Kernel compilation, graph setup,
@@ -313,8 +323,9 @@ Pass `AttnResArgs` with distinct FP32 `rrms[capacity, tokens]` and
 embedding with `rrms[0] / log2(e)` and skip the query and `saved_m`.
 Later depths read row `depth - 2` of the query matrix or accept a single
 query vector. Forward saves the folded offset in `saved_m[depth - 2]`.
-Call `replay(args)` with the original query and history prefix to
-reconstruct the normalized input.
+For standalone comparisons, `replay(args)` reconstructs the normalized
+input from cached statistics. The stack uses the original forward kernel
+for both FFN and attention to preserve INT8 rounding.
 
 ## Benchmark
 
