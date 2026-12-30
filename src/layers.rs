@@ -4,6 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use x17ai::Diagnostics;
+use x17ai::device::cpu::CPUDevice;
 use x17ai::device::cuda::graph::{CudaGraph, Node};
 use x17ai::device::cuda::{CudaDevice, attn, gemm};
 use x17ai::dtype::DType;
@@ -19,13 +20,14 @@ use super::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct AttnLayer {
-	pub q: Tensor,
+	pub qg: Tensor,
+	q: Tensor,
 	gate: Tensor,
 	pub kv: Tensor,
 	pub y: Tensor,
 	pub optimizer: Option<AttnOptimizer>,
-	sinks_k: Tensor,
-	sinks_v: Tensor,
+	pub sinks_k: Tensor,
+	pub sinks_v: Tensor,
 	pub temperature: Tensor,
 }
 
@@ -51,7 +53,9 @@ impl LionState {
 }
 
 pub struct AttnOptimizer {
-	pub q: LionState,
+	pub qg: LionState,
+	pub sink_master: Tensor,
+	pub sink_momentum: Tensor,
 	pub kv: LionState,
 	pub y: LionState,
 }
@@ -93,9 +97,9 @@ pub struct FfnScratch {
 
 /// The graph fuses both weight updates. The standalone runner exports FP32 dW.
 pub struct AttnInputBackward<E: gemm::GemmEpilogue> {
-	pub dx_q: gemm::GemmKernel<gemm::ScaleEpilogue>,
+	pub dx_qg: gemm::GemmKernel<gemm::ScaleEpilogue>,
 	pub dx_kv: gemm::GemmKernel<gemm::ScaleEpilogue<true>>,
-	pub dw_q: gemm::GemmKernel<E>,
+	pub dw_qg: gemm::GemmKernel<E>,
 	pub dw_kv: gemm::GemmKernel<E>,
 }
 
@@ -104,9 +108,9 @@ impl<E: gemm::GemmEpilogue<Config = gemm::ScaleConfig>> AttnInputBackward<E> {
 		let q = heads * HEAD_DIM;
 		let kv = q + ATTN_WIDTH;
 		Ok(Self {
-			dx_q: create_input_dx_kernel(device.clone(), "attn_d_x_q", q, dim, diag)?,
+			dx_qg: create_input_dx_kernel(device.clone(), "attn_d_x_qg", q + N_HEADS, dim, diag)?,
 			dx_kv: create_input_dx_kernel(device.clone(), "attn_d_x_kv", kv, dim, diag)?,
-			dw_q: create_input_dw_kernel(device.clone(), "attn_d_q_weights", q, dim, diag)?,
+			dw_qg: create_input_dw_kernel(device.clone(), "attn_d_qg_weights", q + N_HEADS, dim, diag)?,
 			dw_kv: create_input_dw_kernel(device.clone(), "attn_d_kv_weights", kv, dim, diag)?,
 		})
 	}
@@ -175,6 +179,26 @@ pub fn load_tensor(
 	Ok(tensor)
 }
 
+/// Keep independent files and forward views, but give both backward GEMMs one matrix.
+pub fn load_qg(
+	device: &Rc<CudaDevice>, q_path: &Path, gate_path: &Path,
+) -> Result<(Tensor, Tensor, Tensor)> {
+	let q = Tensor::from_safetensors_file(q_path, CPUDevice::new())?;
+	let gate = Tensor::from_safetensors_file(gate_path, CPUDevice::new())?;
+	let &[rows, dim] = q.shape() else {
+		return Err(invalid_data("Q must be a matrix".into()).into());
+	};
+	if q.dtype() != gate.dtype() || gate.shape() != [N_HEADS, dim] {
+		return Err(invalid_data(format!("incompatible Q and gate files {} and {}", q_path.display(), gate_path.display())).into());
+	}
+	let packed = Tensor::new_empty(&[rows + N_HEADS, dim], q.dtype(), device.clone())?;
+	let prefix = packed.rows(0..rows)?;
+	let suffix = packed.rows(rows..rows + N_HEADS)?;
+	prefix.copy_from_cpu(&q)?;
+	suffix.copy_from_cpu(&gate)?;
+	Ok((packed, prefix, suffix))
+}
+
 impl AttnKernels {
 	pub fn new(
 		device: &Rc<CudaDevice>,
@@ -215,9 +239,13 @@ impl AttnLayer {
 		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
 		let q_width = heads * HEAD_DIM;
 		let y_shape = [dim, ATTN_WIDTH];
+		let (qg, q, gate) = load_qg(device, &dir.join("q.safetensors"), &dir.join("gate.safetensors"))?;
+		if q.shape() != [q_width, dim] || q.dtype() != DType::Int8 {
+			return Err(invalid_data("unexpected Q and gate weights".into()).into());
+		}
 		let optimizer = if train {
 			let state = dir.join("lion");
-			for name in ["q", "kv", "y"] {
+			for name in ["q", "gate", "kv", "y"] {
 				if state.join(format!("{name}_remainder.safetensors")).is_file() {
 					continue;
 				}
@@ -225,8 +253,22 @@ impl AttnLayer {
 					"Missing {name} Lion state in {}. Run python init_model.py --add-attn-lion for this model", state.display(),
 				)).into());
 			}
+			let packed = |kind, dtype| -> Result<Tensor> {
+				let (t, _, _) = load_qg(device, &state.join(format!("q_{kind}.safetensors")),
+					&state.join(format!("gate_{kind}.safetensors")))?;
+				if t.shape() != qg.shape() || t.dtype() != dtype {
+					return Err(invalid_data(format!("invalid Q and gate {kind}")).into());
+				}
+				Ok(t)
+			};
+			let sinks = [heads + N_HEADS, HEAD_DIM];
 			Some(AttnOptimizer {
-				q: LionState::load(&state, "q_", device, [q_width, dim])?,
+				qg: LionState {
+					remainder: packed("remainder", DType::Int16)?,
+					momentum: packed("momentum", DType::Bf16)?,
+				},
+				sink_master: load_tensor(&state, "sinks_master", device, sinks, DType::F32)?,
+				sink_momentum: load_tensor(&state, "sinks_momentum", device, sinks, DType::Bf16)?,
 				kv: LionState::load(&state, "kv_", device, [q_width + ATTN_WIDTH, dim])?,
 				y: LionState::load(&state, "y_", device, y_shape)?,
 			})
@@ -234,8 +276,7 @@ impl AttnLayer {
 			None
 		};
 		Ok(Self {
-			q: i8("q", [q_width, dim])?,
-			gate: i8("gate", [N_HEADS, dim])?,
+			qg, q, gate,
 			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
 			y: i8("y", y_shape)?,
 			optimizer,
@@ -366,26 +407,26 @@ impl AttnLayer {
 		graph: &mut CudaGraph<'a>,
 		bwd: &'a AttnInputBackward<gemm::LionEpilogue>,
 		(x, x_ready): (&'a Tensor, Node),
-		(dq, q_ready): (&'a Tensor, Node),
+		(dqg, q_ready): (&'a Tensor, Node),
 		(dkv, kv_ready): (&'a Tensor, Node),
 		dx: &'a Tensor,
 	) -> Result<[Node; 2]> {
 		let opt = self.optimizer.as_ref()
 			.ok_or_else(|| invalid_data("attention input backward requires Lion state".into()))?;
-		let dx_q = graph.add_kernel(&bwd.dx_q, gemm::GemmArgs {
-			a: dq, b: &self.q, c: dx, extra: gemm::NoExtraArgs::new(),
+		let dx_qg = graph.add_kernel(&bwd.dx_qg, gemm::GemmArgs {
+			a: dqg, b: &self.qg, c: dx, extra: gemm::NoExtraArgs::new(),
 		}, &[q_ready, x_ready])?;
-		let dw_q = graph.add_kernel(&bwd.dw_q, gemm::GemmArgs {
-			a: dq, b: x, c: &self.q, extra: opt.q.args(None),
-		}, &[dx_q])?;
-		// Add the KV contribution in the epilogue. The gate contribution is still pending.
+		let dw_qg = graph.add_kernel(&bwd.dw_qg, gemm::GemmArgs {
+			a: dqg, b: x, c: &self.qg, extra: opt.qg.args(None),
+		}, &[dx_qg])?;
+		// The Q and gate terms are already in dX. Add the KV term in the epilogue.
 		let dx_kv = graph.add_kernel(&bwd.dx_kv, gemm::GemmArgs {
 			a: dkv, b: &self.kv, c: dx, extra: gemm::NoExtraArgs::new(),
-		}, &[kv_ready, dx_q])?;
+		}, &[kv_ready, dx_qg])?;
 		let dw_kv = graph.add_kernel(&bwd.dw_kv, gemm::GemmArgs {
 			a: dkv, b: x, c: &self.kv, extra: opt.kv.args(None),
 		}, &[dx_kv])?;
-		Ok([dw_q, dw_kv])
+		Ok([dw_qg, dw_kv])
 	}
 }
 

@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
-use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs};
+use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs, SinkLionArgs};
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResBackwardArgs, AttnResKernel, QUERY_BLOCKS};
 use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingKernel};
 use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
@@ -234,11 +234,12 @@ struct BackwardState {
 	attn_input: AttnInputBackward<x17ai::device::cuda::gemm::LionEpilogue>,
 	// Replay replaces BF16 dA with BF16 G in place.
 	attn_g: Tensor,
-	attn_dq: Tensor,
+	attn_dqg: Tensor,
 	attn_dkv: Tensor,
 	dt_partials: Tensor,
 	attn_dt: Tensor,
-	attn_dz: Tensor,
+	sink_partials: Tensor,
+	attn_dsinks: Tensor,
 	// Preserve projection operands before the graph reuses their buffers.
 	#[cfg(test)]
 	attn_dy: Tensor,
@@ -259,8 +260,9 @@ struct BackwardState {
 impl BackwardState {
 	fn attn_dq_args(&self) -> AttnDQArgs<'_> {
 		AttnDQArgs {
-			g: &self.attn_g, dq: &self.attn_dq, partials: &self.dt_partials,
-			d_temperature: &self.attn_dt,
+			g: &self.attn_g, dqg: &self.attn_dqg, partials: &self.dt_partials,
+			d_temperature: &self.attn_dt, sink_partials: &self.sink_partials,
+			d_sinks: &self.attn_dsinks, update_sinks: None,
 		}
 	}
 
@@ -335,21 +337,24 @@ impl ForwardState {
 			} else {
 				new_matrix(tokens, kv_width, DType::Bf16)?
 			};
-			let attn_dz = if partials.elems() == tokens * N_HEADS {
-				partials.view_dtype(DType::F32, &[tokens, N_HEADS])?
+			// AttnRes is done with its reduction scratch before dQ starts.
+			let rows = 2 * heads * (tokens / 64);
+			let sink_partials = if rows * HEAD_DIM <= partials.elems() {
+				partials.prefix(&[rows, HEAD_DIM])?
 			} else {
-				new_matrix(tokens, N_HEADS, DType::F32)?
+				new_matrix(rows, HEAD_DIM, DType::F32)?
 			};
 			Some(BackwardState {
 				dq: new_matrix(count - 1, dim, DType::F32)?,
 				partials,
 				ffn,
 				attn_g: new_matrix(tokens, ATTN_WIDTH, DType::Bf16)?,
-				attn_dq: new_matrix(tokens, heads * HEAD_DIM, DType::Bf16)?,
+				attn_dqg: new_matrix(tokens, heads * HEAD_DIM + N_HEADS, DType::Bf16)?,
 				attn_dkv,
 				dt_partials: new_matrix(heads, tokens / 16, DType::F32)?,
 				attn_dt: new_matrix(N_HEADS, 1, DType::F32)?,
-				attn_dz,
+				sink_partials,
+				attn_dsinks: new_matrix(heads + N_HEADS, HEAD_DIM, DType::F32)?,
 				attn_projection: AttnProjectionBackward::new(device, dim, diag)?,
 				attn_input: AttnInputBackward::new(device, dim, heads, diag)?,
 				#[cfg(test)]
@@ -512,13 +517,19 @@ impl ForwardState {
 				// attention layers will need to replay their input projections.
 				let (replay, updated) = attn.add_output_backward(
 					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
-					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dz: &bwd.attn_dz }, dy,
+					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dqg: &bwd.attn_dqg }, dy,
 				)?;
 				// The output update, dQ and dKV all read replay results independently.
 				let cache = self.cache.last().unwrap();
 				let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
+				let opt = attn.optimizer.as_ref().unwrap();
 				let dq = kernels.attn.attention.add_dq(
-					&mut graph, args, bwd.attn_dq_args(), &[replay],
+					&mut graph, args, AttnDQArgs {
+						update_sinks: Some(SinkLionArgs {
+							master: &opt.sink_master, momentum: &opt.sink_momentum, params: super::LION,
+						}),
+						..bwd.attn_dq_args()
+					}, &[replay],
 				)?;
 				let dkv = kernels.attn.attention.add_dkv(
 					&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
@@ -534,7 +545,7 @@ impl ForwardState {
 					&mut graph, AttnResArgs { output: x, ..mix(model.config.layers - 1).0 }, &[updated],
 				)?;
 				attn.add_input_backward(
-					&mut graph, &bwd.attn_input, (x, x_ready), (&bwd.attn_dq, dq), (&bwd.attn_dkv, dkv), &head.grad,
+					&mut graph, &bwd.attn_input, (x, x_ready), (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv), &head.grad,
 				)?;
 			}
 		}
@@ -590,7 +601,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 		);
 		if let Some(bwd) = &state.backward {
 			println!(
-				"Applied one Lion step to the vocabulary, final FFN and final attention Q, KV and output projections in memory. Reported loss precedes the update."
+				"Applied one Lion step to the vocabulary, final FFN and final attention Q, gate, KV, output projection and sinks in memory. Reported loss precedes the update."
 			);
 			// Only the learned heads contribute. Read these small vectors outside graph timing.
 			let heads = model.config.learned_heads();
@@ -857,8 +868,9 @@ fn vocab_fixture() -> Result<()> {
 	let opt = layer.optimizer.as_ref().unwrap();
 	let params = [
 		(&attn.y, &attn_opt.y), (&layer.y, &opt.y), (&layer.f, &opt.f),
-		(&attn.q, &attn_opt.q), (&attn.kv, &attn_opt.kv),
+		(&attn.qg, &attn_opt.qg), (&attn.kv, &attn_opt.kv),
 	];
+	let initial_sinks = [attn.sinks_k.copy_to_cpu()?, attn.sinks_v.copy_to_cpu()?];
 	let initial_codes = params.iter().map(|(w, _)| w.copy_to_cpu()).collect::<std::result::Result<Vec<_>, _>>()?;
 	device.synchronize()?;
 	exec.launch()?;
@@ -880,8 +892,13 @@ fn vocab_fixture() -> Result<()> {
 		Ok(result)
 	};
 	let before = snapshot()?;
+	let old_sinks = [attn.sinks_k.copy_to_cpu()?, attn.sinks_v.copy_to_cpu()?];
+	let old_master = attn_opt.sink_master.copy_to_cpu()?;
+	let old_momentum = attn_opt.sink_momentum.copy_to_cpu()?;
+	device.synchronize()?;
 	// With zero initial remainders the first step can leave all INT8 codes unchanged.
-	let changed = initial_codes.iter().zip(&before).any(|(old, step)| codes(old) != codes(&step[0]));
+	let changed = initial_codes.iter().zip(&before).any(|(old, step)| codes(old) != codes(&step[0]))
+		|| initial_sinks.iter().zip(&old_sinks).any(|(old, step)| codes(old) != codes(step));
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;
 	exec.launch()?;
 	let next_loss = head.mean_loss();
@@ -890,6 +907,13 @@ fn vocab_fixture() -> Result<()> {
 	assert_eq!(codes(&output) != last_y, changed, "unexpected final FFN output on replay");
 	drop(exec);
 	let after = snapshot()?;
+	let next_sinks = [attn.sinks_k.copy_to_cpu()?, attn.sinks_v.copy_to_cpu()?];
+	let next_master = attn_opt.sink_master.copy_to_cpu()?;
+	let next_momentum = attn_opt.sink_momentum.copy_to_cpu()?;
+	device.synchronize()?;
+	// Restore the second launch's input codes for the direct replay.
+	attn.sinks_k.copy_from_cpu(&old_sinks[0])?;
+	attn.sinks_v.copy_from_cpu(&old_sinks[1])?;
 
 	// Both AttnRes steps write a query gradient and retire a history slot.
 	let last = model.config.layers;
@@ -945,10 +969,10 @@ fn vocab_fixture() -> Result<()> {
 	let replayed = &bwd.attn_a;
 	head.grad.copy_from_cpu(dy)?;
 	let graph_g = bwd.attn_g.copy_to_cpu()?;
-	let graph_dq = bwd.attn_dq.copy_to_cpu()?;
+	let graph_dq = bwd.attn_dqg.copy_to_cpu()?;
 	let graph_dkv = bwd.attn_dkv.copy_to_cpu()?;
 	let graph_dt = bwd.attn_dt.copy_to_cpu()?;
-	let graph_dz = bwd.attn_dz.copy_to_cpu()?;
+	let graph_dsinks = bwd.attn_dsinks.copy_to_cpu()?;
 	kernels.attn.attention.launch(attn.attention_args(&state.attn_scratch, None))?;
 	let forward = a.copy_to_cpu()?;
 	// Reproduce dA using the codes from just before the second launch.
@@ -960,21 +984,21 @@ fn vocab_fixture() -> Result<()> {
 	})?;
 	kernels.attn.attention.replay(
 		attn.attention_args(&state.attn_scratch, None),
-		AttnReplayArgs { da: &da, g: &bwd.attn_g, dz: &bwd.attn_dz },
+		AttnReplayArgs { da: &da, g: &bwd.attn_g, dqg: &bwd.attn_dqg },
 	)?;
 	let cache = state.cache.last().unwrap();
 	let args = attn.attention_args(&state.attn_scratch, Some(&cache.saved_m));
 	kernels.attn.attention.dq(args, bwd.attn_dq_args())?;
 	kernels.attn.attention.dkv(args, bwd.attn_dkv_args(cache, dim))?;
-	let direct_dq = bwd.attn_dq.copy_to_cpu()?;
+	let direct_dq = bwd.attn_dqg.copy_to_cpu()?;
 	let direct_dkv = bwd.attn_dkv.copy_to_cpu()?;
 	let direct_dt = bwd.attn_dt.copy_to_cpu()?;
 	let direct_g = bwd.attn_g.copy_to_cpu()?;
-	let direct_dz = bwd.attn_dz.copy_to_cpu()?;
+	let direct_dsinks = bwd.attn_dsinks.copy_to_cpu()?;
 	device.synchronize()?;
 	assert!(codes(replayed) == codes(&forward), "attention replay changed A");
 	for (name, graph, direct) in [
-		("G", &graph_g, &direct_g), ("dQ", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
+		("G", &graph_g, &direct_g), ("dQG", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
 	] {
 		assert_eq!(graph.dtype(), DType::Bf16);
 		assert!(words(graph) == words(direct), "{name} differs between graph and direct launches");
@@ -984,29 +1008,31 @@ fn vocab_fixture() -> Result<()> {
 	assert_eq!(floats(&graph_dt), floats(&direct_dt));
 	assert!(floats(&graph_dt).iter().all(|x| x.is_finite()));
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
-	assert!(floats(&graph_dz) == floats(&direct_dz) && floats(&graph_dz).iter().any(|&v| v != 0.0));
+	assert_eq!(floats(&graph_dsinks), floats(&direct_dsinks));
+	assert!(floats(&graph_dsinks).iter().all(|v| v.is_finite()));
+	assert!(floats(&graph_dsinks).iter().any(|&v| v != 0.0));
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
 	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
 
 	// The graph reuses A for X and dY for dX. Reproduce the sum with the pre-update weights.
 	a.copy_from_cpu(&attn_x)?;
-	let ref_q = super::create_input_dw_kernel(device.clone(), "attn_d_q_weights", attn.q.size(0), dim, &mut diag)?;
+	let ref_q = super::create_input_dw_kernel(device.clone(), "attn_d_qg_weights", attn.qg.size(0), dim, &mut diag)?;
 	let ref_kv = super::create_input_dw_kernel(device.clone(), "attn_d_kv_weights", attn.kv.size(0), dim, &mut diag)?;
-	let dw_q = weight_gradient(&ref_q, &bwd.attn_dq, a, &attn.q)?;
+	let dw_q = weight_gradient(&ref_q, &bwd.attn_dqg, a, &attn.qg)?;
 	let dw_kv = weight_gradient(&ref_kv, &bwd.attn_dkv, a, &attn.kv)?;
-	let old_q = Tensor::new_empty(attn.q.shape(), DType::Int8, device.clone())?;
+	let old_q = Tensor::new_empty(attn.qg.shape(), DType::Int8, device.clone())?;
 	let old_kv = Tensor::new_empty(attn.kv.shape(), DType::Int8, device.clone())?;
 	old_q.copy_from_cpu(&before[3][0])?;
 	old_kv.copy_from_cpu(&before[4][0])?;
-	bwd.attn_input.dx_q.launch(gemm::GemmArgs {
-		a: &bwd.attn_dq, b: &old_q, c: &head.grad, extra: gemm::NoExtraArgs::new(),
+	bwd.attn_input.dx_qg.launch(gemm::GemmArgs {
+		a: &bwd.attn_dqg, b: &old_q, c: &head.grad, extra: gemm::NoExtraArgs::new(),
 	})?;
 	bwd.attn_input.dx_kv.launch(gemm::GemmArgs {
 		a: &bwd.attn_dkv, b: &old_kv, c: &head.grad, extra: gemm::NoExtraArgs::new(),
 	})?;
 	let direct_dx = head.grad.copy_to_cpu()?;
 	device.synchronize()?;
-	assert!(words(&direct_dx) == words(&graph_dx), "Q + KV dX differs between graph and direct launches");
+	assert!(words(&direct_dx) == words(&graph_dx), "Q + gate + KV dX differs between graph and direct launches");
 
 	let dy = bwd.ffn_dy;
 	let f = bwd.ffn_f;
@@ -1031,6 +1057,44 @@ fn vocab_fixture() -> Result<()> {
 		unsafe { std::slice::from_raw_parts(t.device_ptr().as_ptr::<i16>(), t.elems()) }
 	}
 	let lion = super::LION;
+	// Independently differentiate each sink's master RMSNorm and verify the Lion
+	// update, including re-encoding K and both V scales for the next forward.
+	let bf = |t: &Tensor, i: usize| f32::from_bits((words(t)[i] as u32) << 16);
+	let learned = model.config.learned_heads();
+	for row in 0..learned + N_HEADS {
+		let base = row * HEAD_DIM;
+		let slice = |t: &Tensor| floats(t)[base..base+HEAD_DIM].to_vec();
+		let w = slice(&old_master);
+		let d = slice(&graph_dsinks);
+		let next = slice(&next_master);
+		let rrms = |x: &[f32]| {
+			(x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / HEAD_DIM as f64 + L2_NORM_EPS).sqrt().recip()
+		};
+		let r = rrms(&w);
+		let proj = w.iter().zip(&d).map(|(&a, &b)| f64::from(a)*f64::from(b)).sum::<f64>()
+			* r*r / HEAD_DIM as f64;
+		let (table, offset, scale) = if row < learned {
+			(0, base, K_I8_SCALE)
+		} else {
+			(1, base - learned*HEAD_DIM, if row < 2*learned { FIXED_I8_SCALE } else { ATTN_OUT_I8_SCALE })
+		};
+		let encode = scale * rrms(&next);
+		for j in 0..HEAD_DIM {
+			let grad = (r * (f64::from(d[j]) - proj*f64::from(w[j]))) as f32;
+			let prev = bf(&old_momentum, base+j);
+			let expected = lion.beta2 * prev + (1.0 - lion.beta2) * grad;
+			let actual = bf(&next_momentum, base+j);
+			let tol = 0.004 * expected.abs() + 1e-7 * (d[j].abs() + grad.abs()) + 1e-12;
+			assert!((actual - expected).abs() <= tol, "sink momentum {row}/{j}: {actual} vs {expected}");
+			let u = lion.beta1 * prev + (1.0 - lion.beta1) * grad;
+			let sign = if u == 0.0 { 0.0 } else { u.signum() };
+			let expected = w[j] - lion.lr * (sign + lion.decay*w[j]);
+			assert!((next[j] - expected).abs() < 1e-6, "sink master {row}/{j}");
+			let code = f64::from(next[j]) * encode;
+			assert!((f64::from(codes(&next_sinks[table])[offset+j]) - code).abs() <= 0.50001,
+				"sink quantization {row}/{j}");
+		}
+	}
 	for ((old, new), dw) in before.iter().zip(&after).zip(&gradients) {
 		let master = |w: &[Tensor; 3], i: usize| {
 			i32::from(codes(&w[0])[i]) * 65536 + i32::from(words(&w[1])[i])

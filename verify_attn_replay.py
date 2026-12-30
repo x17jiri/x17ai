@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from block_utils import ATTN_WIDTH, HEAD_DIM, N_HEADS, N_INPUTS, N_LEARNED_HEADS
+from block_utils import ATTN_WIDTH, HEAD_DIM, N_HEADS, N_INPUTS, N_LEARNED_HEADS, Q_WIDTH
 from verify_tensor import load_safetensor
 
 
@@ -27,7 +27,7 @@ def verify() -> None:
 	da = load("attn_d_a_bf16", ATTN_WIDTH, torch.bfloat16).view(shape)
 	logits = load("attn_gate_bf16", N_HEADS, torch.bfloat16)
 	g = load("attn_g_bf16", ATTN_WIDTH, torch.bfloat16).view(shape)
-	dz = load("attn_d_gate_f32", N_HEADS, torch.float32)
+	dz = load("attn_d_qg_bf16", Q_WIDTH + N_HEADS, torch.bfloat16)[:, Q_WIDTH:]
 	h = torch.from_file("tmp/block_torch/attn_norm_f32.bin", size=a.numel(), dtype=torch.float32).view(shape)
 	# H is the independent PyTorch forward result before sigmoid and INT8 rounding.
 	# Applying RMSNorm at H gives the projection in G. The original reciprocal
@@ -58,7 +58,7 @@ def verify() -> None:
 	for (branch, name), (error, norm) in stats.items():
 		relative = (error / norm) ** 0.5
 		print(f"Attention replay {branch} {name} relative error {relative:.6g}")
-		if not relative < (0.002 if name == "G" else 0.001):
+		if not relative < 0.002:
 			raise ValueError(f"unexpected {branch} {name} error")
 
 

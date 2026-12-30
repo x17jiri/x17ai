@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Check Q and packed KV projection gradients using the stored attention gradients."""
+"""Check joint Q and gate and packed KV projection gradients using the stored attention gradients."""
 
 import math
 from pathlib import Path
 
 import torch
 
-from block_utils import KV_WIDTH, MODEL_DIM, N_INPUTS, Q_WIDTH, load_tensor
+from block_utils import KV_WIDTH, MODEL_DIM, N_HEADS, N_INPUTS, Q_WIDTH, load_tensor
 from verify_tensor import check_weight_gradient, load_safetensor
 
 
@@ -14,10 +14,10 @@ def verify() -> None:
 	root = Path("tmp/block_rust")
 	x = load_tensor("x_i8.safetensors", N_INPUTS, MODEL_DIM).float().requires_grad_()
 
-	def projection(name, width):
+	def projection(name, width, packed, cols):
 		w = load_tensor(f"attn_{name}_weights_i8.safetensors", width, MODEL_DIM).float().requires_grad_()
-		grad = load_safetensor(root / f"attn_d_{name}_bf16.safetensors")
-		dw = load_safetensor(root / f"attn_d_{name}_weights_f32.safetensors")
+		grad = load_safetensor(root / f"attn_d_{packed}_bf16.safetensors")[:, cols]
+		dw = load_safetensor(root / f"attn_d_{packed}_weights_f32.safetensors")[cols]
 		# The packed dKV already includes RMSNorm backward for K and positional V.
 		y = (x @ w.T) / math.sqrt(MODEL_DIM)
 		dx, = torch.autograd.grad(y, x, grad_outputs=grad.float(), retain_graph=True)
@@ -34,13 +34,14 @@ def verify() -> None:
 		if not error < tolerance:
 			raise ValueError(f"{name} exceeds BF16 rounding tolerance")
 
-	dx_q = projection("q", Q_WIDTH)
-	dx_kv = projection("kv", KV_WIDTH)
-	stored_q = load_safetensor(root / "attn_d_x_q_bf16.safetensors")
-	combined = load_safetensor(root / "attn_d_x_qkv_bf16.safetensors")
-	check_dx("Attention dX from Q", stored_q, dx_q, 0.002)
-	check_dx("Attention KV accumulation", combined, stored_q.float() + dx_kv, 0.002)
-	check_dx("Attention dX from Q and KV", combined, dx_q + dx_kv, 0.003)
+	dx_q = projection("q", Q_WIDTH, "qg", slice(Q_WIDTH))
+	dx_gate = projection("gate", N_HEADS, "qg", slice(Q_WIDTH, None))
+	dx_kv = projection("kv", KV_WIDTH, "kv", slice(None))
+	stored_qg = load_safetensor(root / "attn_d_x_qg_bf16.safetensors")
+	combined = load_safetensor(root / "attn_d_x_bf16.safetensors")
+	check_dx("Attention dX from Q and gate", stored_qg, dx_q + dx_gate, 0.002)
+	check_dx("Attention KV accumulation", combined, stored_qg.float() + dx_kv, 0.002)
+	check_dx("Attention dX from Q, gate and KV", combined, dx_q + dx_gate + dx_kv, 0.003)
 
 
 if __name__ == "__main__":

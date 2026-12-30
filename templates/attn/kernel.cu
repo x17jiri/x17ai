@@ -5,6 +5,7 @@
 //------------------------------------------------------------------------------
 
 #include "common.cuh"
+#include "../../../cuda/attn_d_sinks.cuh"
 
 extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
 void kernel(
@@ -55,9 +56,9 @@ extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
 void attn_dq(
 	usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
 	const f32 *temperature, const f32 *saved_m, const bf16 *g,
-	bf16 *dq, f32 *partials, usize window
+	bf16 *dqg, f32 *partials, f32 *sinks, usize window
 ) {
-	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, dq, partials, window);
+	DQ::run(tokens, q, kv, sink_k, sink_v, temperature, saved_m, g, dqg, partials, sinks, window);
 }
 
 extern "C" X17_KERNEL(Kernel::THREADS_PER_BLOCK)
@@ -78,4 +79,13 @@ void reduce_temperature(usize count, const f32 *partials, f32 *dt) {
 		X17_UNROLL for (usize d = 16; d > 0; d >>= 1) sum += shuffle_xor_sync(sum, d);
 	}
 	if (threadIdx.x == 0) dt[h] = sum;
+}
+
+extern "C" X17_KERNEL(32)
+void reduce_sinks(
+	usize blocks, usize tokens, const f32 *partials, const bf16 *g, f32 *grad,
+	FixedI8 *sink_k, FixedI8 *sink_v, f32 *master, bf16 *momentum, Lion lion
+) {
+	AttnDSinks<HEAD_DIM, LEARNED_HEADS, O_STRIDE, QK_SCALE / b8::FIXED_I8_SCALE, OUT_SCALE, RMS_EPS>
+		::run(blocks, tokens, partials, g, grad, sink_k, sink_v, master, momentum, lion);
 }

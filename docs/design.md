@@ -73,23 +73,24 @@ GEMM updates the decoded weights with [Lion](backward.md#fused-lion-update).
 
 ### Attention input projection backward
 
-The attention kernels supply full-magnitude BF16 `dQ` and packed `dKV`.
-The latter already includes the RMSNorm derivatives for learned K and
-positional V. Let `X`, `W_q` and `W_kv` be the stored INT8 codes and
-`s = 1 / (8 × sqrt(MODEL_DIM))`.
+Replay writes the BF16 gate-logit gradients into the last 64 columns
+of `dQG = [dQ | dz]`. The query kernel fills the first 1920 columns.
+The Q and gate weights occupy consecutive rows of `W_qg` on the GPU.
+Forward still uses two independent projections. Packed `dKV` already
+includes the RMSNorm derivatives for learned K and positional V.
+With X and weights in INT8 codes, use `s = 1 / (8 × sqrt(MODEL_DIM))`.
 
 ```text
-attn_d_x_q         dX   = BF16(s × (dQ @ W_q))
-attn_d_x_kv        dX   = BF16(dX + s × (dKV @ W_kv))
-attn_d_q_weights   dW_q  = s × (dQᵀ @ X)
+attn_d_x_qg        dX    = BF16(s × (dQG @ W_qg))
+attn_d_x_kv        dX    = BF16(dX + s × (dKV @ W_kv))
+attn_d_qg_weights  dW_qg = s × (dQGᵀ @ X)
 attn_d_kv_weights  dW_kv = s × (dKVᵀ @ X)
 ```
 
 The four GEMMs convert the INT8 operand to BF16 and accumulate in FP32.
-The KV epilogue adds the stored Q contribution before rounding the sum.
-Each [Lion update](backward.md#q-and-kv-input-projections) follows the
-last read of its own old weights. The gate projection still needs to
-add its contribution to dX before the next AttnRes backward step.
+The KV epilogue adds the stored Q and gate contribution before rounding the sum.
+Each [Lion update](backward.md#attention-input-projections) follows the
+last read of its own old weights.
 
 ### FFN output weight gradient
 
@@ -222,10 +223,11 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          │    └─ FFN replay and backward → update W_y and W_f, dX (BF16)
          │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
          │              └─ Attention projection backward → dA (BF16)
-         │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (FP32)
+         │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (BF16)
          │                        ├─ A and dY → update W_y → replay AttnRes → X_attn (INT8 ×8)
          │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
-         │                        │    └─ dQ, W_q, X_attn → write dX (BF16), update W_q
+         │                        │    ├─ sink partials and positional G → update sink K and V
+         │                        │    └─ [dQ | dz], W_qg, X_attn → write dX (BF16), update W_qg
          │                        └─ G, Q, KV, offsets and kv_rrms → packed dKV (BF16)
          │                             └─ dKV, W_kv, X_attn → add to dX (BF16), update W_kv
          └─ optional backward_lion using X_vocab, W_vocab, targets and L
@@ -327,8 +329,9 @@ backward](backward.md#attention-backward-precision). It regenerates A
 with the forward rounding path and leaves the original folded offsets
 unchanged. Positional heads read V from the appropriate lag or sink.
 Replay replaces BF16 dA with BF16 G in place. At the default dimensions
-they share a 64 MiB buffer and
-FP32 dz reuses the AttnRes query reduction workspace. The [attention
+they share a 64 MiB buffer. BF16 dz occupies 2 MiB of the 62 MiB dQG
+matrix. The [sink partials](backward.md#sink-gradients) reuse the AttnRes
+query reduction workspace. The [attention
 query kernel](backward.md#attention-query-and-temperature-gradients) reads
 G directly. It writes 60 MiB of BF16 query
 gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
@@ -346,7 +349,7 @@ reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
 replaces each retired history slot with G in E4M3 at RMS 8. Its cached
 key multiplier becomes the FP32 decode scale. A shared 64 MiB BF16
 buffer holds vocabulary dX, FFN dY, FFN dX, attention dY and the combined
-Q and KV input gradient in sequence.
+Q, gate and KV input gradient in sequence.
 The 128 MiB dZ workspace later holds the 124 MiB packed dKV. During training,
 the 32 MiB E4M3 FFN activation uses the first half of the attention dA
 buffer. With backward disabled it uses the first half of vocabulary dX

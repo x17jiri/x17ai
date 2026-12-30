@@ -18,7 +18,7 @@ use crate::tensor::Tensor;
 use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
 use super::graph::{CudaGraph, Direct, GraphKernel, LaunchTarget, Node};
-use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
+use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, lion::Lion, tensor_check};
 
 //--------------------------------------------------------------------------------------------------
 
@@ -300,7 +300,8 @@ impl AttnKernel {
 		&self, args: AttnKernelArgs, gradients: AttnDQArgs,
 	) -> Result<(), ErrPack<TensorOpError>> {
 		self.launcher.submit_dq(args, gradients, Direct)?;
-		self.launcher.reduce_temperature(gradients, Direct)
+		self.launcher.reduce_temperature(gradients, Direct)?;
+		self.launcher.reduce_sinks(args, gradients, Direct)
 	}
 
 	pub fn add_dq<'a>(
@@ -308,7 +309,8 @@ impl AttnKernel {
 		gradients: AttnDQArgs<'a>, deps: &[Node],
 	) -> Result<Node, ErrPack<TensorOpError>> {
 		let ready = self.launcher.submit_dq(args, gradients, (&mut *graph, deps))?;
-		self.launcher.reduce_temperature(gradients, (graph, &[ready][..]))
+		let temp = self.launcher.reduce_temperature(gradients, (&mut *graph, &[ready][..]))?;
+		self.launcher.reduce_sinks(args, gradients, (graph, &[temp][..]))
 	}
 
 	pub fn dkv(
@@ -407,16 +409,28 @@ pub struct AttnReplayArgs<'a> {
 	pub da: &'a Tensor,
 	/// BF16 projected gradient in receiver order. May overwrite da in place.
 	pub g: &'a Tensor,
-	/// FP32 gradient of the BF16 logits [tokens, n_heads].
-	pub dz: &'a Tensor,
+	/// Only the last n_heads columns of the shared BF16 [dQ | dz] are written here.
+	pub dqg: &'a Tensor,
+}
+
+#[derive(Clone, Copy)]
+pub struct SinkLionArgs<'a> {
+	pub master: &'a Tensor,
+	pub momentum: &'a Tensor,
+	pub params: Lion,
 }
 
 #[derive(Clone, Copy)]
 pub struct AttnDQArgs<'a> {
 	/// Decoded BF16 projected gradient from replay.
 	pub g: &'a Tensor,
-	/// Decoded BF16 gradient of Q, in the same layout as Q.
-	pub dq: &'a Tensor,
+	/// Write dQ into the prefix and preserve the BF16 gate derivatives from replay.
+	pub dqg: &'a Tensor,
+	/// Interleaved K and V partials, one pair per learned head and receiver block.
+	pub sink_partials: &'a Tensor,
+	/// FP32 decoded sink gradients, all K rows then all V rows.
+	pub d_sinks: &'a Tensor,
+	pub update_sinks: Option<SinkLionArgs<'a>>,
 	/// One FP32 temperature partial per learned head and 16 receivers.
 	pub partials: &'a Tensor,
 	/// Reduced FP32 gradient, including zeros for positional heads.
@@ -456,6 +470,7 @@ struct AttnKernelLauncher {
 	dq: CudaKernel,
 	dkv: CudaKernel,
 	reduce_temperature: CudaKernel,
+	reduce_sinks: CudaKernel,
 }
 
 impl AttnKernelLauncher {
@@ -498,7 +513,10 @@ impl AttnKernelLauncher {
 		let reduce_temperature = kernel_build::load_cubin_kernel(
 			&device.stream, cubin_path, "reduce_temperature", 0, diag,
 		)?;
-		Ok(Self { device, config, metadata, kernel, replay, dq, dkv, reduce_temperature })
+		let reduce_sinks = kernel_build::load_cubin_kernel(
+			&device.stream, cubin_path, "reduce_sinks", 0, diag,
+		)?;
+		Ok(Self { device, config, metadata, kernel, replay, dq, dkv, reduce_temperature, reduce_sinks })
 	}
 
 	fn validate_args(&self, args: AttnKernelArgs) -> Result<usize, ErrPack<TensorOpError>> {
@@ -576,18 +594,35 @@ impl AttnKernelLauncher {
 		let saved_m = args.saved_m.ok_or_else(|| {
 			ErrPack::new(TensorOpError::Other, "attention dQ requires the forward saved_m")
 		})?;
-		let AttnDQArgs { g, dq, partials, d_temperature } = gradients;
+		let AttnDQArgs { g, dqg, partials, d_temperature, sink_partials, d_sinks, update_sinks } = gradients;
 		let config = self.config;
 		for (name, tensor, rows, cols, dtype) in [
 			("g", g, tokens, config.o_stride, DType::Bf16),
-			("dq", dq, tokens, config.q_stride, DType::Bf16),
+			("dqg", dqg, tokens, config.q_stride + config.n_heads, DType::Bf16),
+			("sink_partials", sink_partials, 2 * config.learned_heads * (tokens / self.metadata.Q_PER_BLOCK), config.head_dim, DType::F32),
+			("d_sinks", d_sinks, config.learned_heads + config.n_heads, config.head_dim, DType::F32),
 			("partials", partials, config.learned_heads, tokens / 16, DType::F32),
 		] {
 			tensor_check::matrix_shape(OP, name, tensor, [Some(rows), Some(cols)], &self.device, dtype)?;
 		}
 		tensor_check::vector_shape(OP, "d_temperature", d_temperature, config.n_heads, &self.device, DType::F32)?;
 		let inputs = [args.q, args.kv, args.sink_k, args.sink_v, args.attn_temperature, saved_m, g];
-		let outputs = [dq, partials, d_temperature];
+		let outputs = [dqg, partials, d_temperature, sink_partials, d_sinks];
+		if let Some(opt) = update_sinks {
+			if !opt.params.valid() {
+				return Err(ErrPack::new(TensorOpError::Other, "invalid sink Lion parameters"));
+			}
+			let shape = [Some(config.learned_heads + config.n_heads), Some(config.head_dim)];
+			tensor_check::matrix_shape(OP, "master", opt.master, shape, &self.device, DType::F32)?;
+			tensor_check::matrix_shape(OP, "momentum", opt.momentum, shape, &self.device, DType::Bf16)?;
+			let writable = [args.sink_k, args.sink_v, opt.master, opt.momentum];
+			let readonly = [args.q, args.kv, args.gate_logits, args.out, args.attn_temperature, saved_m, g];
+			for (i, dst) in writable.iter().enumerate() {
+				if readonly.iter().chain(&outputs).chain(&writable[..i]).any(|t| tensor_check::overlaps(dst, t)) {
+					return Err(ErrPack::new(TensorOpError::Other, "sink updates require disjoint buffers"));
+				}
+			}
+		}
 		for (i, dst) in outputs.iter().enumerate() {
 			if inputs.iter().chain(&outputs[..i]).any(|t| tensor_check::overlaps(dst, t)) {
 				return Err(ErrPack::new(TensorOpError::Other, "attention dQ requires disjoint outputs"));
@@ -596,12 +631,12 @@ impl AttnKernelLauncher {
 
 		let mut window = args.window_size;
 		let [mut q, mut kv, mut sk, mut sv, mut temp, mut m, mut g] = inputs.map(Tensor::device_ptr);
-		let [mut dq, mut partials] = [dq, partials].map(Tensor::device_ptr);
+		let [mut dqg, mut partials, mut sinks] = [dqg, partials, sink_partials].map(Tensor::device_ptr);
 		let mut params = [
 			(&raw mut tokens).cast(), (&raw mut q).cast(), (&raw mut kv).cast(),
 			(&raw mut sk).cast(), (&raw mut sv).cast(), (&raw mut temp).cast(),
-			(&raw mut m).cast(), (&raw mut g).cast(), (&raw mut dq).cast(),
-			(&raw mut partials).cast(), (&raw mut window).cast(),
+			(&raw mut m).cast(), (&raw mut g).cast(), (&raw mut dqg).cast(),
+			(&raw mut partials).cast(), (&raw mut sinks).cast(), (&raw mut window).cast(),
 		];
 		// SAFETY: The pointers and sizes match attn_dq in templates/attn/kernel.cu.
 		unsafe {
@@ -654,6 +689,29 @@ impl AttnKernelLauncher {
 				&self.device, &self.dkv, [tokens / self.metadata.DKV_ROWS, config.n_heads, 1],
 				[self.metadata.THREADS_PER_BLOCK, 1, 1], self.metadata.DKV_SMEM_BYTES, &mut params,
 			)
+		}
+	}
+
+	fn reduce_sinks<'a, T: LaunchTarget<'a>>(
+		&'a self, args: AttnKernelArgs<'a>, gradients: AttnDQArgs<'a>, target: T,
+	) -> Result<T::Output, ErrPack<TensorOpError>> {
+		let mut tokens = args.q.size(0);
+		let mut blocks = tokens / self.metadata.Q_PER_BLOCK;
+		let [mut partials, mut g, mut grad, mut k, mut v] =
+			[gradients.sink_partials, gradients.g, gradients.d_sinks, args.sink_k, args.sink_v].map(Tensor::device_ptr);
+		let (mut master, mut momentum, mut lion) = match gradients.update_sinks {
+			Some(opt) => (opt.master.device_ptr().ptr, opt.momentum.device_ptr().ptr, opt.params),
+			None => (std::ptr::null_mut(), std::ptr::null_mut(), Lion { lr: 0., beta1: 0., beta2: 0., decay: 0. }),
+		};
+		let mut params = [
+			(&raw mut blocks).cast(), (&raw mut tokens).cast(), (&raw mut partials).cast(), (&raw mut g).cast(),
+			(&raw mut grad).cast(), (&raw mut k).cast(), (&raw mut v).cast(), (&raw mut master).cast(),
+			(&raw mut momentum).cast(), (&raw mut lion).cast(),
+		];
+		// SAFETY: submit_dq validated all buffers. A null master disables updates.
+		unsafe {
+			target.launch(&self.device, &self.reduce_sinks,
+				[self.config.learned_heads + self.config.n_heads, 1, 1], [32, 1, 1], 0, &mut params)
 		}
 	}
 
@@ -719,16 +777,16 @@ impl AttnKernelLauncher {
 		];
 		// Replay takes Kernel::Replay by value in place of the saved_m output.
 		let mut replay_ptrs;
-		let kernel = if let Some(AttnReplayArgs { da, g, dz }) = gradients {
+		let kernel = if let Some(AttnReplayArgs { da, g, dqg }) = gradients {
 			const OP: &str = "attention replay";
 			let shape = [Some(seq_len), Some(config.o_stride)];
 			tensor_check::matrix_shape(OP, "da", da, shape, &self.device, DType::Bf16)?;
 			tensor_check::matrix_shape(OP, "g", g, shape, &self.device, DType::Bf16)?;
-			tensor_check::matrix_shape(OP, "dz", dz, [Some(seq_len), Some(config.n_heads)], &self.device, DType::F32)?;
+			tensor_check::matrix_shape(OP, "dqg", dqg, [Some(seq_len), Some(config.q_stride + config.n_heads)], &self.device, DType::Bf16)?;
 			if saved_m.is_some() {
 				return Err(ErrPack::new(TensorOpError::Other, "attention replay does not write saved_m"));
 			}
-			let outputs = [out, g, dz];
+			let outputs = [out, g, dqg];
 			let inputs = [q, gate_logits, kv, sink_k, sink_v, attn_temperature];
 			for (i, &dst) in outputs.iter().enumerate() {
 				let in_place = std::ptr::eq(dst, g) && dst.device_ptr() == da.device_ptr();
@@ -737,7 +795,7 @@ impl AttnKernelLauncher {
 					return Err(ErrPack::new(TensorOpError::Other, "attention replay requires disjoint outputs"));
 				}
 			}
-			replay_ptrs = [da, g, dz].map(|t| t.device_ptr().ptr);
+			replay_ptrs = [da, g, dqg].map(|t| t.device_ptr().ptr);
 			raw_args[8] = (&raw mut replay_ptrs).cast();
 			&self.replay
 		} else {

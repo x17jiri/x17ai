@@ -1,0 +1,35 @@
+// Production --lion graph, 64 layers. Edges are direct CUDA dependencies.
+// A -> B means B waits for A. The dashed node repeats the preceding launch.
+// Only kernel nodes are shown. Copy prerequisites are noted on the waiting kernel.
+// src/stack.rs, src/layers.rs (FfnLayer::add_backward), src/device/cuda/attnres.rs
+// The two reduce_query calls are distinct launches at depths 65 and 64.
+// All four FFN backward GEMMs are explicitly serialized in the training graph.
+digraph ffn_backward {
+    graph [rankdir=TB bgcolor="white" pad=0.28 nodesep=0.35 ranksep=0.36
+           dpi=160 labelloc=t fontname="Lato" fontcolor="#132E48"
+           label=<<FONT POINT-SIZE="23"><B>FFN backward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Final pair  ·  AttnRes depth 64</FONT><BR/> >];
+    node [shape=box style="rounded,filled" fontname="Lato" fontsize=15
+          penwidth=1.35 color="#4F80B4" fillcolor="#ECF4FE" fontcolor="#173F6A"
+          margin="0.19,0.12" width=3.46];
+    edge [color="#49627B" penwidth=1.55 arrowsize=0.76];
+
+    vocab_reduce_query [style="rounded,dashed,filled" fillcolor="#F6F7F9" color="#98A6B6" fontcolor="#45576B"
+        label=<<B>Vocabulary query reduction</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.reduce_query</FONT>>];
+    attnres_replay [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
+        label=<<B>AttnRes replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.replay</FONT>>];
+    ffn_f_fwd [label=<<B>Projection and GeGLU replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_f_fwd</FONT>>];
+    ffn_d_f [label=<<B>Projection and GeGLU backward</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_d_f</FONT>>];
+    ffn_d_y_weights_lion [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
+        label=<<B>Output weight update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_d_y_weights_lion</FONT>>];
+    ffn_d_x [label=<<B>Input gradient</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_d_x</FONT>>];
+    ffn_d_f_weights_lion [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
+        label=<<B>Input weight update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_d_f_weights_lion</FONT>>];
+    attnres_backward [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
+        label=<<B>AttnRes backward</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.backward</FONT>>];
+    reduce_query [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
+        label=<<B>FFN query reduction</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.reduce_query</FONT>>];
+
+    vocab_reduce_query -> attnres_replay -> ffn_f_fwd -> ffn_d_f;
+    ffn_d_f -> ffn_d_y_weights_lion -> ffn_d_x -> ffn_d_f_weights_lion;
+    ffn_d_f_weights_lion -> attnres_backward -> reduce_query;
+}

@@ -80,7 +80,7 @@ struct AttnForward {
 	struct Replay {
 		const bf16 *da;
 		bf16 *g;
-		f32 *dz;
+		bf16 *dqg;
 	};
 
 	static constexpr usize SMEM_BYTES =
@@ -325,7 +325,9 @@ struct AttnForward {
 		}
 		dot += shuffle_xor_sync(dot, 1);
 		dot += shuffle_xor_sync(dot, 2);
-		if (lane == 0) replay.dz[token * N_HEADS + head] = dot * gate * (1.0f - gate);
+		// dQ fills the prefix later. One more BF16 GEMM tile holds all gate logits.
+		if (lane == 0) replay.dqg[token * (Q_STRIDE + N_HEADS) + Q_STRIDE + head] =
+			__float2bfloat16_rn(dot * gate * (1.0f - gate));
 
 		// The learned head RRMS is already folded into saved_m. Positional
 		// V was normalized in the KV projection and only needs the gate here.

@@ -74,12 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let device = CudaDevice::new(0)?;
 
 	let x = Tensor::from_safetensors_file(tensor_path("x_i8.safetensors"), device.clone())?;
-	let q_weights = Tensor::from_safetensors_file(
-		tensor_path("attn_q_weights_i8.safetensors"),
-		device.clone(),
-	)?;
-	let gate_weights = Tensor::from_safetensors_file(
-		tensor_path("attn_gate_weights_i8.safetensors"), device.clone(),
+	let (qg_weights, q_weights, gate_weights) = layers::load_qg(
+		&device, &tensor_path("attn_q_weights_i8.safetensors"), &tensor_path("attn_gate_weights_i8.safetensors"),
 	)?;
 	let kv_weights = Tensor::from_safetensors_file(
 		tensor_path("attn_kv_weights_i8.safetensors"),
@@ -160,7 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	print_diagnostics(&diagnostics);
 	let projections = projections?;
 	let attn_dx = Tensor::new_empty(x.shape(), DType::Bf16, device.clone())?;
-	let attn_dw_q = Tensor::new_empty(q_weights.shape(), DType::F32, device.clone())?;
+	let attn_dw_qg = Tensor::new_empty(qg_weights.shape(), DType::F32, device.clone())?;
 	let attn_dw_kv = Tensor::new_empty(kv_weights.shape(), DType::F32, device.clone())?;
 
 	let mut diagnostics = Diagnostics::new();
@@ -272,22 +268,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// Keep the initial A for the byte-for-byte replay check.
 	let replay_a = Tensor::new_empty(attn_out.shape(), DType::Int8, device.clone())?;
 	let attn_g = Tensor::new_empty(attn_out.shape(), DType::Bf16, device.clone())?;
-	let attn_dz = Tensor::new_empty(gate_logits.shape(), DType::F32, device.clone())?;
+	let attn_dqg = Tensor::new_empty(&[n_inputs, q_proj_outputs + N_HEADS], DType::Bf16, device.clone())?;
 	let replay_timer = CudaTimer::new(&device)?;
 	replay_timer.start()?;
 	attn_kernel.replay(
 		attn::AttnKernelArgs { out: &replay_a, saved_m: None, ..attn_args },
-		attn::AttnReplayArgs { da: &attn_da, g: &attn_g, dz: &attn_dz },
+		attn::AttnReplayArgs { da: &attn_da, g: &attn_g, dqg: &attn_dqg },
 	)?;
 	replay_timer.stop()?;
 
-	let attn_dq = Tensor::new_empty(q.shape(), DType::Bf16, device.clone())?;
+	let sink_partials = Tensor::new_empty(&[2 * learned_heads * (n_inputs / 64), HEAD_DIM], DType::F32, device.clone())?;
+	let d_sinks = Tensor::new_empty(&[learned_heads + N_HEADS, HEAD_DIM], DType::F32, device.clone())?;
 	let dt_partials = Tensor::new_empty(&[learned_heads, n_inputs / 16], DType::F32, device.clone())?;
 	let attn_dt = Tensor::new_empty(attn_temperature.shape(), DType::F32, device.clone())?;
 	let dq_timer = CudaTimer::new(&device)?;
 	dq_timer.start()?;
 	attn_kernel.dq(attn_args, attn::AttnDQArgs {
-		g: &attn_g, dq: &attn_dq, partials: &dt_partials, d_temperature: &attn_dt,
+		g: &attn_g, dqg: &attn_dqg, sink_partials: &sink_partials, d_sinks: &d_sinks, update_sinks: None,
+		partials: &dt_partials, d_temperature: &attn_dt,
 	})?;
 	dq_timer.stop()?;
 
@@ -308,16 +306,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_dw_y_timer.stop()?;
 	let attn_dw_y_ops = attn_dw_y_kernel.n_ops(&dy, &attn_out);
 
-	// Snapshot just the Q contribution for the standalone check. KV adds to dX in place.
-	let dx_q_time = time_gemm(&device, &projections.dx_q, gemm::GemmArgs {
-		a: &attn_dq, b: &q_weights, c: &attn_dx, extra: gemm::NoExtraArgs::new(),
+	// Snapshot the combined Q and gate contribution for the standalone check. KV adds to dX in place.
+	let dx_qg_time = time_gemm(&device, &projections.dx_qg, gemm::GemmArgs {
+		a: &attn_dqg, b: &qg_weights, c: &attn_dx, extra: gemm::NoExtraArgs::new(),
 	})?;
-	let attn_dx_q = attn_dx.copy_to_cpu()?;
+	let attn_dx_qg = attn_dx.copy_to_cpu()?;
 	let dx_kv_time = time_gemm(&device, &projections.dx_kv, gemm::GemmArgs {
 		a: &attn_dkv, b: &kv_weights, c: &attn_dx, extra: gemm::NoExtraArgs::new(),
 	})?;
-	let dw_q_time = time_gemm(&device, &projections.dw_q, gemm::GemmArgs {
-		a: &attn_dq, b: &x, c: &attn_dw_q, extra: gemm::WeightGradExtraArgs { grad_scale: None },
+	let dw_qg_time = time_gemm(&device, &projections.dw_qg, gemm::GemmArgs {
+		a: &attn_dqg, b: &x, c: &attn_dw_qg, extra: gemm::WeightGradExtraArgs { grad_scale: None },
 	})?;
 	let dw_kv_time = time_gemm(&device, &projections.dw_kv, gemm::GemmArgs {
 		a: &attn_dkv, b: &x, c: &attn_dw_kv, extra: gemm::WeightGradExtraArgs { grad_scale: None },
@@ -381,18 +379,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let attn_out = attn_out.to_cpu()?;
 	let replay_a = replay_a.to_cpu()?;
 	let attn_g = attn_g.to_cpu()?;
-	let attn_dq = attn_dq.to_cpu()?;
+	let attn_dqg = attn_dqg.to_cpu()?;
 	let attn_dkv = attn_dkv.to_cpu()?;
 	let attn_dt = attn_dt.to_cpu()?;
-	let attn_dz = attn_dz.to_cpu()?;
+	let d_sinks = d_sinks.to_cpu()?;
 	let attn_m = attn_m.to_cpu()?;
 	let attn_y = attn_y.to_cpu()?;
 	let attn_da = attn_da.to_cpu()?;
 	let attn_dw_y = attn_dw_y.to_cpu()?;
 	let input_grads = [
-		("attn_d_x_q_bf16.safetensors", attn_dx_q),
-		("attn_d_x_qkv_bf16.safetensors", attn_dx.to_cpu()?),
-		("attn_d_q_weights_f32.safetensors", attn_dw_q.to_cpu()?),
+		("attn_d_x_qg_bf16.safetensors", attn_dx_qg),
+		("attn_d_x_bf16.safetensors", attn_dx.to_cpu()?),
+		("attn_d_qg_weights_f32.safetensors", attn_dw_qg.to_cpu()?),
 		("attn_d_kv_weights_f32.safetensors", attn_dw_kv.to_cpu()?),
 	];
 	let ffn_f = ffn_f.to_cpu()?;
@@ -413,10 +411,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	attn_out.save_safetensors_file(output_path("attn_out_i8.safetensors"))?;
 	replay_a.save_safetensors_file(output_path("attn_replay_i8.safetensors"))?;
 	attn_g.save_safetensors_file(output_path("attn_g_bf16.safetensors"))?;
-	attn_dq.save_safetensors_file(output_path("attn_d_q_bf16.safetensors"))?;
+	attn_dqg.save_safetensors_file(output_path("attn_d_qg_bf16.safetensors"))?;
 	attn_dkv.save_safetensors_file(output_path("attn_d_kv_bf16.safetensors"))?;
 	attn_dt.save_safetensors_file(output_path("attn_d_temperature_f32.safetensors"))?;
-	attn_dz.save_safetensors_file(output_path("attn_d_gate_f32.safetensors"))?;
+	d_sinks.save_safetensors_file(output_path("attn_d_sinks_f32.safetensors"))?;
 	attn_m.save_safetensors_file(output_path("attn_m_f32.safetensors"))?;
 	attn_y.save_safetensors_file(output_path("attn_y_f8.safetensors"))?;
 	attn_da.save_safetensors_file(output_path("attn_d_a_bf16.safetensors"))?;
@@ -548,7 +546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\tattn_replay in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0,
 		attn_kernel.n_ops(n_inputs, WINDOW_SIZE) / seconds / 1e12);
 	let seconds = dq_timer.elapsed_seconds()?;
-	println!("\tattn_d_q + d_temperature in {:.4} ms, {:.3} TOP/s", seconds * 1000.0,
+	println!("\tattn_d_q + d_temperature + d_sinks in {:.4} ms, {:.3} TOP/s", seconds * 1000.0,
 		1.5 * attn_kernel.n_ops(n_inputs, WINDOW_SIZE) / seconds / 1e12);
 	let seconds = dkv_timer.elapsed_seconds()?;
 	// Four matrix products for each visible real-token pair. Sinks have separate parameters.
@@ -559,8 +557,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let seconds = attn_dw_y_timer.elapsed_seconds()?;
 	println!("\tattn_d_y_weights in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, attn_dw_y_ops / seconds / 1e12);
 	for (name, (timer, ops)) in [
-		(&projections.dx_q.name, dx_q_time), (&projections.dx_kv.name, dx_kv_time),
-		(&projections.dw_q.name, dw_q_time), (&projections.dw_kv.name, dw_kv_time),
+		(&projections.dx_qg.name, dx_qg_time), (&projections.dx_kv.name, dx_kv_time),
+		(&projections.dw_qg.name, dw_qg_time), (&projections.dw_kv.name, dw_kv_time),
 	] {
 		let seconds = timer.elapsed_seconds()?;
 		println!("\t{name} in {:.4} ms, {:.3} TFLOPS", seconds * 1000.0, ops / seconds / 1e12);
@@ -577,10 +575,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\t{}", output_path("attn_d_a_bf16.safetensors").display());
 	println!("\t{}", output_path("attn_replay_i8.safetensors").display());
 	println!("\t{}", output_path("attn_g_bf16.safetensors").display());
-	println!("\t{}", output_path("attn_d_q_bf16.safetensors").display());
+	println!("\t{}", output_path("attn_d_qg_bf16.safetensors").display());
 	println!("\t{}", output_path("attn_d_kv_bf16.safetensors").display());
 	println!("\t{}", output_path("attn_d_temperature_f32.safetensors").display());
-	println!("\t{}", output_path("attn_d_gate_f32.safetensors").display());
+	println!("\t{}", output_path("attn_d_sinks_f32.safetensors").display());
 	println!("\t{}", output_path("attn_d_y_weights_f32.safetensors").display());
 	for (name, _) in &input_grads {
 		println!("\t{}", output_path(name).display());
@@ -933,7 +931,7 @@ fn create_input_dx_kernel<const ADD: bool>(
 		.map_err(|_| other_error(format!("failed to generate {name}")).into())
 }
 
-// Q, KV and FFN input projections decode one INT8 operand (X or W).
+// Q, gate, KV and FFN input projections decode one INT8 operand (X or W).
 fn input_projection_grad_scale(model_dim: usize) -> gemm::ScaleConfig {
 	gemm::ScaleConfig {
 		inp_scale: gemm::Scale {

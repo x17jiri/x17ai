@@ -20,7 +20,38 @@ struct AttnDQ {
 	using BFloat = b16::Fragment_16x16<bf16>;
 	using Half = b16::Fragment_16x16<f16>;
 	using Float = b32::Fragment_16x16<f32>;
-	static constexpr usize SMEM_BYTES = STEP * PRELOAD * WIDTH;
+	static constexpr usize SINK_BASE = STEP * PRELOAD * WIDTH;
+	static constexpr usize SMEM_BYTES = SINK_BASE + Forward::WARPS_PER_BLOCK * WIDTH * sizeof(f32);
+
+	// Sum the two receiver rows owned by a lane, then the eight lane groups.
+	// The KV preload is already in flight in the first part of shared memory.
+	static X17_DEVICE void sink_partials(
+		usize h, const Bytes (&q)[TILES], const BFloat (&g)[2*TILES],
+		const f32 (&dk)[2], const f32 (&dv)[2]
+	) {
+		const usize lane = threadIdx.x % WARP_SIZE;
+		const usize base = (threadIdx.x / WARP_SIZE) * WIDTH + h * 2 * DIM + (lane % 4) * 4;
+		X17_UNROLL for (usize i = 0; i < 2*TILES; ++i) {
+			X17_UNROLL for (usize j = 0; j < 4; ++j) {
+				f32 k = 0, v = 0;
+				X17_UNROLL for (usize r = 0; r < 2; ++r) {
+					u32 word = q[i/2].h16x16[i%2].v8x16[r].data;
+					k += dk[r] * i8(word >> (8*j));
+					auto &pair = g[i].sub[r][j/2];
+					v += dv[r] * f32(j%2 ? pair.second() : pair.first());
+				}
+				X17_UNROLL for (usize d = 16; d >= 4; d >>= 1) {
+					k += shuffle_xor_sync(k, d);
+					v += shuffle_xor_sync(v, d);
+				}
+				if (lane < 4) {
+					usize c = base + 16*i + j;
+					store_shared_1x32b(SINK_BASE + c*sizeof(f32), k);
+					store_shared_1x32b(SINK_BASE + (c+DIM)*sizeof(f32), v);
+				}
+			}
+		}
+	}
 
 	// Both score and dP use even/odd KV rows, so dS already has exactly
 	// the inner dimension order of the transposed K load. Only the diagonal
@@ -57,7 +88,7 @@ struct AttnDQ {
 	static X17_DEVICE void run(
 		usize tokens, const FixedI8 *q, FixedI8 *kv, const FixedI8 *sink_k, const FixedI8 *sink_v,
 		const f32 *temperature, const f32 *saved_m, const bf16 *g,
-		bf16 *dq, f32 *partials, usize window
+		bf16 *dqg, f32 *partials, f32 *sinks, usize window
 	) {
 		const usize head = blockIdx.y * HEADS;
 		const usize block = blockIdx.x * Forward::Q_PER_BLOCK;
@@ -89,6 +120,7 @@ struct AttnDQ {
 		// Seed R = dS @ K with the always visible sink. Q and G use four
 		// consecutive channels per lane, matching the expanded V layout.
 		X17_UNROLL for (usize h = 0; h < HEADS; ++h) {
+			f32 dk[2], dv[2];
 			X17_UNROLL for (usize r = 0; r < 2; ++r) {
 				usize t = row + 8*r;
 				offsets[h][r] = saved_m[(head+h)*tokens + t];
@@ -114,7 +146,11 @@ struct AttnDQ {
 				score += shuffle_xor_sync(score, 2);
 				dp += shuffle_xor_sync(dp, 1);
 				dp += shuffle_xor_sync(dp, 2);
-				f32 ds = dp * math::fast::expb(f32(score) * beta[h][r] - offsets[h][r]);
+				dv[r] = math::fast::expb(f32(score) * beta[h][r] - offsets[h][r]);
+				f32 ds = dp * dv[r];
+				// dK uses Q and V codes at ×8, and the natural-log score slope.
+				constexpr f64 SCALE = QK_SCALE / (math::fast::logb_e * b8::FIXED_I8_SCALE * b8::FIXED_I8_SCALE);
+				dk[r] = t == 0 ? 0.0f : ds * beta[h][r] * f32(SCALE);
 				X17_UNROLL for (usize i = 0; i < 2*TILES; ++i) {
 					auto &out = accum[h][i].v8x16[r];
 					u32 k = keys[i];
@@ -122,10 +158,19 @@ struct AttnDQ {
 					out.h8x8[1].set(ds*i8(k >> 8), ds*i8(k >> 24));
 				}
 			}
+			sink_partials(h, rQ[h], rG[h], dk, dv);
 		}
 
 		async_load_wait<PRELOAD-1>();
 		sync_threads();
+		// One K/V pair per learned head and block of 64 receivers.
+		X17_UNROLL for (usize c = threadIdx.x; c < WIDTH; c += Forward::THREADS_PER_BLOCK) {
+			f32 sum = 0;
+			X17_UNROLL for (usize w = 0; w < Forward::WARPS_PER_BLOCK; ++w)
+				sum += load_shared_1x32b<f32>(SINK_BASE + (w*WIDTH+c)*sizeof(f32));
+			usize h = head + c/(2*DIM);
+			sinks[(h*gridDim.x + blockIdx.x)*2*DIM + c%(2*DIM)] = sum;
+		}
 		X17_NO_UNROLL for (usize step = begin; step < end; ++step) {
 			auto tile = tile_m<STEP>(preload, step % PRELOAD);
 			X17_UNROLL for (usize h = 0; h < HEADS; ++h) {
@@ -193,7 +238,7 @@ struct AttnDQ {
 					u32 word = rQ[h][i/2].h16x16[i%2].v8x16[r].data;
 					dot += x0*i8(word) + x1*i8(word >> 8) + x2*i8(word >> 16) + x3*i8(word >> 24);
 					struct alignas(8) Four { bf16 x[4]; };
-					*reinterpret_cast<Four *>(dq + t*Q_STRIDE + col + h*DIM + i*16) =
+					*reinterpret_cast<Four *>(dqg + t*(Q_STRIDE + Forward::N_HEADS) + col + h*DIM + i*16) =
 						Four{{bf16(x0*grad), bf16(x1*grad), bf16(x2*grad), bf16(x3*grad)}};
 				}
 				dt += dot * factor;

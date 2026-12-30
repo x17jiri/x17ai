@@ -8,8 +8,8 @@ input from the live history prefix, then runs the input projection and
 GeGLU with the factor cache enabled. It skips the output projection.
 AttnRes consumes the FFN input gradient and produces the last attention
 layer's output gradient. Lion updates the vocabulary matrix, both
-projections of the final FFN and the Q, KV and output projections of
-the final attention layer in GPU memory.
+projections of the final FFN and the Q, gate, KV and output projections and sinks
+of the final attention layer in GPU memory.
 
 The [standalone runner](../src/main.rs) tests the two branches with the
 same input `X` and the same synthetic `d_y_bf16.safetensors` gradient.
@@ -114,7 +114,7 @@ The graph runs the following sequence for the last attention layer.
 ```text
 dY (BF16) ─┬─ attn_d_a → dA (BF16) → attention replay
            │                              ├─ G (BF16) → attn_dq and attn_dkv
-           │                              ├─ dz (FP32) for the gate projection
+           │                              ├─ dz (BF16) in the tail of dQG
            │                              └─ A (INT8 ×16)
            └─ attn_d_y_weights_lion ←────────┘
 ```
@@ -131,9 +131,8 @@ Each replay lane owns the same channels of `dA` and `G`. It loads all its
 channels before writing BF16 `G` in place. Both attention backward kernels
 read `G` directly, so the sum over receivers for dK and dV includes each
 receiver's own scale. The 64 MiB BF16 `dY` buffer previously held the
-FFN gradients. The 4 MiB FP32 `dz` reuses
-the AttnRes query reduction scratch. Consume G and dz before reusing
-those buffers at the next depth.
+FFN gradients. Replay writes dz directly into the last 64 columns of
+the BF16 input to the joint Q and gate backward GEMMs.
 
 `attn_d_y_weights_lion` multiplies BF16 dY directly by the replayed A,
 converting the INT8 codes to BF16 and applying the fixed scale in the
@@ -200,6 +199,31 @@ positional head. The temperature optimizer is pending. See the
 With 16,384 tokens and 60 learned heads, decoded BF16 dQ takes 60 MiB.
 The FP32 partials take 240 KiB and the 64 final gradients take 256 bytes.
 
+## Sink gradients
+
+The [query kernel](../cuda/attn_d_q_i8.cuh) already evaluates the sink
+weight and score derivative before scanning real tokens. With decoded
+operands, the per-receiver contributions are
+
+```text
+dV_sink += W_sink × G
+dK_sink += W_sink × dot(G, V_sink) × a[t] × temperature[h] × Q[t]
+```
+
+The sink is the only source at token zero, so its score derivative is zero.
+The kernel sums contributions across 16 receivers per warp, then across
+four warps using 2 KiB of shared memory. One FP32 K/V pair per learned
+head and 64 receivers takes 3.75 MiB in the default configuration, fitting
+in the idle 4 MiB AttnRes query reduction buffer.
+
+A [separate reduction](../cuda/attn_d_sinks.cuh) uses one warp per vector.
+It sums the learned partials and reads the first `lag` rows of G directly
+for positional V. Lags 0 through 3 require only six vectors in total.
+The standalone output holds decoded FP32 gradients, all K followed by all V.
+With Lion enabled the warp also differentiates RMSNorm once per FP32
+master, updates the master and BF16 momentum, then normalizes the new
+master for its INT8 copy. K and positional V use ×16 and learned V uses ×8.
+
 ## Packed KV projection gradient
 
 The [dKV kernel](../cuda/attn_d_kv_i8.cuh) runs alongside dQ after replay.
@@ -238,24 +262,43 @@ The packed gradient mirrors the forward KV layout. It holds a K/V pair
 per learned head followed by V alone for each positional head. At the default dimensions this
 buffer takes 124 MiB (`16384 × 3968 × 2` bytes).
 
-## Q and KV input projections
+## Attention input projections
 
 The [four projection GEMMs](design.md#attention-input-projection-backward)
-consume BF16 dQ and packed dKV at their original magnitude. They share the
+consume BF16 `[dQ | dz]` and packed dKV at their original magnitude. They share the
 FFN input projection kernels and use BF16 MMA with FP32 accumulation.
-The default Q and KV widths are 1920 and 3968.
+The 1920 Q channels and 64 gates form 1984 columns. Both the dX reduction
+tile and the dW output row tile span 64 elements. The gate adds exactly
+one tile to each GEMM. Separate Q and gate files load into contiguous
+rows of one GPU allocation. The KV width stays 3968.
 
 After the output weight update consumes A and dY, the [graph](../src/stack.rs)
-replays AttnRes at depth 63 into A's INT8 buffer. The Q GEMM writes its
+replays AttnRes at depth 63 into A's INT8 buffer. The Q and gate GEMM writes its
 BF16 input gradient into the former dY buffer. The KV GEMM adds its result
 there in the [epilogue](../cuda/gemm_b32.cuh), saving a 64 MiB intermediate
-and a separate sum. The graph stops before adding the gate contribution.
+and a separate sum. The graph currently stops at this complete attention dX.
 
 Each weight GEMM uses the replayed X and waits for its own dX product to
-finish reading the original weights. The Q update can run alongside KV dX.
+finish reading the original weights. The joint Q and gate update can run alongside KV dX.
 The graph fuses Lion into both reductions. Signed INT16 remainders and
-BF16 momentum take 15 MiB for Q and 31 MiB for KV. The standalone runner
+BF16 momentum take 15.5 MiB for Q and gate and 31 MiB for KV. The standalone runner
 exports FP32 weight gradients and both stages of the BF16 dX sum.
+
+### Cost of the in-place addition and sink gradients
+
+At 16,384 tokens, alternating the same KV dX GEMM with and without the
+BF16 read in the epilogue isolates the cost of the 64 MiB input. The table
+shows median CUDA event times. The sink comparison includes the separate
+temperature reduction in both runs and excludes the sink optimizer.
+
+| Kernel | Before | After | Alternating pairs |
+|---|---:|---:|---:|
+| KV dX, plain store vs in-place addition | 8.227 ms | 8.430 ms | 48 |
+| dQ and dTemperature, adding sink gradients | 34.278 ms | 34.255 ms | 20 |
+
+The median paired KV overhead was 0.202 ms (2.45%). The change for dQ was
+within timing noise. The original and extended kernels produced identical
+BF16 dQ values.
 
 ## Vocabulary input gradient
 
@@ -416,9 +459,7 @@ cancel a factor.
 
 | Stage | Status and dependencies |
 |---|---|
-| Learned attention heads | [dQ and dTemperature](#attention-query-and-temperature-gradients) and [packed dKV](#packed-kv-projection-gradient) are implemented for the final attention layer. Sink K and V gradients remain pending. |
-| Fixed positional heads | The dKV kernel routes G by lag and differentiates projection RMSNorm. The sink V reduction remains pending. |
-| Gate projection | Use FP32 dz and the replayed X for the gate weight gradient. Add the gate input gradient to the [Q and KV sum](#q-and-kv-input-projections) before calling AttnRes. |
+| Temperature | Gradients are available for the last attention layer. The optimizer update remains pending. |
 | Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
@@ -428,14 +469,8 @@ offset for learned heads. `kv_rrms[token, head]` stores the multiplier
 from raw INT32 projection to normalized code for each learned K (×16)
 and positional V (×16). The latter is indexed by the **source** token.
 
-Sink K and V are normalized before quantization. For each sink, reduce
-gradients over tokens first, then differentiate RMSNorm once using the
-FP32 master vector. After the optimizer update, normalize the new master
-when writing its INT8 copy. The sink optimizer is still pending.
-
 The older root-level `ffn_d_*.cu`, `attn_d_q.cuh` and `attn_d_kv.cuh`
-are separate experiments outside this runner. For each remaining projection, finish computing the
-activation gradient with the old weights before overwriting them.
+are separate experiments outside this runner.
 
 ### Attention backward precision
 
@@ -512,12 +547,14 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   `python verify_attn_dq.py --full` for autograd on every token and the
   number of learned heads whose temperature gradient changes sign. A second
   reference starts from the stored BF16 G to isolate the query kernel's error.
+  The check also differentiates the sink term for every token and verifies
+  the positional V prefix sums.
 - The [KV check](../verify_attn_dkv.py) samples learned sources across all heads
   and checks every positional source. Run `python verify_attn_dkv.py --full`
   to differentiate the online U8 forward for every source and receiver,
   including the gate and the unquantized projection RMSNorm.
-- The [Q and KV projection check](../verify_attn_qkv_bwd.py) uses the stored
-  BF16 dQ and dKV to check both FP32 weight gradients, Q dX, the in-place
+- The [Q, gate and KV projection check](../verify_attn_qkv_bwd.py) uses the stored
+  BF16 dQG and dKV to check all three FP32 weight gradients, Q and gate dX, the in-place
   KV addition and the combined BF16 dX against PyTorch autograd.
 - The [GeGLU check](../verify_ffn_df.py) tests the factors and their application
   separately, then includes the BF16 rounding of the factors in the comparison.
@@ -527,10 +564,11 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 - The [input gradient check](../verify_ffn_dx.py) compares BF16 dX with
   FP32 autograd using the stored BF16 dZ.
 - `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice.
-  It checks the second Lion step for all five projection matrices of the
-  final pair against the unfused FP32 gradients. It verifies
+  It checks the second Lion step for all six projection matrices of the
+  final pair against the unfused FP32 gradients. It verifies sink masters,
+  momentum and re-encoded INT8 sinks against a CPU reference, checks
   the regenerated `A`, reproduces `dA` with the old weights and compares
-  G, dz, dQ, dKV, dTemperature and Q + KV dX with direct launches. It also
-  checks the replayed attention input, sampled FFN and Q and KV gradients
+  G, dQG, dKV, dTemperature, sink gradients and full dX with direct launches. It also
+  checks the replayed attention input, sampled projection gradients
   against the actual inputs and BF16 gradients, both query gradients,
   both retired history slots and the last attention dY.

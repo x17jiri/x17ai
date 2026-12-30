@@ -140,6 +140,22 @@ impl Tensor {
 		self.device_ptr
 	}
 
+	/// View a contiguous range of rows without copying the matrix.
+	pub fn rows(&self, range: std::ops::Range<usize>) -> Result<Self, ErrPack<TensorOpError>> {
+		let &[rows, cols] = self.shape() else {
+			return Err(ErrPack::new(TensorOpError::Other, "rows requires a matrix"));
+		};
+		if range.start >= range.end || range.end > rows {
+			return Err(ErrPack::new(TensorOpError::Other, "invalid matrix row range"));
+		}
+		let mut view = self.prefix(&[range.len(), cols])?;
+		// SAFETY: The range is within this contiguous view and rows is nonzero.
+		view.device_ptr = unsafe {
+			self.storage.device.offset_ptr(self.device_ptr, range.start * (self.bytes / rows))
+		};
+		Ok(view)
+	}
+
 	/// Select one entry along the first axis, sharing storage with the parent.
 	/// Shape [n, ...] becomes [...]. Negative indices count from the end.
 	pub fn select<I: DimIndex>(&self, index: I) -> Result<Self, ErrPack<TensorOpError>> {
@@ -382,6 +398,11 @@ mod tests {
 		let matrix = Tensor::new(
 			&TensorLiteral2D::new(&[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), CPUDevice::new(),
 		)?;
+		let tail = matrix.rows(1..2)?;
+		assert_eq!(tail.shape(), &[1, 3]);
+		assert!(tail.device_ptr() == matrix.select(1)?.device_ptr());
+		assert!(tail.rows(0..2).is_err());
+		assert!(tail.rows(1..1).is_err());
 		let row = matrix.select(-1)?;
 		assert_eq!(row.shape(), &[3]);
 		assert_eq!(row.bytes(), 12);

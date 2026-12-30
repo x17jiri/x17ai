@@ -114,7 +114,8 @@ The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
 Append `--lion` to update the vocabulary matrix, both matrices of the
-final FFN and the last attention layer's Q, KV and output projections. Each launch applies
+final FFN and the last attention layer's Q, gate, KV and output projections
+and sinks. Each launch applies
 one step per sequence with learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
 decay 0.1. Loss is measured before the update.
 The updated weights and optimizer state live in GPU memory and
@@ -123,42 +124,47 @@ are discarded when the process exits.
 New models include optimizer state for the last pair. In the default
 stack, `layer_31/ffn/lion/` holds `f_remainder.safetensors`,
 `f_momentum.safetensors` and the corresponding `y_*` files.
-`layer_31/attn/lion/` holds the same pairs for `q`, `kv` and `y`.
+`layer_31/attn/lion/` holds the same pairs for `q`, `gate`, `kv` and `y`.
+It also holds `sinks_master.safetensors` in FP32 and
+`sinks_momentum.safetensors` in BF16, with learned K rows followed by all V rows.
 For older models, run `python init_model.py --add-attn-lion` to add missing
 state even if the output projection already has its two files. Use
 `python init_model.py --add-ffn-lion` for missing FFN state.
 Use `--output PATH` for a non-default model directory. Each command keeps
 the current INT8 files and recovers the signed remainder if the weights
 match the original seed. For a changed matrix it initializes the master
-from the current codes with zero remainder. Momentum starts at zero.
+from the current codes with zero remainder. Sink masters use the original
+unnormalized vectors for matching rows and decoded codes for changed rows.
+New momentum starts at zero. Existing complete optimizer pairs are preserved.
 
 The graph runs [AttnRes backward](docs/backward.md#full-attnres-backward)
 through the final two queries. It replays the final FFN input and GeGLU,
 then runs the four FFN backward GEMMs with Lion fused into the two weight
 gradients. The graph reuses one 64 MiB BF16 buffer for vocabulary dX,
-FFN dY, FFN dX, attention dY and the Q + KV input gradient. The E4M3 FFN activation shares the
+FFN dY, FFN dX, attention dY and the Q + gate + KV input gradient. The E4M3 FFN activation shares the
 attention dA buffer. GeGLU replay saves BF16 factors in a 128 MiB buffer. Backward
 overwrites them with BF16 dZ, and the graph later uses the same allocation
 for 124 MiB of dKV.
 The graph computes BF16 dA using the old weights, replays
 the last attention scan and updates the attention output projection.
 Replay regenerates the gated INT8 output A, replaces dA with BF16 G
-in place and stores the FP32 gate logit gradient dz. In parallel with
+in place and writes BF16 dz into the 64-column suffix of dQG. In parallel with
 the output weight update, the graph computes the last attention layer's
 BF16 query gradient (60 MiB), BF16 packed KV gradient (124 MiB) and
-FP32 per-head temperature gradients.
+FP32 per-head temperature gradients. The dQ kernel also sums learned sink
+gradients per block. A reduction kernel finishes those sums, handles the
+positional V sinks and updates the normalized copies from FP32 masters.
 Once the output update has read A and dY, AttnRes replays X into A's
-buffer. The Q projection writes BF16 dX into the dY buffer and the KV
+buffer. Q and gate jointly write BF16 dX into the dY buffer and the KV
 projection adds to it in place. Each weight update uses X and starts
 after its dX product has read the old weights.
 After timing the graph, `--lion` reports the temperature and gradient ranges
-for the final attention layer's learned heads. The gate, sink and temperature
-parameters remain unchanged.
+for the final attention layer's learned heads. Temperature parameters remain unchanged.
 Earlier layers remain frozen. A reuses the FFN replay input buffer.
 The shared dA and G buffer takes 64 MiB. At the default dimensions
-dz reuses the 4 MiB AttnRes
+the 3.75 MiB of learned sink partials reuse the 4 MiB AttnRes
 query reduction buffer. The FFN optimizer takes 48 MiB and the attention projection
-optimizer takes 62 MiB. The graph keeps no FP32 weight-gradient buffers.
+optimizer takes 62.5 MiB plus about 23 KiB for the sinks. The graph keeps no FP32 weight-gradient buffers.
 
 Run `cargo run -- --model model` to upload `tmp/block_torch/x_f8.safetensors`
 directly into history slot 0. Generate this random fixture with
@@ -177,7 +183,7 @@ and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
 download and optionally one vocabulary Lion kernel, two AttnRes backward steps
 (two kernels each), four replay kernels, four FFN backward GEMMs,
-six attention projection backward GEMMs, dQ, dKV and the temperature reduction.
+six attention projection backward GEMMs, dQ, dKV and separate temperature and sink reductions.
 Each AttnRes node waits for the newest history slot. Q, gate and KV can
 run concurrently once their input is ready. Attention waits for all three
 projections before overwriting the shared buffer.
@@ -222,9 +228,10 @@ python3 bench_vocab.py
 
 The fixture runs the graph twice on the same tokens, checks that the
 in-memory Lion step changes the next loss and verifies both FFN updates
-and all three attention projection updates against the standalone gradients. It checks
+and all four attention projection updates against standalone gradients. It checks
 the replayed attention input against the original and compares the regenerated A,
-both replay gradients, dQ, dKV, dTemperature and Q + KV dX against direct CUDA launches.
+both replay gradients, dQ, dKV, dTemperature, sink gradients and full dX against
+direct CUDA launches. It also checks the sink Lion updates and INT8 codes.
 It exports the initial loss and the
 corresponding first-launch AttnRes input to the vocabulary projection
 (`tmp/block_rust/vocab_x_i8.safetensors`). The benchmark loads the same
@@ -353,10 +360,10 @@ backward checks share `d_y_bf16.safetensors`. Regenerate the gradient with
 `python -c 'from new_block import create_ffn_gradient; create_ffn_gradient()'`.
 After `cargo run`, `python verify_attn_replay.py` compares `attn_replay_i8`
 byte for byte with `attn_out_i8` and checks `attn_g_bf16` and
-`attn_d_gate_f32` against PyTorch. The check uses `attn_norm_f32.bin`
+the gate suffix of `attn_d_qg_bf16` against PyTorch. The check uses `attn_norm_f32.bin`
 from a full `new_block.py` run and is part of `check.sh`.
-The [dQ check](verify_attn_dq.py) uses `attn_d_q_bf16` and
-`attn_d_temperature_f32`. The default check samples queries from every
+The [dQ check](verify_attn_dq.py) uses the Q prefix of `attn_d_qg_bf16`,
+`attn_d_sinks_f32` and `attn_d_temperature_f32`. The default check samples queries from every
 learned head. Run `python verify_attn_dq.py --full` to differentiate every
 receiver and compare the full temperature gradient using CUDA when available.
 It reports sign changes across learned heads and repeats the comparison
@@ -365,9 +372,9 @@ The [KV check](verify_attn_dkv.py) reads `attn_d_kv_bf16` and checks
 sampled learned sources plus all positional lags. Run
 `python verify_attn_dkv.py --full` for autograd over all tokens using
 the running-max U8 forward and projection RMSNorm.
-The [Q and KV projection check](verify_attn_qkv_bwd.py) compares both FP32
+The [Q, gate and KV projection check](verify_attn_qkv_bwd.py) compares all three FP32
 weight gradients and the BF16 input gradient before and after the KV addition
-with local PyTorch autograd using the stored dQ and dKV.
+with local PyTorch autograd using the stored dQG and dKV.
 If the attention inputs and configuration are
 unchanged, `python new_block.py --create-inputs --skip-attn` can reuse
 the saved attention activation and recompute its output projection.

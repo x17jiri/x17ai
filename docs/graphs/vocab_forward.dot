@@ -1,0 +1,24 @@
+// Production --lion graph, 64 layers. Edges are direct CUDA dependencies.
+// A -> B means B waits for A. The dashed node repeats the preceding launch.
+// Only kernel nodes are shown. Copy prerequisites are noted on the waiting kernel.
+// src/stack.rs, src/vocab.rs (VocabHead::add)
+// The target upload is a second prerequisite of forward_dx.
+// The loss download depends on forward_dx. No kernel waits for that download.
+// The backward diagram starts from this same forward_dx launch.
+digraph vocab_forward {
+    graph [rankdir=TB bgcolor="white" pad=0.28 nodesep=0.35 ranksep=0.36
+           dpi=160 labelloc=t fontname="Lato" fontcolor="#132E48"
+           label=<<FONT POINT-SIZE="23"><B>Vocabulary forward</B></FONT><BR/><FONT POINT-SIZE="12" COLOR="#536C82">CUDA graph  ·  Vocabulary head  ·  AttnRes depth 65</FONT><BR/> >];
+    node [shape=box style="rounded,filled" fontname="Lato" fontsize=15
+          penwidth=1.35 color="#4F80B4" fillcolor="#ECF4FE" fontcolor="#173F6A"
+          margin="0.19,0.12" width=3.46];
+    edge [color="#49627B" penwidth=1.55 arrowsize=0.76];
+
+    ffn_y_fwd_f8 [style="rounded,dashed,filled" fillcolor="#F6F7F9" color="#98A6B6" fontcolor="#45576B"
+        label=<<B>Final FFN output projection</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">ffn_y_fwd_f8</FONT>>];
+    attnres_forward [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
+        label=<<B>AttnRes forward</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.kernel</FONT>>];
+    forward_dx [label=<<B>Loss and input gradient</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">vocab.forward_dx</FONT><BR/><FONT POINT-SIZE="11" COLOR="#4E6375">Also waits for the target upload</FONT>>];
+
+    ffn_y_fwd_f8 -> attnres_forward -> forward_dx;
+}

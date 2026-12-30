@@ -54,6 +54,28 @@ def check(name, actual, expected, tolerance):
 		raise ValueError(f"{name} exceeds {tolerance} relative error")
 
 
+def check_sinks(actual, q, k, v, temperature, g, offsets):
+	"""Differentiate the sink term with the same folded offset and replayed G as CUDA."""
+	n, h, d = q.shape
+	if actual.shape != (h + N_HEADS, d) or actual.dtype != torch.float32:
+		raise ValueError("unexpected sink gradient shape or dtype")
+	sk = k[0].detach().requires_grad_()
+	sv = v[0].detach().requires_grad_()
+	t = torch.arange(n, device=q.device).clamp(max=WINDOW_SIZE or n)
+	a = (t.float() + 4).log() / math.sqrt(d)
+	score = (q * sk).sum(2) * a[:, None] * temperature
+	# Token 0 only sees its sink, so its score has no influence on the output.
+	score = torch.cat((score[:1].detach(), score[1:]))
+	w = torch.exp2(score * math.log2(math.e) - offsets.T)
+	dk, dv = torch.autograd.grad(w[:, :, None] * sv, (sk, sv), g[:, :h].float())
+	check("learned sink dK", actual[:h], dk, 2e-5)
+	check("learned sink dV", actual[h:2*h], dv, 2e-5)
+	for lag in range(N_HEADS - h):
+		ref = g[:lag, h+lag].float().sum(0)
+		torch.testing.assert_close(actual[2*h+lag], ref, rtol=1e-6, atol=1e-7)
+	print(f"Attention checked {N_HEADS-h} positional sink gradients")
+
+
 def verify(full=False):
 	torch.set_default_dtype(torch.float32)
 	torch.set_num_threads(min(6, torch.get_num_threads()))
@@ -71,10 +93,12 @@ def verify(full=False):
 	temperature = load("attn_temperature_f32", "torch").flatten()[:h]
 	gate = load("attn_gate_bf16")[:, :h].float().sigmoid()
 	grad = load("attn_d_a_bf16").view(n, N_HEADS, d)[:, :h].float()
-	g = load("attn_g_bf16").view(n, N_HEADS, d)[:, :h]
+	g = load("attn_g_bf16").view(n, N_HEADS, d)
+	check_sinks(load("attn_d_sinks_f32"), q, k, v, temperature, g, load("attn_m_f32"))
+	g = g[:, :h]
 	if g.dtype != torch.bfloat16:
 		raise ValueError("expected BF16 attention replay gradient")
-	dq = load("attn_d_q_bf16")
+	dq = load("attn_d_qg_bf16")[:, :Q_WIDTH]
 	dt = load("attn_d_temperature_f32").flatten()
 	if dq.shape != (n, Q_WIDTH) or dq.dtype != torch.bfloat16 or dt.shape != (N_HEADS,) or dt.dtype != torch.float32:
 		raise ValueError("unexpected attention gradient shape or dtype")
