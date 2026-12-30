@@ -17,11 +17,21 @@ temperature gradient differed by 8.49% with FP8 and 8.35% with BF16.
 Both versions changed the sign of the same small gradient, from +0.049
 to −0.018 and −0.064 respectively. The reference RMS across heads was 1.05.
 
-Once temperature updates are enabled, track each learned head's departure
-from 1.0 and its signed updates. Check whether noisy gradients coincide
-with drift or worse validation loss. If they do, try limiting the range
-around 1.0 or removing the learned multiplier entirely while keeping
-the SSMax length factor.
+In the initialized 64-layer stack, replaying AttnRes from the cached
+offset at depth 63 changed 38 INT8 input codes across 16,384 tokens.
+Compared with repeating the original forward calculation, the temperature
+gradient differed by 1.30% in relative L2. One of 60 learned heads
+changed sign, from −0.0015 to +0.0092.
+
+When enabling temperature updates, try **one tenth of the base learning
+rate** for the learned per-head multipliers (`1e-5` at a base rate of
+`1e-4`). Apply the factor to Lion's step size. Scaling the gradient
+alone generally leaves the sign of the update unchanged.
+
+Track each learned head's departure from 1.0 and its signed updates.
+Check whether noisy gradients coincide with drift or worse validation
+loss. If they do, try limiting the range around 1.0 or removing the
+learned multiplier entirely while keeping the SSMax length factor.
 
 # Sink V magnitude and training
 

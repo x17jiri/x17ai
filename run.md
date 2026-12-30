@@ -145,8 +145,11 @@ FFN dY, FFN dX, attention dY and the Q + gate + KV input gradient. The E4M3 FFN 
 attention dA buffer. GeGLU replay saves BF16 factors in a 128 MiB buffer. Backward
 overwrites them with BF16 dZ, and the graph later uses the same allocation
 for 124 MiB of dKV.
-The graph computes BF16 dA using the old weights, replays
-the last attention scan and updates the attention output projection.
+The [attention backward graph](docs/graphs/attn_backward.png) computes BF16
+dA using the old weights. In parallel, once the vocabulary update releases
+X, AttnRes repeats its forward summation to recover the exact INT8 attention
+input. The graph recomputes Q, gate logits and KV from X even for the last
+layer. Attention replay waits for these three projections and dA.
 Replay regenerates the gated INT8 output A, replaces dA with BF16 G
 in place and writes BF16 dz into the 64-column suffix of dQG. In parallel with
 the output weight update, the graph computes the last attention layer's
@@ -154,8 +157,8 @@ BF16 query gradient (60 MiB), BF16 packed KV gradient (124 MiB) and
 FP32 per-head temperature gradients. The dQ kernel also sums learned sink
 gradients per block. A reduction kernel finishes those sums, handles the
 positional V sinks and updates the normalized copies from FP32 masters.
-Once the output update has read A and dY, AttnRes replays X into A's
-buffer. Q and gate jointly write BF16 dX into the dY buffer and the KV
+Once the output update has read A and dY and the sink reduction has finished,
+Q and gate jointly write BF16 dX into the dY buffer and the KV
 projection adds to it in place. Each weight update uses X and starts
 after its dX product has read the old weights.
 After timing the graph, `--lion` reports the temperature and gradient ranges
@@ -182,7 +185,7 @@ and builds one CUDA graph. The default stack has 288 layer kernels
 and one final FFN download. The corpus path
 adds an embedding lookup, final AttnRes, vocabulary forward + dX, a loss
 download and optionally one vocabulary Lion kernel, two AttnRes backward steps
-(two kernels each), four replay kernels, four FFN backward GEMMs,
+(two kernels each), seven replay kernels, four FFN backward GEMMs,
 six attention projection backward GEMMs, dQ, dKV and separate temperature and sink reductions.
 Each AttnRes node waits for the newest history slot. Q, gate and KV can
 run concurrently once their input is ready. Attention waits for all three

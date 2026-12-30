@@ -302,18 +302,17 @@ impl AttnLayer {
 		}
 	}
 
-	/// Q, gate and KV read the same input and write disjoint buffers.
-	pub fn add_forward<'a>(
+	/// Forward and replay share the three independent projections. Only
+	/// forward saves the normalization multipliers used by dKV.
+	pub fn add_input_projections<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
 		kernels: &'a AttnKernels,
 		x: &'a Tensor,
 		scratch: &'a AttnScratch,
-		cache: &'a AttnCache,
-		y: &'a Tensor,
+		kv_rrms: Option<&'a Tensor>,
 		deps: &[Node],
-		previous_download: Option<Node>,
-	) -> Result<(Node, Node)> {
+	) -> Result<[Node; 3]> {
 		let q = graph.add_kernel(
 			&kernels.q,
 			gemm::GemmArgs {
@@ -340,11 +339,26 @@ impl AttnLayer {
 				a: x,
 				b: &self.kv,
 				c: &scratch.kv,
-				extra: gemm::RMSNormExtraArgs::new(&cache.kv_rrms),
+				extra: gemm::RMSNormExtraArgs { rrms: kv_rrms },
 			},
 			deps,
 		)?;
-		let mut wait_for = vec![q, gate, kv];
+		Ok([q, gate, kv])
+	}
+
+	pub fn add_forward<'a>(
+		&'a self,
+		graph: &mut CudaGraph<'a>,
+		kernels: &'a AttnKernels,
+		x: &'a Tensor,
+		scratch: &'a AttnScratch,
+		cache: &'a AttnCache,
+		y: &'a Tensor,
+		deps: &[Node],
+		previous_download: Option<Node>,
+	) -> Result<(Node, Node)> {
+		let projections = self.add_input_projections(graph, kernels, x, scratch, Some(&cache.kv_rrms), deps)?;
+		let mut wait_for = Vec::from(projections);
 		wait_for.extend(previous_download);
 		let attention = graph.add_kernel(
 			&kernels.attention,
@@ -385,6 +399,7 @@ impl AttnLayer {
 		dy: &'a Tensor,
 		gradients: attn::AttnReplayArgs<'a>,
 		dy_ready: Node,
+		[q, gate, kv]: [Node; 3],
 	) -> Result<(Node, Node)> {
 		let opt = self.optimizer.as_ref()
 			.ok_or_else(|| invalid_data("attention output backward requires Lion state".into()))?;
@@ -392,7 +407,7 @@ impl AttnLayer {
 			a: dy, b: &self.y, c: gradients.da, extra: gemm::NoExtraArgs::new(),
 		}, &[dy_ready])?;
 		let replay = kernels.attention.add_replay(
-			graph, self.attention_args(scratch, None), gradients, &[da_done],
+			graph, self.attention_args(scratch, None), gradients, &[da_done, q, gate, kv],
 		)?;
 		let updated = graph.add_kernel(&bwd.dw_y_kernel, gemm::GemmArgs {
 			a: dy, b: &scratch.out, c: &self.y, extra: opt.y.args(None),
@@ -400,22 +415,22 @@ impl AttnLayer {
 		Ok((replay, updated))
 	}
 
-	/// X replay follows the output update, freeing dY for the partial input gradient.
+	/// The output update must finish reading dY before dX overwrites it.
 	/// Each Lion writer waits until its own dX product has read the old weights.
 	pub fn add_input_backward<'a>(
 		&'a self,
 		graph: &mut CudaGraph<'a>,
 		bwd: &'a AttnInputBackward<gemm::LionEpilogue>,
-		(x, x_ready): (&'a Tensor, Node),
+		x: &'a Tensor,
 		(dqg, q_ready): (&'a Tensor, Node),
 		(dkv, kv_ready): (&'a Tensor, Node),
-		dx: &'a Tensor,
+		(dx, output_updated): (&'a Tensor, Node),
 	) -> Result<[Node; 2]> {
 		let opt = self.optimizer.as_ref()
 			.ok_or_else(|| invalid_data("attention input backward requires Lion state".into()))?;
 		let dx_qg = graph.add_kernel(&bwd.dx_qg, gemm::GemmArgs {
 			a: dqg, b: &self.qg, c: dx, extra: gemm::NoExtraArgs::new(),
-		}, &[q_ready, x_ready])?;
+		}, &[q_ready, output_updated])?;
 		let dw_qg = graph.add_kernel(&bwd.dw_qg, gemm::GemmArgs {
 			a: dqg, b: x, c: &self.qg, extra: opt.qg.args(None),
 		}, &[dx_qg])?;

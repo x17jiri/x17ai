@@ -65,7 +65,9 @@ impl VocabHead {
 		self.optimizer.is_some()
 	}
 
-	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node) -> Result<Node> {
+	/// Return the node producing dX and the last reader of X. The vocabulary
+	/// update can run alongside backward until another kernel overwrites X.
+	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node) -> Result<(Node, Node)> {
 		let upload = graph.add_upload(&self.host_targets, &self.targets, &[])?;
 		let args = |op| VocabArgs {
 			x,
@@ -80,7 +82,7 @@ impl VocabHead {
 			&[ready, upload],
 		)?;
 		graph.add_download(&self.loss, &self.host_loss, &[forward])?;
-		if let Some(opt) = &self.optimizer {
+		let x_free = if let Some(opt) = &self.optimizer {
 			// Only forward_dx reads the old weights outside the updating block.
 			graph.add_kernel(
 				&self.kernel,
@@ -90,9 +92,11 @@ impl VocabHead {
 					params: super::LION,
 				}),
 				&[forward],
-			)?;
-		}
-		Ok(forward)
+			)?
+		} else {
+			forward
+		};
+		Ok((forward, x_free))
 	}
 
 	/// Read only after the graph has synchronized the loss download.

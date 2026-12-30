@@ -1,8 +1,9 @@
 // Production --lion graph, 64 layers. Edges are direct CUDA dependencies.
-// A -> B means B waits for A. The dashed node repeats the preceding launch.
+// A -> B means B waits for A. Dashed nodes repeat launches from earlier graphs.
 // Only kernel nodes are shown. Copy prerequisites are noted on the waiting kernel.
 // src/stack.rs, src/layers.rs (AttnLayer), src/device/cuda/attn.rs
-// add_dq returns reduce_sinks. The Q and gate GEMM explicitly waits for it and for AttnRes replay.
+// The vocabulary update releases X. AttnRes repeats forward arithmetic for exact INT8 codes.
+// add_dq returns reduce_sinks. The Q and gate GEMM waits for it and the last read of dY.
 // The Q and gate weight update and the KV input gradient can run concurrently.
 // The production graph currently ends at the two Lion weight updates.
 digraph attn_backward {
@@ -16,12 +17,17 @@ digraph attn_backward {
 
     reduce_query [style="rounded,dashed,filled" fillcolor="#F6F7F9" color="#98A6B6" fontcolor="#45576B"
         label=<<B>FFN query reduction</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.reduce_query</FONT>>];
+    backward_lion [style="rounded,dashed,filled" fillcolor="#F6F7F9" color="#98A6B6" fontcolor="#45576B"
+        label=<<B>Vocabulary update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">vocab.backward_lion</FONT>>];
+    attnres_replay [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
+        label=<<B>AttnRes replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.kernel</FONT>>];
+    attn_q_fwd [label=<<B>Query projection replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_q_fwd</FONT>>];
+    attn_gate_fwd [label=<<B>Gate projection replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_gate_fwd</FONT>>];
+    attn_kv_fwd [label=<<B>KV projection replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_kv_fwd</FONT>>];
     attn_d_a [label=<<B>Output projection backward</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_d_a</FONT>>];
     attn_replay [label=<<B>Attention replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_fwd_i8.replay</FONT>>];
     attn_d_y_weights_lion [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
         label=<<B>Output weight update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_d_y_weights_lion</FONT>>];
-    attnres_replay [fillcolor="#E7F7F3" color="#2A8D80" fontcolor="#12584E"
-        label=<<B>AttnRes replay</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attnres.replay</FONT>>];
     attn_dq [label=<<B>Query gradient</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_dq</FONT>>];
     reduce_temperature [label=<<B>Temperature reduction</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">reduce_temperature</FONT>>];
     reduce_sinks [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
@@ -34,15 +40,18 @@ digraph attn_backward {
     attn_d_kv_weights_lion [fillcolor="#FFF4DF" color="#C28836" fontcolor="#724711"
         label=<<B>KV weight update</B><BR/><FONT FACE="DejaVu Sans Mono" POINT-SIZE="11">attn_d_kv_weights_lion</FONT>>];
 
-    // All three launches have just the replay as their direct prerequisite.
+    { rank=same; backward_lion; reduce_query; }
+    { rank=same; attn_q_fwd; attn_gate_fwd; attn_kv_fwd; attn_d_a; }
     { rank=same; attn_d_y_weights_lion; attn_dq; attn_dkv; }
 
-    reduce_query -> attn_d_a -> attn_replay;
+    { backward_lion reduce_query } -> attnres_replay;
+    attnres_replay -> { attn_q_fwd attn_gate_fwd attn_kv_fwd };
+    reduce_query -> attn_d_a;
+    { attn_q_fwd attn_gate_fwd attn_kv_fwd attn_d_a } -> attn_replay;
     attn_replay -> { attn_d_y_weights_lion attn_dq attn_dkv };
 
-    attn_d_y_weights_lion -> attnres_replay;
     attn_dq -> reduce_temperature -> reduce_sinks;
-    { attnres_replay reduce_sinks } -> attn_d_x_qg;
+    { attn_d_y_weights_lion reduce_sinks } -> attn_d_x_qg;
 
     attn_d_x_qg -> attn_d_qg_weights_lion;
     { attn_d_x_qg attn_dkv } -> attn_d_x_kv;

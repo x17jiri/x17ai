@@ -112,16 +112,18 @@ to BF16. Each token's magnitude is already included in `dY`.
 The graph runs the following sequence for the last attention layer.
 
 ```text
-dY (BF16) ─┬─ attn_d_a → dA (BF16) → attention replay
-           │                              ├─ G (BF16) → attn_dq and attn_dkv
-           │                              ├─ dz (BF16) in the tail of dQG
-           │                              └─ A (INT8 ×16)
-           └─ attn_d_y_weights_lion ←────────┘
+AttnRes → X → Q, gate and KV projections ─┐
+dY (BF16) ─┬─ attn_d_a → dA (BF16) ───────┴─ attention replay
+           │                                     ├─ G (BF16) → attn_dq and attn_dkv
+           │                                     ├─ dz (BF16) in the tail of dQG
+           │                                     └─ A (INT8 ×16)
+           └─ attn_d_y_weights_lion ←───────────────┘
 ```
 
 `attn_d_a` reads the original weights and writes BF16 `dA` into the 64 MiB
-buffer shared with G. The last Q, packed KV and BF16 gate logits are still
-available. [Replay](../cuda/attn_fwd_i8.cuh)
+buffer shared with G. In parallel, the [graph](graphs/attn_backward.png)
+reconstructs the attention input X and reruns the Q, gate and KV projections.
+[Replay](../cuda/attn_fwd_i8.cuh) waits for all three projections and dA, then
 repeats the running-max computation including U8 rounding. It leaves the
 original folded offsets intact, differentiates the gate and learned-head
 RMSNorm in registers, and regenerates the gated INT8 output. The stack
@@ -272,8 +274,11 @@ tile and the dW output row tile span 64 elements. The gate adds exactly
 one tile to each GEMM. Separate Q and gate files load into contiguous
 rows of one GPU allocation. The KV width stays 3968.
 
-After the output weight update consumes A and dY, the [graph](../src/stack.rs)
-replays AttnRes at depth 63 into A's INT8 buffer. The Q and gate GEMM writes its
+The [graph](../src/stack.rs) reuses the vocabulary input buffer for X once
+the vocabulary update has finished reading it. AttnRes repeats the original
+forward calculation at depth 63 so that the INT8 input matches forward exactly.
+X stays live through both input weight updates. After the output update has
+consumed dY and the sink reduction has finished, the Q and gate GEMM writes its
 BF16 input gradient into the former dY buffer. The KV GEMM adds its result
 there in the [epilogue](../cuda/gemm_b32.cuh), saving a 64 MiB intermediate
 and a separate sum. The graph currently stops at this complete attention dX.
@@ -460,7 +465,7 @@ cancel a factor.
 | Stage | Status and dependencies |
 |---|---|
 | Temperature | Gradients are available for the last attention layer. The optimizer update remains pending. |
-| Stack integration | **Partial.** After each branch produces dX, run the [AttnRes step](#full-attnres-backward) at the next lower depth. Finish with embedding gradients and update the queries after the sweep. |
+| Stack integration | **Partial.** The reverse loop covers pairs with loaded Lion state. The launcher loads only the final pair's state. Earlier pairs need optimizer storage. Embedding gradients and the query update after the sweep remain pending. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
@@ -563,6 +568,10 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   same BF16 gradients and decoded activation operands.
 - The [input gradient check](../verify_ffn_dx.py) compares BF16 dX with
   FP32 autograd using the stored BF16 dZ.
+- `cargo test --bin x17ai attention_replay_across_pairs -- --ignored` runs two
+  independent copies of the prepared pair. It checks that backward recovers
+  the first attention output exactly after the second pair overwrote Q, KV
+  and gate logits, and that both pairs produce query gradients.
 - `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice.
   It checks the second Lion step for all six projection matrices of the
   final pair against the unfused FP32 gradients. It verifies sink masters,

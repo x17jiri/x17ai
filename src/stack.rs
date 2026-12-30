@@ -244,7 +244,7 @@ struct BackwardState {
 	#[cfg(test)]
 	attn_dy: Tensor,
 	#[cfg(test)]
-	attn_a: Tensor,
+	vocab_x: Tensor,
 	#[cfg(test)]
 	attn_x: Tensor,
 	#[cfg(test)]
@@ -360,7 +360,7 @@ impl ForwardState {
 				#[cfg(test)]
 				attn_dy: Tensor::new_empty(&[tokens, dim], DType::Bf16, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
-				attn_a: Tensor::new_empty(&[tokens, ATTN_WIDTH], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
+				vocab_x: Tensor::new_empty(&[tokens, dim], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
 				attn_x: Tensor::new_empty(&[tokens, dim], DType::Int8, PinnedCPUDevice::new(device.clone()))?,
 				#[cfg(test)]
@@ -472,7 +472,7 @@ impl ForwardState {
 		if let Some(head) = input.head() {
 			let final_x =
 				graph.add_kernel(&kernels.attnres, mix(self.history_slots.len()), &[ready])?;
-			let dx = head.add(&mut graph, &self.x, final_x)?;
+			let (dx, x_free) = head.add(&mut graph, &self.x, final_x)?;
 			if let Some(bwd) = &self.backward {
 				// The vocabulary weight update can run in parallel. The host
 				// copy must finish before the final history slot is reused.
@@ -486,67 +486,74 @@ impl ForwardState {
 					partials: &bwd.partials,
 					dq: &bwd.dq,
 				};
-				let dy = kernels.attnres.add_backward(&mut graph, backward, &[dx, downloaded])?;
-				// The vocabulary update still reads self.x. Attention replay
-				// will regenerate A, so the FFN can borrow its buffer now.
-				let x = &self.attn_scratch.out;
-				let mut deps = vec![dy];
-				deps.extend(previous_download);
 				#[cfg(test)]
-				deps.push(graph.add_download(&head.grad, &bwd.ffn_dy, &[dy])?);
-				let replay = kernels.attnres.add_replay(
-					&mut graph,
-					AttnResArgs { output: x, ..mix(model.config.layers).0 },
-					&deps,
-				)?;
-				let (attn, ffn) = model.pairs.last().unwrap();
-				let ffn_done = ffn.add_backward(
-					&mut graph, &kernels.ffn, &self.ffn_scratch, &bwd.ffn,
-					x, &head.grad, &[replay],
-				)?;
-				#[cfg(test)]
-				let ffn_done = graph.add_download(x, &bwd.ffn_x, &[ffn_done])?;
-				#[cfg(test)]
-				let ffn_done = graph.add_download(&self.ffn_scratch.f, &bwd.ffn_f, &[ffn_done])?;
-				#[cfg(test)]
-				let ffn_done = graph.add_download(&bwd.ffn.factors_or_dz, &bwd.ffn_dz, &[ffn_done])?;
-				let dy = kernels.attnres.add_backward(
-					&mut graph, AttnResBackwardArgs { depth: model.config.layers, ..backward }, &[ffn_done],
-				)?;
-				// The last layer's Q, KV and gate logits are still live. Earlier
-				// attention layers will need to replay their input projections.
-				let (replay, updated) = attn.add_output_backward(
-					&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
-					AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dqg: &bwd.attn_dqg }, dy,
-				)?;
-				// The output update, dQ and dKV all read replay results independently.
-				let cache = self.cache.last().unwrap();
-				let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
-				let opt = attn.optimizer.as_ref().unwrap();
-				let dq = kernels.attn.attention.add_dq(
-					&mut graph, args, AttnDQArgs {
-						update_sinks: Some(SinkLionArgs {
-							master: &opt.sink_master, momentum: &opt.sink_momentum, params: super::LION,
-						}),
-						..bwd.attn_dq_args()
-					}, &[replay],
-				)?;
-				let dkv = kernels.attn.attention.add_dkv(
-					&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
-				)?;
-				// The output update consumed A and dY. Reconstruct the input to
-				// attention in A's buffer using the still-live history prefix.
-				#[cfg(test)]
-				let updated = graph.add_download(&head.grad, &bwd.attn_dy, &[updated])?;
-				#[cfg(test)]
-				let updated = graph.add_download(&self.attn_scratch.out, &bwd.attn_a, &[updated])?;
-				let x = &self.attn_scratch.out;
-				let x_ready = kernels.attnres.add_replay(
-					&mut graph, AttnResArgs { output: x, ..mix(model.config.layers - 1).0 }, &[updated],
-				)?;
-				attn.add_input_backward(
-					&mut graph, &bwd.attn_input, (x, x_ready), (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv), &head.grad,
-				)?;
+				let x_free = graph.add_download(&self.x, &bwd.vocab_x, &[x_free])?;
+				let mut ready = [dx, downloaded];
+				// Each pair uses the same workspace. Both input weight updates
+				// must finish before the next pair can reuse X, dQG and dKV.
+				for (i, (attn, ffn)) in model.pairs.iter().enumerate().rev() {
+					let Some(opt) = &attn.optimizer else { break };
+					let depth = 2 * i + 1;
+					let dy = kernels.attnres.add_backward(
+						&mut graph, AttnResBackwardArgs { depth: depth + 2, ..backward }, &ready,
+					)?;
+					// FFN borrows A so its replay can overlap the vocabulary update.
+					let ffn_x = &self.attn_scratch.out;
+					let mut deps = vec![dy];
+					deps.extend(previous_download.take());
+					#[cfg(test)]
+					deps.push(graph.add_download(&head.grad, &bwd.ffn_dy, &[dy])?);
+					let replay = kernels.attnres.add_replay(
+						&mut graph, AttnResArgs { output: ffn_x, ..mix(depth + 1).0 }, &deps,
+					)?;
+					let ffn_done = ffn.add_backward(
+						&mut graph, &kernels.ffn, &self.ffn_scratch, &bwd.ffn,
+						ffn_x, &head.grad, &[replay],
+					)?;
+					#[cfg(test)]
+					let ffn_done = graph.add_download(ffn_x, &bwd.ffn_x, &[ffn_done])?;
+					#[cfg(test)]
+					let ffn_done = graph.add_download(&self.ffn_scratch.f, &bwd.ffn_f, &[ffn_done])?;
+					#[cfg(test)]
+					let ffn_done = graph.add_download(&bwd.ffn.factors_or_dz, &bwd.ffn_dz, &[ffn_done])?;
+					let dy = kernels.attnres.add_backward(
+						&mut graph, AttnResBackwardArgs { depth: depth + 1, ..backward }, &[ffn_done],
+					)?;
+
+					// Keep X through both input weight updates. dA can run while
+					// AttnRes and the three projections reconstruct the attention inputs.
+					// Repeat the original AttnRes summation here. The folded-offset
+					// shortcut can round X differently and invalidate the saved attention
+					// offsets and KV multipliers used by dQ and dKV.
+					let x_ready = graph.add_kernel(&kernels.attnres, mix(depth), &[dy, x_free])?;
+					let projections = attn.add_input_projections(
+						&mut graph, &kernels.attn, &self.x, &self.attn_scratch, None, &[x_ready],
+					)?;
+					let (replay, updated) = attn.add_output_backward(
+						&mut graph, &kernels.attn, &bwd.attn_projection, &self.attn_scratch, &head.grad,
+						AttnReplayArgs { da: &bwd.attn_g, g: &bwd.attn_g, dqg: &bwd.attn_dqg }, dy, projections,
+					)?;
+					// The output update, dQ and dKV all read replay results independently.
+					let cache = &self.cache[i];
+					let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
+					let dq = kernels.attn.attention.add_dq(
+						&mut graph, args, AttnDQArgs {
+							update_sinks: Some(SinkLionArgs {
+								master: &opt.sink_master, momentum: &opt.sink_momentum, params: super::LION,
+							}),
+							..bwd.attn_dq_args()
+						}, &[replay],
+					)?;
+					let dkv = kernels.attn.attention.add_dkv(
+						&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
+					)?;
+					#[cfg(test)]
+					let updated = graph.add_download(&head.grad, &bwd.attn_dy, &[updated])?;
+					ready = attn.add_input_backward(
+						&mut graph, &bwd.attn_input, &self.x, (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv),
+						(&head.grad, updated),
+					)?;
+				}
 			}
 		}
 		Ok(graph.instantiate()?)
@@ -844,6 +851,51 @@ fn benchmark_embedding() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires CUDA, nvcc, a prepared Lion pair and data/train/0000.bin"]
+fn attention_replay_across_pairs() -> Result<()> {
+	let device = CudaDevice::new(0)?;
+	let dir = Path::new("model");
+	let mut config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+	config.validate()?;
+	// Load the prepared pair twice with independent weights and optimizer state.
+	// The second pair overwrites all three projections from the first.
+	let pair = dir.join(format!("layer_{}", config.pairs - 1));
+	let dim = config.model_dim;
+	let heads = config.learned_heads();
+	let load_pair = || -> Result<_> {
+		Ok((
+			AttnLayer::load(&pair.join("attn"), &device, dim, heads, true)?,
+			FfnLayer::load(&pair.join("ffn"), &device, dim, true)?,
+		))
+	};
+	config.pairs = 2;
+	config.layers = 4;
+	let queries = Tensor::from_safetensors_file(dir.join("attnres/attnres_q.safetensors"), device.clone())?;
+	let model = Model { queries: queries.rows(0..config.layers)?, pairs: vec![load_pair()?, load_pair()?], config };
+	let mut diag = Diagnostics::new();
+	let input = StackInput::load(Path::new("data/train/0000.bin"), dir, &model.config, &device, true, &mut diag)?;
+	let state = ForwardState::new(&device, &model.config, &input, &mut diag)?;
+	let kernels = Kernels::new(&device, &model.config, &mut diag)?;
+	let host = PinnedCPUDevice::new(device.clone());
+	let output = Tensor::new_empty(state.x.shape(), DType::E4m3, host)?;
+	let downloads = attention_download_buffers(&device, model.config.pairs, output.size(0))?;
+	let exec = state.build_graph(&device, &model, &kernels, &input, &output, Some(&downloads))?;
+	for _ in 0..2 {
+		exec.launch()?;
+		let a = state.attn_scratch.out.copy_to_cpu()?;
+		let dq = state.backward.as_ref().unwrap().dq.copy_to_cpu()?;
+		device.synchronize()?;
+		assert!(codes(&downloads[0]) != codes(&downloads[1]));
+		// At depth one AttnRes replay reconstructs the embedding input exactly.
+		assert!(codes(&a) == codes(&downloads[0]), "first attention replay used stale projections");
+		for row in floats(&dq).chunks_exact(dim) {
+			assert!(row.iter().all(|v| v.is_finite()) && row.iter().any(|&v| v != 0.0));
+		}
+	}
+	Ok(())
+}
+
+#[test]
 #[ignore = "exports final AttnRes output for the vocabulary benchmark, requires CUDA and prepared data"]
 fn vocab_fixture() -> Result<()> {
 	let device = CudaDevice::new(0)?;
@@ -882,7 +934,7 @@ fn vocab_fixture() -> Result<()> {
 	println!("Mean loss {loss:.6} nats");
 	head.host_loss.save_safetensors_file(output_path("vocab_loss_f32.safetensors"))?;
 	// Export X from the same launch as the loss, before the updates affect the next forward.
-	let x = state.x.copy_to_cpu()?;
+	let x = &state.backward.as_ref().unwrap().vocab_x;
 	let snapshot = || -> Result<_> {
 		let mut result = Vec::new();
 		for (w, state) in params {
@@ -922,7 +974,7 @@ fn vocab_fixture() -> Result<()> {
 	let dq_ffn = bwd.dq.select(last - 2)?.to_cpu()?;
 	let dy = &bwd.attn_dy;
 	let graph_dx = head.grad.copy_to_cpu()?;
-	let attn_x = state.attn_scratch.out.copy_to_cpu()?;
+	let attn_x = state.x.copy_to_cpu()?;
 	let g = state.history_slots[last].select(0)?.to_cpu()?;
 	let g_scale = state.rrms.select(last)?.select(0)?.to_cpu()?;
 	let g_ffn = state.history_slots[last - 1].select(0)?.to_cpu()?;
@@ -935,13 +987,7 @@ fn vocab_fixture() -> Result<()> {
 		assert!(words(grad).iter().all(|&v| v & 0x7f80 != 0x7f80));
 		assert!(words(grad).iter().any(|&v| v != 0));
 	}
-	// AttnRes replay reconstructs the scale from saved_m, which can move a rounding boundary.
-	let mut changed = 0;
-	for (&replay, &original) in codes(&attn_x).iter().zip(codes(&bwd.attn_x)) {
-		assert!(replay.abs_diff(original) <= 1);
-		changed += usize::from(replay != original);
-	}
-	assert!(changed < attn_x.elems() / 1000, "attention X replay changed {changed} codes");
+	assert!(codes(&attn_x) == codes(&bwd.attn_x), "attention X changed during replay");
 	for (row, scale) in [(&g, &g_scale), (&g_ffn, &g_ffn_scale)] {
 		// SAFETY: Each scale is a synchronized FP32 scalar on the CPU.
 		let scale = unsafe { *scale.device_ptr().as_ptr::<f32>() };
@@ -966,7 +1012,7 @@ fn vocab_fixture() -> Result<()> {
 	let a = &state.attn_scratch.out;
 	// Direct replay uses disjoint dA and G to verify the in-place graph.
 	let da = Tensor::new_empty(a.shape(), DType::Bf16, device.clone())?;
-	let replayed = &bwd.attn_a;
+	let replayed = a.copy_to_cpu()?;
 	head.grad.copy_from_cpu(dy)?;
 	let graph_g = bwd.attn_g.copy_to_cpu()?;
 	let graph_dq = bwd.attn_dqg.copy_to_cpu()?;
@@ -996,7 +1042,7 @@ fn vocab_fixture() -> Result<()> {
 	let direct_g = bwd.attn_g.copy_to_cpu()?;
 	let direct_dsinks = bwd.attn_dsinks.copy_to_cpu()?;
 	device.synchronize()?;
-	assert!(codes(replayed) == codes(&forward), "attention replay changed A");
+	assert!(codes(&replayed) == codes(&forward), "attention replay changed A");
 	for (name, graph, direct) in [
 		("G", &graph_g, &direct_g), ("dQG", &graph_dq, &direct_dq), ("dKV", &graph_dkv, &direct_dkv),
 	] {
@@ -1014,12 +1060,11 @@ fn vocab_fixture() -> Result<()> {
 	let ref_attn = super::create_attn_dw_y_kernel(device.clone(), dim, &mut diag)?;
 	let attn_dw = weight_gradient(&ref_attn, &head.grad, a, &attn.y)?;
 
-	// The graph reuses A for X and dY for dX. Reproduce the sum with the pre-update weights.
-	a.copy_from_cpu(&attn_x)?;
+	// The graph keeps X live and replaces dY with dX. Reproduce the sum with the pre-update weights.
 	let ref_q = super::create_input_dw_kernel(device.clone(), "attn_d_qg_weights", attn.qg.size(0), dim, &mut diag)?;
 	let ref_kv = super::create_input_dw_kernel(device.clone(), "attn_d_kv_weights", attn.kv.size(0), dim, &mut diag)?;
-	let dw_q = weight_gradient(&ref_q, &bwd.attn_dqg, a, &attn.qg)?;
-	let dw_kv = weight_gradient(&ref_kv, &bwd.attn_dkv, a, &attn.kv)?;
+	let dw_q = weight_gradient(&ref_q, &bwd.attn_dqg, &state.x, &attn.qg)?;
+	let dw_kv = weight_gradient(&ref_kv, &bwd.attn_dkv, &state.x, &attn.kv)?;
 	let old_q = Tensor::new_empty(attn.qg.shape(), DType::Int8, device.clone())?;
 	let old_kv = Tensor::new_empty(attn.kv.shape(), DType::Int8, device.clone())?;
 	old_q.copy_from_cpu(&before[3][0])?;

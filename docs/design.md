@@ -222,9 +222,11 @@ History[0..64] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          ├─ optional AttnRes backward → final FFN dY (BF16), dQ[63] (FP32)
          │    └─ FFN replay and backward → update W_y and W_f, dX (BF16)
          │         └─ AttnRes backward → last attention dY (BF16), dQ[62] (FP32)
-         │              └─ Attention projection backward → dA (BF16)
-         │                   └─ Attention replay → A (INT8 ×16), G (BF16), dz (BF16)
-         │                        ├─ A and dY → update W_y → replay AttnRes → X_attn (INT8 ×8)
+         │              ├─ Replay AttnRes → X_attn (INT8 ×8) → Q, gate logits and KV
+         │              ├─ Attention projection backward → dA (BF16)
+         │              └─ Replay attention with Q, gate logits, KV and dA
+         │                   └─ A (INT8 ×16), G (BF16), dz (BF16)
+         │                        ├─ A and dY → update W_y
          │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
          │                        │    ├─ sink partials and positional G → update sink K and V
          │                        │    └─ [dQ | dz], W_qg, X_attn → write dX (BF16), update W_qg
@@ -310,7 +312,7 @@ one workspace across layers for the normalized input and branch tensors.
 
 | Forward kernel | Initial pass | Recompute before backward |
 |---|---|---|
-| AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Replay X using the cached statistics |
+| AttnRes | Cache newest history RRMS and save a folded offset at depths ≥ 2 | Use the folded offset for FFN replay and repeat forward arithmetic for attention |
 | Q and gate projections | Write Q and BF16 gate logits to scratch | Recompute both from X |
 | KV projection | Write KV and keep K and positional V multipliers | Reconstruct KV |
 | Attention | Keep folded offsets, reuse A after the output projection | Replay A and compute G and dz in the epilogue |
@@ -318,9 +320,14 @@ one workspace across layers for the normalized input and branch tensors.
 | Output projection | Append Y to history | Skip this projection |
 
 The 32 attention layers share one 32 MiB INT8 output buffer at 16,384
-tokens and width 2,048. The last layer retains Q, packed KV and gate
-logits in scratch through the FFN backward pass. Earlier layers will
-need to recompute them from their AttnRes inputs.
+tokens and width 2,048. FFN backward borrows it for the FFN input while
+the vocabulary update reads X. Once that update finishes, attention
+backward can reuse X. Every attention layer follows the same replay
+sequence, including the last one. AttnRes repeats its forward summation
+to reproduce X exactly. Replaying from the folded offset can change an
+INT8 rounding decision and make the projected Q and KV inconsistent
+with the saved attention offsets. The Q, gate and KV projections run
+independently and leave the forward KV multipliers intact.
 
 Attention replay repeats the original INT8 attention scan with the
 same running maxima, U8 rounding and sink contributions. The epilogue
@@ -339,8 +346,8 @@ The [KV gradient kernel](backward.md#packed-kv-projection-gradient) writes
 124 MiB of BF16 in the forward KV layout. It differentiates the projection
 RMSNorm for learned K and positional V before the store. Both dQ and dKV
 include the receiver scale and feed the [projection GEMMs](#attention-input-projection-backward)
-directly. After the output weight update, AttnRes replays the attention
-input into the 32 MiB buffer that held A.
+directly. X stays live through both input weight updates.
+The output weight update must finish reading dY before dX overwrites it.
 
 The linear output projection backward
 needs its input, original weights and incoming gradient. It can skip
@@ -355,7 +362,8 @@ the 32 MiB E4M3 FFN activation uses the first half of the attention dA
 buffer. With backward disabled it uses the first half of vocabulary dX
 when the head is present.
 
-The stack currently replays the final FFN and the last attention scan.
+The standard model currently provides Lion state for the final pair.
+The [backward graph](graphs/attn_backward.png) shows its dependencies.
 With the standard test inputs, `cargo test --bin x17ai history_only_forward -- --ignored`
 compares KV, A and F byte for byte with and without the optional writes.
 It also compares in-place dZ against a separate BF16 output byte for byte.
