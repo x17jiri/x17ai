@@ -367,7 +367,9 @@ The standard model keeps [Lion state](backward.md#resident-training-buffers)
 for all 28 pairs and the vocabulary head on the GPU during training.
 The [backward graph](graphs/attn_backward.png) shows the final attention
 layer. Its two input weight updates release the shared scratch for the
-preceding pair. Repeat through the first attention layer.
+preceding pair. Repeat through the first attention layer. Once both
+input weight updates in pair 0 finish, one [Lion kernel](backward.md#attnres-query-update)
+applies the accumulated gradients to all AttnRes queries.
 With the standard test inputs, `cargo test --bin x17ai history_only_forward -- --ignored`
 compares KV, A and F byte for byte with and without the optional writes.
 It also compares in-place dZ against a separate BF16 output byte for byte.

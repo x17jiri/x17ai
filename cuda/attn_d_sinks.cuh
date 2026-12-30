@@ -53,10 +53,7 @@ struct AttnDSinks {
 		X17_UNROLL for (usize j = 0; j < CHUNKS; ++j) {
 			usize i = base + j*WARP_SIZE;
 			f32 dx = r * math::fma(-x[j], proj, d[j]);
-			f32 prev = f32(momentum[i]);
-			f32 u = lion.beta1 * prev + (1.0f - lion.beta1) * dx;
-			momentum[i] = bf16(lion.beta2 * prev + (1.0f - lion.beta2) * dx);
-			x[j] -= lion.lr * (f32(u > 0) - f32(u < 0) + lion.decay * x[j]);
+			x[j] = lion.update(x[j], momentum[i], dx);
 			master[i] = x[j];
 			sq += x[j]*x[j];
 		}

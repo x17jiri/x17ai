@@ -17,6 +17,7 @@ void replay(
 }
 
 #include "../../../cuda/attnres_bwd_f8.cuh"
+#include "../../../cuda/lion.cuh"
 
 extern "C" X17_KERNEL(attnres::BLOCK)
 void backward(
@@ -29,4 +30,12 @@ void backward(
 extern "C" X17_KERNEL(attnres::BLOCK)
 void reduce_query(const f32 *partials, usize rows, f32 *dq) {
 	attnres::reduce_query<{{model_dim}}>(partials, rows, dq);
+}
+
+// Earlier sources still read every later query for dK. Update once after the sweep.
+extern "C" X17_KERNEL(attnres::BLOCK)
+void update_queries(f32 *queries, const f32 *dq, bf16 *momentum, Lion lion) {
+	static_assert({{model_dim}} % attnres::BLOCK == 0);
+	const size_t i = size_t(blockIdx.x) * attnres::BLOCK + threadIdx.x;
+	queries[i] = lion.update(queries[i], momentum[i], dq[i]);
 }

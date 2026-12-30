@@ -9,7 +9,7 @@ use crate::tensor::Tensor;
 use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
 use super::graph::{CudaGraph, Direct, GraphKernel, LaunchTarget, Node};
-use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, tensor_check};
+use super::{CudaDevice, cuda_shim::CudaKernel, kernel_build, lion::Lion, tensor_check};
 
 const THREADS: usize = 128;
 
@@ -51,6 +51,7 @@ pub struct AttnResKernel {
 	replay_kernel: CudaKernel,
 	backward_kernel: CudaKernel,
 	reduce_kernel: CudaKernel,
+	update_kernel: CudaKernel,
 	model_dim: usize,
 }
 
@@ -109,7 +110,8 @@ impl AttnResKernel {
 		let replay_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "replay", 0, diag)?;
 		let backward_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "backward", 0, diag)?;
 		let reduce_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "reduce_query", 0, diag)?;
-		Ok(Self { device, kernel, replay_kernel, backward_kernel, reduce_kernel, model_dim })
+		let update_kernel = kernel_build::load_cubin_kernel(&device.stream, &cubin, "update_queries", 0, diag)?;
+		Ok(Self { device, kernel, replay_kernel, backward_kernel, reduce_kernel, update_kernel, model_dim })
 	}
 
 	/// Run from depth = count down to 1. Wait for all other readers of the
@@ -177,6 +179,37 @@ impl AttnResKernel {
 			(graph, &[ready][..]).launch(
 				&self.device, &self.reduce_kernel, [dim / (THREADS / 32), 1, 1], [THREADS, 1, 1], 0,
 				&mut [(&raw mut p).cast(), (&raw mut rows).cast(), (&raw mut out).cast()],
+			)
+		}
+	}
+
+	/// Update all FP32 queries after the last reader of the original queries.
+	pub fn add_query_update<'a>(
+		&'a self, graph: &mut CudaGraph<'a>, query: &'a Tensor, dq: &'a Tensor,
+		momentum: &'a Tensor, mut params: Lion, deps: &[Node],
+	) -> Result<Node, ErrPack<TensorOpError>> {
+		const OP: &str = "AttnRes query update";
+		let [rows, dim] = tensor_check::matrix_shape(
+			OP, "query", query, [None, Some(self.model_dim)], &self.device, DType::F32,
+		)?;
+		let shape = [Some(rows), Some(dim)];
+		tensor_check::matrix_shape(OP, "dq", dq, shape, &self.device, DType::F32)?;
+		tensor_check::matrix_shape(OP, "momentum", momentum, shape, &self.device, DType::Bf16)?;
+		if !params.valid() {
+			return Err(ErrPack::new(TensorOpError::Other, "invalid AttnRes Lion parameters"));
+		}
+		if tensor_check::overlaps(query, dq) || tensor_check::overlaps(query, momentum)
+			|| tensor_check::overlaps(dq, momentum)
+		{
+			return Err(ErrPack::new(TensorOpError::Other, "AttnRes query update requires distinct buffers"));
+		}
+		let [mut q, mut g, mut m] = [query, dq, momentum].map(Tensor::device_ptr);
+		// SAFETY: update_queries takes these three contiguous buffers and Lion by value.
+		// The model dimension is a multiple of THREADS, so the grid covers every element.
+		unsafe {
+			(graph, deps).launch(
+				&self.device, &self.update_kernel, [query.elems() / THREADS, 1, 1], [THREADS, 1, 1], 0,
+				&mut [(&raw mut q).cast(), (&raw mut g).cast(), (&raw mut m).cast(), (&raw mut params).cast()],
 			)
 		}
 	}

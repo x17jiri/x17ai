@@ -86,6 +86,7 @@ impl Config {
 struct Model {
 	config: Config,
 	queries: Tensor,
+	query_momentum: Option<Tensor>,
 	pairs: Vec<(AttnLayer, FfnLayer)>,
 }
 
@@ -102,11 +103,22 @@ impl Model {
 			[config.layers - 1 + usize::from(dir.join("vocab").is_dir()), dim],
 			DType::F32,
 		)?;
+		let query_momentum = if lion {
+			let state = dir.join("attnres/lion");
+			if !state.join("q_momentum.safetensors").is_file() {
+				return Err(invalid_data(format!(
+					"Missing AttnRes momentum. Run python init_model.py --add-attnres-lion --output {}", dir.display(),
+				)).into());
+			}
+			Some(load_tensor(&state, "q_momentum", device, [config.layers, dim], DType::Bf16)?)
+		} else {
+			None
+		};
 		let mut pairs = Vec::with_capacity(config.pairs);
 		for i in 0..config.pairs {
 			pairs.push(config.load_pair(dir, device, i, lion)?);
 		}
-		Ok(Self { config, queries, pairs })
+		Ok(Self { config, queries, query_momentum, pairs })
 	}
 }
 
@@ -567,6 +579,13 @@ impl ForwardState {
 						&mut graph, &bwd.attn_input, &self.x, (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv),
 						(&head.grad, updated),
 					)?;
+					// Only a complete sweep writes every dQ row. Earlier sources
+					// need the original queries for their key gradients.
+					if i == 0 && let Some(momentum) = &model.query_momentum {
+						kernels.attnres.add_query_update(
+							&mut graph, &model.queries, &bwd.dq, momentum, super::LION, &ready,
+						)?;
+					}
 				}
 			}
 		}
@@ -622,7 +641,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 		);
 		if let Some(bwd) = &state.backward {
 			println!(
-				"Applied one Lion step to the vocabulary and all {} pairs' projections and sinks in memory. Reported loss precedes the update.",
+				"Applied one Lion step to the vocabulary, AttnRes queries and all {} pairs' projections and sinks in memory. Reported loss precedes the update.",
 				model.config.pairs,
 			);
 			// Only the learned heads contribute. Read these small vectors outside graph timing.
@@ -881,7 +900,7 @@ fn attention_replay_across_pairs() -> Result<()> {
 	config.pairs = 2;
 	config.layers = 4;
 	let queries = Tensor::from_safetensors_file(dir.join("attnres/attnres_q.safetensors"), device.clone())?;
-	let model = Model { queries: queries.rows(0..config.layers)?, pairs, config };
+	let model = Model { queries: queries.rows(0..config.layers)?, query_momentum: None, pairs, config };
 	let mut diag = Diagnostics::new();
 	let input = StackInput::load(Path::new("data/train/0000.bin"), dir, &model.config, &device, true, &mut diag)?;
 	let state = ForwardState::new(&device, &model.config, &input, &mut diag)?;
@@ -942,18 +961,42 @@ fn lion_all_pairs() -> Result<()> {
 		device.synchronize()?;
 		Ok(rows)
 	};
+	// Check the first update and a replay that reads nonzero queries and momentum.
 	let before = sample()?;
-	exec.launch()?;
+	let momentum = model.query_momentum.as_ref().unwrap();
+	let bwd = state.backward.as_ref().unwrap();
+	let mut q = model.queries.copy_to_cpu()?;
+	let mut m = momentum.copy_to_cpu()?;
+	device.synchronize()?;
+	for _ in 0..2 {
+		exec.launch()?;
+		let next_q = model.queries.copy_to_cpu()?;
+		let next_m = momentum.copy_to_cpu()?;
+		let dq = bwd.dq.copy_to_cpu()?;
+		device.synchronize()?;
+		for (i, row) in floats(&dq).chunks_exact(model.config.model_dim).enumerate() {
+			assert!(row.iter().all(|v| v.is_finite()) && row.iter().any(|&v| v != 0.0), "invalid query gradient {i}");
+		}
+		let lion = super::LION;
+		let bf = |t: &Tensor, i: usize| f32::from_bits((words(t)[i] as u32) << 16);
+		for (i, &grad) in floats(&dq).iter().enumerate() {
+			let weight = floats(&q)[i];
+			let prev = bf(&m, i);
+			let u = lion.beta1 * prev + (1.0 - lion.beta1) * grad;
+			let sign = if u == 0.0 { 0.0 } else { u.signum() };
+			let expected_q = weight - lion.lr * (sign + lion.decay * weight);
+			let expected_m = lion.beta2 * prev + (1.0 - lion.beta2) * grad;
+			let tol = 0.004 * expected_m.abs() + 1e-7 * (prev.abs() + grad.abs());
+			assert!((bf(&next_m, i) - expected_m).abs() <= tol, "AttnRes momentum {i}");
+			assert!((floats(&next_q)[i] - expected_q).abs() <= 2e-7 * (weight.abs() + lion.lr), "AttnRes query {i}");
+		}
+		q = next_q;
+		m = next_m;
+	}
 	let after = sample()?;
 	for (i, (old, new)) in before.iter().zip(&after).enumerate() {
 		assert!(words(old) != words(new), "unchanged momentum in pair {}, sample {}", i / 7, i % 7);
 		assert!(words(new).iter().all(|v| v & 0x7f80 != 0x7f80), "non-finite momentum in pair {}", i / 7);
-	}
-	let bwd = state.backward.as_ref().unwrap();
-	let dq = bwd.dq.copy_to_cpu()?;
-	device.synchronize()?;
-	for (i, row) in floats(&dq).chunks_exact(model.config.model_dim).enumerate() {
-		assert!(row.iter().all(|v| v.is_finite()) && row.iter().any(|&v| v != 0.0), "invalid query gradient {i}");
 	}
 	Ok(())
 }

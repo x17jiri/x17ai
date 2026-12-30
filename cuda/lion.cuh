@@ -2,16 +2,24 @@
 
 #include "utils.cuh"
 
-// The master weight is split between the existing INT8 code and a signed
-// fraction of one code step. All four entries are owned by the same thread.
 struct Lion {
 	f32 lr, beta1, beta2, decay;
+
+	// FP32 master weights for attention sinks and AttnRes queries.
+	X17_DEVICE f32 update(f32 weight, bf16 &momentum, f32 grad) const {
+		const f32 prev = f32(momentum);
+		const f32 u = beta1 * prev + (1.0f - beta1) * grad;
+		momentum = bf16(beta2 * prev + (1.0f - beta2) * grad);
+		return weight - lr * (f32(u > 0) - f32(u < 0) + decay * weight);
+	}
 
 	template<typename T>
 	struct alignas(4 * sizeof(T)) Four {
 		T v[4];
 	};
 
+	// Each thread owns four master weights split between INT8 codes and
+	// signed fractions of one code step.
 	X17_DEVICE void update4(
 		i8 *weights, i16 *remainder, bf16 *momentum, usize index,
 		u32 old_codes, const f32 (&grad)[4]

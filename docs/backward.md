@@ -3,11 +3,11 @@
 The [stack graph](../src/stack.rs) with `--lion` runs all 28 attention/FFN
 pairs forward. Backward starts at the [vocabulary head](graphs/vocab_backward.png),
 runs [FFN](graphs/ffn_backward.png) then [attention](graphs/attn_backward.png)
-for pairs 27 through 0, and stops at the first attention input gradient.
+for pairs 27 through 0, then updates the AttnRes queries.
 Lion updates the vocabulary matrix, both FFN projections, the attention
-Q, gate, KV and output projections, and the attention sinks in GPU memory.
-The [remaining work](#remaining-work-for-full-attnres) includes updates
-for embeddings, AttnRes queries and temperatures.
+Q, gate, KV and output projections, the attention sinks and the AttnRes
+queries in GPU memory. The [remaining work](#remaining-work-for-full-attnres)
+includes updates for embeddings and temperatures.
 
 Both branches rerun the original AttnRes forward kernel on the live
 history prefix to reproduce their INT8 inputs exactly. AttnRes backward
@@ -18,7 +18,7 @@ still uses the saved folded offsets to compute gradients.
 The default 56-layer model uses 16,384 tokens, width 2,048 and vocabulary
 size 32,768. The table counts shared allocations once. Projection and
 vocabulary optimizer state includes INT16 remainders and BF16 momentum.
-Sinks have FP32 masters and BF16 momentum.
+Sinks and AttnRes queries have FP32 masters and BF16 momentum.
 
 | GPU tensors | 56 layers (MiB) | 64 layers (MiB) |
 |---|---:|---:|
@@ -26,17 +26,18 @@ Sinks have FP32 masters and BF16 momentum.
 | Lion for all attention projections and sinks | 1,750.64 | 2,000.73 |
 | Lion for all FFN projections | 1,344.00 | 1,536.00 |
 | Lion for vocabulary projection | 256.00 | 256.00 |
+| Lion momentum for AttnRes queries | 0.22 | 0.25 |
 | E4M3 history, reused for gradients | 1,824.00 | 2,080.00 |
 | AttnRes and attention forward statistics | 224.06 | 256.06 |
 | Shared scratch, token IDs, loss and gradients | 480.88 | 480.94 |
-| **Total** | **6,781.63** | **7,622.36** |
+| **Total** | **6,781.85** | **7,622.61** |
 
-During a complete step on an 8 GiB RTX 3060 Ti, `nvidia-smi` reported a
-peak of 7,031 MiB used and 941 MiB free at 56 layers. At 64 layers it
-reported 7,907 MiB used and 65 MiB free. The driver reserved about 220 MiB.
-The default graph reuses scratch across pairs and keeps all 3,350.64 MiB
+Before adding query momentum, `nvidia-smi` reported a peak of 7,031 MiB
+used and 941 MiB free on an 8 GiB RTX 3060 Ti at 56 layers. At 64 layers
+it reported 7,907 MiB used and 65 MiB free. The driver reserved about 220 MiB.
+The default graph reuses scratch across pairs and keeps all 3,350.85 MiB
 of current optimizer state on the GPU. The budget excludes future optimizer
-state for embeddings, queries and temperatures. BF16 momentum for the
+state for embeddings and temperatures. BF16 momentum for the
 embedding table alone would take another 128 MiB.
 
 ## FFN projections
@@ -488,6 +489,20 @@ in 4 MiB of reusable scratch. A second kernel sums them in a fixed order
 into the 56 × 2,048 FP32 query gradient table (448 KiB). No additional
 history allocation is needed.
 
+### AttnRes query update
+
+The [query update](../templates/attnres/kernel.cu) waits for both input
+weight updates in pair 0. It applies [Lion](../cuda/lion.cuh) to the entire
+FP32 table in one launch and leaves dQ available for inspection. Each thread
+updates one query component and its BF16 momentum. All 56 rows together
+need 224 KiB of momentum. The base learning rate and decay match the
+projection updates.
+
+Updating a query during its reduction would change the key gradients
+of earlier sources, which still read that query. The embedding backward
+step at depth one will also need the original queries. When adding that
+step, make the query update wait for it.
+
 ## Remaining work for Full AttnRes
 
 Prefer folding uniform factors into an existing scale. When a factor
@@ -501,7 +516,6 @@ cancel a factor.
 | Stage | Status and dependencies |
 |---|---|
 | Temperature | Each attention layer has its own FP32 gradient. The optimizer update remains pending. [Try one tenth of the base learning rate](../notes.md#attention-temperature-and-gradient-noise). |
-| AttnRes queries | The graph computes all 56 FP32 query gradients. Update the queries after the reverse sweep so earlier steps can still use their original values. |
 | Embedding | Run the depth-one AttnRes backward step, sum gradients for repeated token IDs and update the embedding table. |
 | Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
 
@@ -609,9 +623,10 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   independent copies of the prepared pair. It checks that backward recovers
   the first attention output exactly after the second pair overwrote Q, KV
   and gate logits, and that both pairs produce query gradients.
-- `cargo test --bin x17ai lion_all_pairs -- --ignored` runs the complete
-  sweep, samples momentum before and after the step for every pair and
-  checks every AttnRes query gradient.
+- `cargo test --bin x17ai lion_all_pairs -- --ignored` runs two complete
+  sweeps, samples projection and sink momentum in every pair, and checks
+  every AttnRes query and momentum against a CPU Lion step using the
+  corresponding FP32 dQ on each launch.
 - `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice
   with only the final pair enabled for backward so its scratch stays live.
   It checks the second Lion step for all six projection matrices of the

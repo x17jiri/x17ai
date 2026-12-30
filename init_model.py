@@ -77,6 +77,22 @@ def load_queries(path: Path, receivers: int, dim: int) -> tuple[torch.Tensor, bo
 	return q, False
 
 
+def init_query_lion(output: Path, queries: torch.Tensor) -> None:
+	"""FP32 queries are their own master weights. Preserve existing momentum."""
+	state = output / "attnres/lion"
+	state.mkdir(exist_ok=True)
+	path = state / "q_momentum.safetensors"
+	if path.exists():
+		momentum = load_file(str(path)).get("q_momentum")
+		if momentum is None or momentum.shape != queries.shape or momentum.dtype != torch.bfloat16:
+			raise ValueError(f"invalid AttnRes momentum in {path}")
+		return
+	with TemporaryDirectory(dir=state) as tmp:
+		new = Path(tmp) / path.name
+		save_file({"q_momentum": torch.zeros_like(queries, dtype=torch.bfloat16)}, str(new))
+		path.hardlink_to(new)
+
+
 def compact_queries(output: Path) -> None:
 	config = json.loads((output / "config.json").read_text())
 	path = output / "attnres/attnres_q.safetensors"
@@ -106,6 +122,7 @@ def add_vocab(output: Path) -> None:
 		save_file({"attnres_q": queries}, str(root / path.name))
 		(root / path.name).replace(path)
 		(root / "vocab").rename(output / "vocab")
+	init_query_lion(output, queries)
 
 
 def init_gates(root: Path, pairs: int, seed: int, heads: int, dim: int) -> None:
@@ -257,6 +274,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		(root / "attnres").mkdir()
 		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
+		init_query_lion(root, queries)
 		gate_rng = torch.Generator(device="cpu").manual_seed(seed + 3)
 		for i in range(pairs):
 			init_pair(root / f"layer_{i}", rng, gate_rng)
@@ -274,6 +292,7 @@ if __name__ == "__main__":
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
 	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for all attention projections and sinks")
+	extend.add_argument("--add-attnres-lion", action="store_true", help="Add missing Lion momentum for AttnRes queries")
 	extend.add_argument("--add-ffn-lion", action="store_true", help="Add missing Lion state for all FFN projections")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
@@ -290,6 +309,16 @@ if __name__ == "__main__":
 			config = json.loads((args.output / "config.json").read_text())
 			init_gates(args.output, config["pairs"], config["seed"], config["N_HEADS"], config["MODEL_DIM"])
 			print(f"Initialized missing attention gates in {args.output}")
+			raise SystemExit(0)
+		if args.add_attnres_lion:
+			config = json.loads((args.output / "config.json").read_text())
+			if not (args.output / "vocab").is_dir():
+				raise ValueError("add the vocabulary head first with --add-vocab")
+			queries, legacy = load_queries(args.output / "attnres/attnres_q.safetensors", config["layers"] + 1, config["MODEL_DIM"])
+			if legacy:
+				raise ValueError("compact the query table first with --compact-queries")
+			init_query_lion(args.output, queries)
+			print(f"AttnRes query momentum ready in {args.output}")
 			raise SystemExit(0)
 		if args.add_ffn_lion or args.add_attn_lion:
 			branch = "ffn" if args.add_ffn_lion else "attn"
