@@ -33,6 +33,8 @@ mod vocab;
 const LION: Lion = Lion {
 	lr: 1e-4, beta1: 0.9, beta2: 0.99, decay: 0.1,
 };
+// Scale the step itself because Lion takes the sign of the momentum blend.
+const TEMPERATURE_LION: Lion = Lion { lr: LION.lr * 0.1, ..LION };
 
 const HEAD_DIM: usize = 32;
 const N_HEADS: usize = 64;

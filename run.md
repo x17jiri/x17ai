@@ -159,10 +159,11 @@ The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
 Append `--lion` to update the active input embeddings, vocabulary matrix, all AttnRes queries,
-both projections of every FFN, and the Q, gate, KV and output projections
-and sinks of every attention layer. Each launch applies
-one step per sequence with learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
-decay 0.1. Loss is measured before the update.
+both projections of every FFN, and the Q, gate, KV and output projections,
+sinks and learned temperatures of every attention layer. Each launch applies
+one step per sequence with base learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
+decay 0.1. Temperatures use one tenth of the base learning rate (0.00001).
+Loss is measured before the update.
 The updated weights and optimizer state live in GPU memory and
 are discarded when the process exits.
 
@@ -172,6 +173,9 @@ New models include optimizer state for all pairs. In each pair,
 `layer_N/attn/lion/` holds the same pairs for `q`, `gate`, `kv` and `y`.
 It also holds `sinks_master.safetensors` in FP32 and
 `sinks_momentum.safetensors` in BF16, with learned K rows followed by all V rows.
+The FP32 temperatures serve as their own masters. Each layer stores
+`temperature_momentum.safetensors` in the same `attn/lion/` directory
+as a BF16 tensor of shape `[64, 1]`.
 For older models, run `python init_model.py --add-attn-lion` to add missing
 state even if the output projection already has its two files. Use
 `python init_model.py --add-ffn-lion` for missing FFN state.
@@ -207,6 +211,8 @@ BF16 query gradient (60 MiB), BF16 packed KV gradient (124 MiB) and
 FP32 per-head temperature gradients. The dQ kernel also sums learned sink
 gradients per block. A reduction kernel finishes those sums, handles the
 positional V sinks and updates the normalized copies from FP32 masters.
+The temperature reduction waits for both dQ and dKV and updates only the
+60 learned heads. The four positional slots remain zero.
 Once the output update has read A and dY and the sink reduction has finished,
 Q and gate jointly write BF16 dX into the dY buffer and the KV
 projection adds to it in place. Each weight update uses X and starts
@@ -218,8 +224,8 @@ The [AttnRes query update](docs/backward.md#attnres-query-update) and
 [sparse embedding update](docs/backward.md#sparse-embedding-update) can then
 run concurrently. Each input ID receives one update using the FP32 sum
 of its gradients. Unused rows retain their weights and momentum without
-decay. Temperatures remain unchanged. After timing the graph,
-`--lion` reports the temperature and gradient ranges for the final attention
+decay. After timing the graph, `--lion` reports the updated temperature
+range and the gradient range from that step for the final attention
 layer's learned heads. A reuses the FFN replay input buffer.
 The shared dA and G buffer takes 64 MiB. At the default dimensions
 the 3.75 MiB of learned sink partials reuse the 4 MiB AttnRes

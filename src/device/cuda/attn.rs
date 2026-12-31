@@ -300,7 +300,7 @@ impl AttnKernel {
 		&self, args: AttnKernelArgs, gradients: AttnDQArgs,
 	) -> Result<(), ErrPack<TensorOpError>> {
 		self.launcher.submit_dq(args, gradients, Direct)?;
-		self.launcher.reduce_temperature(gradients, Direct)?;
+		self.launcher.reduce_temperature(args, gradients, None, Direct)?;
 		self.launcher.reduce_sinks(args, gradients, Direct)
 	}
 
@@ -309,8 +309,42 @@ impl AttnKernel {
 		gradients: AttnDQArgs<'a>, deps: &[Node],
 	) -> Result<Node, ErrPack<TensorOpError>> {
 		let ready = self.launcher.submit_dq(args, gradients, (&mut *graph, deps))?;
-		let temp = self.launcher.reduce_temperature(gradients, (&mut *graph, &[ready][..]))?;
+		let temp = self.launcher.reduce_temperature(args, gradients, None, (&mut *graph, &[ready][..]))?;
 		self.launcher.reduce_sinks(args, gradients, (graph, &[temp][..]))
+	}
+
+	/// Return the prerequisites for the Q/gate and KV input GEMMs. Sinks only
+	/// need dQ. The temperature update must wait for both readers of the old
+	/// weights and finish before the next pair reuses the temperature partials.
+	pub fn add_backward_lion<'a>(
+		&'a self, graph: &mut CudaGraph<'a>, args: AttnKernelArgs<'a>,
+		dq: AttnDQArgs<'a>, dkv: AttnDKVArgs<'a>, temperature: TemperatureLionArgs<'a>,
+		deps: &[Node],
+	) -> Result<(Node, Node), ErrPack<TensorOpError>> {
+		const OP: &str = "attention temperature update";
+		let m = temperature.momentum;
+		tensor_check::vector_shape(OP, "momentum", m, self.launcher.config.n_heads, &self.launcher.device, DType::Bf16)?;
+		if !temperature.params.valid() {
+			return Err(ErrPack::new(TensorOpError::Other, "invalid temperature Lion parameters"));
+		}
+		let buffers = [
+			args.q, args.kv, args.gate_logits, args.out, args.sink_k, args.sink_v,
+			dq.g, dq.dqg, dq.partials, dq.d_temperature, dq.sink_partials, dq.d_sinks,
+			dkv.g, dkv.kv_rrms, dkv.dkv,
+		];
+		let other = buffers.into_iter().chain(args.saved_m)
+			.chain(dq.update_sinks.into_iter().flat_map(|opt| [opt.master, opt.momentum]));
+		let t = args.attn_temperature;
+		if tensor_check::overlaps(t, m)
+			|| other.into_iter().any(|b| tensor_check::overlaps(b, t) || tensor_check::overlaps(b, m))
+		{
+			return Err(ErrPack::new(TensorOpError::Other, "temperature updates require disjoint buffers"));
+		}
+		let q = self.launcher.submit_dq(args, dq, (&mut *graph, deps))?;
+		let kv = self.add_dkv(graph, args, dkv, deps)?;
+		let sinks = self.launcher.reduce_sinks(args, dq, (&mut *graph, &[q][..]))?;
+		let temp = self.launcher.reduce_temperature(args, dq, Some(temperature), (graph, &[q, kv][..]))?;
+		Ok((sinks, temp))
 	}
 
 	pub fn dkv(
@@ -416,6 +450,12 @@ pub struct AttnReplayArgs<'a> {
 #[derive(Clone, Copy)]
 pub struct SinkLionArgs<'a> {
 	pub master: &'a Tensor,
+	pub momentum: &'a Tensor,
+	pub params: Lion,
+}
+
+pub struct TemperatureLionArgs<'a> {
+	/// BF16 [n_heads, 1]. Only the learned prefix is updated.
 	pub momentum: &'a Tensor,
 	pub params: Lion,
 }
@@ -716,16 +756,26 @@ impl AttnKernelLauncher {
 	}
 
 	fn reduce_temperature<'a, T: LaunchTarget<'a>>(
-		&'a self, gradients: AttnDQArgs<'a>, target: T,
+		&'a self, args: AttnKernelArgs<'a>, gradients: AttnDQArgs<'a>,
+		update: Option<TemperatureLionArgs<'a>>, target: T,
 	) -> Result<T::Output, ErrPack<TensorOpError>> {
 		let mut count = gradients.partials.shape()[1];
 		let mut partials = gradients.partials.device_ptr().ptr;
 		let mut dt = gradients.d_temperature.device_ptr().ptr;
-		// SAFETY: submit_dq checked the partials and destination before this reduction.
+		let mut temperature = args.attn_temperature.device_ptr().ptr;
+		let (mut momentum, mut lion) = match update {
+			Some(opt) => (opt.momentum.device_ptr().ptr, opt.params),
+			None => (std::ptr::null_mut(), Lion { lr: 0., beta1: 0., beta2: 0., decay: 0. }),
+		};
+		// SAFETY: submit_dq validates the gradient buffers. add_backward_lion
+		// validates momentum. A null momentum leaves temperatures unchanged.
 		unsafe {
 			target.launch(
 				&self.device, &self.reduce_temperature, [self.config.n_heads, 1, 1], [32, 1, 1], 0,
-				&mut [(&raw mut count).cast(), (&raw mut partials).cast(), (&raw mut dt).cast()],
+				&mut [
+					(&raw mut count).cast(), (&raw mut partials).cast(), (&raw mut dt).cast(),
+					(&raw mut temperature).cast(), (&raw mut momentum).cast(), (&raw mut lion).cast(),
+				],
 			)
 		}
 	}

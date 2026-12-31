@@ -69,16 +69,23 @@ void attn_dkv(
 	DKV::run(tokens, q, kv, temperature, saved_m, g, kv_rrms, dkv, sqrt_model_dim, window);
 }
 
-// One warp per head, with one partial per 16 receivers.
+// One warp per head, with one partial per 16 receivers. During training
+// both dQ and dKV must finish reading the old temperatures first.
 extern "C" X17_KERNEL(32)
-void reduce_temperature(usize count, const f32 *partials, f32 *dt) {
+void reduce_temperature(
+	usize count, const f32 *partials, f32 *dt, f32 *temperature, bf16 *momentum, Lion lion
+) {
 	usize h = blockIdx.x;
 	f32 sum = 0;
 	if (h < LEARNED_HEADS) {
 		for (usize i = threadIdx.x; i < count; i += WARP_SIZE) sum += partials[h*count + i];
 		X17_UNROLL for (usize d = 16; d > 0; d >>= 1) sum += shuffle_xor_sync(sum, d);
 	}
-	if (threadIdx.x == 0) dt[h] = sum;
+	if (threadIdx.x != 0) return;
+	dt[h] = sum;
+	if (momentum && h < LEARNED_HEADS) {
+		temperature[h] = lion.update(temperature[h], momentum[h], sum);
+	}
 }
 
 extern "C" X17_KERNEL(32)

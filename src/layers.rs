@@ -56,6 +56,7 @@ pub struct AttnOptimizer {
 	pub qg: LionState,
 	pub sink_master: Tensor,
 	pub sink_momentum: Tensor,
+	pub temperature_momentum: Tensor,
 	pub kv: LionState,
 	pub y: LionState,
 }
@@ -245,6 +246,11 @@ impl AttnLayer {
 		}
 		let optimizer = if train {
 			let state = dir.join("lion");
+			if !state.join("temperature_momentum.safetensors").is_file() {
+				return Err(invalid_data(format!(
+					"Missing temperature momentum in {}. Run python init_model.py --add-attn-lion for this model", state.display(),
+				)).into());
+			}
 			for name in ["q", "gate", "kv", "y"] {
 				if state.join(format!("{name}_remainder.safetensors")).is_file() {
 					continue;
@@ -269,6 +275,7 @@ impl AttnLayer {
 				},
 				sink_master: load_tensor(&state, "sinks_master", device, sinks, DType::F32)?,
 				sink_momentum: load_tensor(&state, "sinks_momentum", device, sinks, DType::Bf16)?,
+				temperature_momentum: load_tensor(&state, "temperature_momentum", device, [N_HEADS, 1], DType::Bf16)?,
 				kv: LionState::load(&state, "kv_", device, [q_width + ATTN_WIDTH, dim])?,
 				y: LionState::load(&state, "y_", device, y_shape)?,
 			})

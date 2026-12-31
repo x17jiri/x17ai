@@ -5,9 +5,9 @@ pairs forward. Backward starts at the [vocabulary head](graphs/vocab_backward.pn
 runs [FFN](graphs/ffn_backward.png) then [attention](graphs/attn_backward.png)
 for pairs 27 through 0, then gathers the embedding gradient at depth one.
 Lion updates the vocabulary matrix, both FFN projections, the attention
-Q, gate, KV and output projections, the attention sinks, the AttnRes
+Q, gate, KV and output projections, the attention sinks, the learned
+[head temperatures](#attention-query-and-temperature-gradients), the AttnRes
 queries and the [active embedding rows](#sparse-embedding-update) in GPU memory.
-The [temperature update](#remaining-work-for-full-attnres) is still pending.
 
 Both branches rerun the original AttnRes forward kernel on the live
 history prefix to reproduce their INT8 inputs exactly. AttnRes backward
@@ -18,12 +18,12 @@ still uses the saved folded offsets to compute gradients.
 The default 56-layer model uses 16,384 tokens, width 2,048 and vocabulary
 size 16,384. The table counts shared allocations once. Projection and
 vocabulary optimizer state includes INT16 remainders and BF16 momentum.
-Embeddings, sinks and AttnRes queries have FP32 masters and BF16 momentum.
+Embeddings, sinks, head temperatures and AttnRes queries have FP32 masters and BF16 momentum.
 
 | GPU tensors | 56 layers (MiB) | 64 layers (MiB) |
 |---|---:|---:|
 | Parameters including both token tables | 838.05 | 948.63 |
-| Lion for all attention projections and sinks | 1,750.64 | 2,000.73 |
+| Lion for attention projections, sinks and temperatures | 1,750.64 | 2,000.73 |
 | Lion for all FFN projections | 1,344.00 | 1,536.00 |
 | Lion for vocabulary projection | 128.00 | 128.00 |
 | Lion for input embeddings | 192.00 | 192.00 |
@@ -31,15 +31,15 @@ Embeddings, sinks and AttnRes queries have FP32 masters and BF16 momentum.
 | E4M3 history, reused for gradients | 1,824.00 | 2,080.00 |
 | AttnRes and attention forward statistics | 224.06 | 256.06 |
 | Shared scratch, token IDs, loss and gradients | 480.88 | 480.94 |
-| **Total** | **6,781.85** | **7,622.61** |
+| **Total** | **6,781.85** | **7,622.62** |
 
 With the old 32K vocabulary and before adding query momentum,
 `nvidia-smi` reported a peak of 7,031 MiB
 used and 941 MiB free on an 8 GiB RTX 3060 Ti at 56 layers. At 64 layers
 it reported 7,907 MiB used and 65 MiB free. The driver reserved about 220 MiB.
-The default graph reuses scratch across pairs and keeps all 3,414.85 MiB
-of current optimizer state on the GPU. The budget excludes future optimizer
-state for temperatures.
+The default graph reuses scratch across pairs and keeps all 3,414.86 MiB
+of optimizer state on the GPU. Temperature momentum adds 128 bytes per
+attention layer, or 3.5 KiB across all 28 pairs.
 
 ## FFN projections
 
@@ -231,8 +231,17 @@ and FP16 MMA for `dS @ K`, both with FP32 accumulation. It leaves V and K
 at ×8 and ×16 and folds both corrections into the epilogue.
 There is no global score matrix. The epilogue computes the temperature
 partial before rounding dQ, including when temperature is zero. One warp
-per head reduces the partials in fixed order and writes zero for each
-positional head. The temperature optimizer is pending. See the
+per head [reduces the partials](../templates/attn/kernel.cu) in fixed order
+and writes the FP32 gradient, including zeros for positional heads.
+
+With `--lion`, the reduction waits for dQ and dKV to finish reading the
+old temperatures. Lane zero updates each learned FP32 multiplier and its
+BF16 momentum. Lion uses one tenth of the base step size (`1e-5`), the
+same decay and the full gradient. Positional slots are untouched.
+Sink reduction only needs dQ, so the Q and gate input gradient can still
+overlap dKV. The KV input gradient waits for the temperature reduction
+before the next pair can reuse the partials. Standalone dQ leaves the
+temperatures unchanged. See the
 [temperature monitoring plan](../notes.md#attention-temperature-and-gradient-noise).
 
 With 16,384 tokens and 60 learned heads, decoded BF16 dQ takes 60 MiB.
@@ -540,10 +549,10 @@ tokens or branches. Normalizing FP8 codes and saving a decode scale
 preserves the original magnitude, so that operation alone does not
 cancel a factor.
 
-| Stage | Status and dependencies |
-|---|---|
-| Temperature | Each attention layer has its own FP32 gradient. The optimizer update remains pending. [Try one tenth of the base learning rate](../notes.md#attention-temperature-and-gradient-noise). |
-| Sliding window | Keep [`WINDOW_SIZE = 0`](../src/main.rs) while developing and benchmarking the backward kernels. After backward is complete, compare finite windows against full causal attention on throughput and validation loss, then set the training window. Use the same window for forward, replay and backward. |
+The current [`WINDOW_SIZE = 0`](../src/main.rs) keeps full causal attention
+as the benchmark baseline. Compare finite windows against it on throughput
+and validation loss before choosing the training window. Use the same
+window for forward, replay and backward.
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
 K and positional V ×16), BF16 gate logits, and two FP32 tensors. `attn_m[head, token]` stores the folded
@@ -655,7 +664,9 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
 - `cargo test --bin x17ai lion_all_pairs -- --ignored --nocapture` runs two complete
   sweeps, samples projection and sink momentum in every pair, and checks
   every AttnRes query and momentum against a CPU Lion step using the
-  corresponding FP32 dQ on each launch. It also checks the most frequent
+  corresponding FP32 dQ on each launch. It checks the temperatures and
+  momentum of every learned head against CPU Lion at one tenth of the
+  base rate and verifies that positional slots stay fixed. It also checks the most frequent
   input ID against a CPU sum of its BF16 gradients and times the sparse update.
 - `cargo test --bin x17ai vocab_fixture -- --ignored` runs the stack twice
   with only the final pair enabled for backward so its scratch stays live.

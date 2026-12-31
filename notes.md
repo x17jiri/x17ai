@@ -23,9 +23,10 @@ Compared with repeating the original forward calculation, the temperature
 gradient differed by 1.30% in relative L2. One of 60 learned heads
 changed sign, from −0.0015 to +0.0092.
 
-When enabling temperature updates, try **one tenth of the base learning
-rate** for the learned per-head multipliers (`1e-5` at a base rate of
-`1e-4`). Apply the factor to Lion's step size. Scaling the gradient
+The [temperature update](docs/backward.md#attention-query-and-temperature-gradients)
+uses **one tenth of the base learning rate** for the learned per-head
+multipliers (`1e-5` at a base rate of `1e-4`). The factor applies to
+Lion's step size. Scaling the gradient
 alone generally leaves the sign of the update unchanged.
 
 Track each learned head's departure from 1.0 and its signed updates.

@@ -208,6 +208,16 @@ def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) 
 	names = {"ffn": ("f", "y"), "attn": ("q", "gate", "kv", "y", "sinks")}[branch]
 	state = directory / "lion"
 	with TemporaryDirectory(dir=directory) as tmp:
+		if branch == "attn":
+			# The FP32 temperatures are their own masters, including the unused positional slots.
+			path = state / "temperature_momentum.safetensors"
+			if path.exists():
+				momentum = load_file(str(path)).get("temperature_momentum")
+				if momentum is None or momentum.shape != (N_HEADS, 1) or momentum.dtype != torch.bfloat16:
+					raise ValueError(f"invalid temperature momentum in {path}")
+			else:
+				momentum = torch.zeros(N_HEADS, 1, dtype=torch.bfloat16)
+				save_file({"temperature_momentum": momentum}, str(Path(tmp) / path.name))
 		for name in names:
 			kind = "master" if name == "sinks" else "remainder"
 			present = [(state / f"{name}_{suffix}.safetensors").exists() for suffix in (kind, "momentum")]
@@ -326,7 +336,7 @@ if __name__ == "__main__":
 	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
-	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for all attention projections and sinks")
+	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for attention projections, sinks and temperatures")
 	extend.add_argument("--add-attnres-lion", action="store_true", help="Add missing Lion momentum for AttnRes queries")
 	extend.add_argument("--add-embedding-lion", action="store_true", help="Add the FP32 embedding master and BF16 Lion momentum")
 	extend.add_argument("--add-ffn-lion", action="store_true", help="Add missing Lion state for all FFN projections")

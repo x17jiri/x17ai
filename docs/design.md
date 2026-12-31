@@ -227,7 +227,8 @@ History[0..56] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
          │              └─ Replay attention with Q, gate logits, KV and dA
          │                   └─ A (INT8 ×16), G (BF16), dz (BF16)
          │                        ├─ A and dY → update W_y
-         │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature (FP32)
+         │                        ├─ G, Q, KV and offsets → dQ (BF16), dTemperature partials (FP32)
+         │                        │    ├─ after dKV → reduce dTemperature and update learned temperatures
          │                        │    ├─ sink partials and positional G → update sink K and V
          │                        │    └─ [dQ | dz], W_qg, X_attn → write dX (BF16), update W_qg
          │                        └─ G, Q, KV, offsets and kv_rrms → packed dKV (BF16)
@@ -341,8 +342,9 @@ they share a 64 MiB buffer. BF16 dz occupies 2 MiB of the 62 MiB dQG
 matrix. The [sink partials](backward.md#sink-gradients) reuse the AttnRes
 query reduction workspace. The [attention
 query kernel](backward.md#attention-query-and-temperature-gradients) reads
-G directly. It writes 60 MiB of BF16 query
-gradients and reduces 240 KiB of temperature partials to 64 FP32 values.
+G directly. It writes 60 MiB of BF16 query gradients and 240 KiB of
+temperature partials. Once dQ and dKV finish, one kernel reduces the
+partials to 64 FP32 values and updates the learned temperatures with Lion.
 The [KV gradient kernel](backward.md#packed-kv-projection-gradient) writes
 124 MiB of BF16 in the forward KV layout. It differentiates the projection
 RMSNorm for learned K and positional V before the store. Both dQ and dKV

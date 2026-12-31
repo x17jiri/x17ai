@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
-use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs, SinkLionArgs};
+use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs, SinkLionArgs, TemperatureLionArgs};
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResBackwardArgs, AttnResKernel, QUERY_BLOCKS};
 use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingBackwardArgs, EmbeddingKernel};
 use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
@@ -280,7 +280,7 @@ struct BackwardState {
 	attn_dqg: Tensor,
 	attn_dkv: Tensor,
 	dt_partials: Tensor,
-	// Each layer keeps its own small gradient until temperature updates are enabled.
+	// Keep the FP32 gradients for diagnostics after the fused temperature updates.
 	attn_dt: Vec<Tensor>,
 	sink_partials: Tensor,
 	attn_dsinks: Tensor,
@@ -588,21 +588,22 @@ impl ForwardState {
 					// The output update, dQ and dKV all read replay results independently.
 					let cache = &self.cache[i];
 					let args = attn.attention_args(&self.attn_scratch, Some(&cache.saved_m));
-					let dq = kernels.attn.attention.add_dq(
+					let (q_ready, kv_ready) = kernels.attn.attention.add_backward_lion(
 						&mut graph, args, AttnDQArgs {
 							update_sinks: Some(SinkLionArgs {
 								master: &opt.sink_master, momentum: &opt.sink_momentum, params: super::LION,
 							}),
 							..bwd.attn_dq_args(i)
+						},
+						bwd.attn_dkv_args(cache, model.config.model_dim),
+						TemperatureLionArgs {
+							momentum: &opt.temperature_momentum, params: super::TEMPERATURE_LION,
 						}, &[replay],
-					)?;
-					let dkv = kernels.attn.attention.add_dkv(
-						&mut graph, args, bwd.attn_dkv_args(cache, model.config.model_dim), &[replay],
 					)?;
 					#[cfg(test)]
 					let updated = graph.add_download(&head.grad, &bwd.attn_dy, &[updated])?;
 					ready = attn.add_input_backward(
-						&mut graph, &bwd.attn_input, &self.x, (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv),
+						&mut graph, &bwd.attn_input, &self.x, (&bwd.attn_dqg, q_ready), (&bwd.attn_dkv, kv_ready),
 						(&head.grad, updated),
 					)?;
 					if i == 0 {
@@ -673,7 +674,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 		);
 		if let Some(bwd) = &state.backward {
 			println!(
-				"Applied one Lion step to the input embedding rows in use, vocabulary, AttnRes queries and all {} pairs' projections and sinks in memory. Reported loss precedes the update.",
+				"Applied one Lion step to active embeddings, vocabulary, AttnRes queries and all {} pairs' projections, sinks and learned temperatures in memory. Reported loss precedes the update.",
 				model.config.pairs,
 			);
 			// Only the learned heads contribute. Read these small vectors outside graph timing.
@@ -681,7 +682,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 			let temperature = model.pairs.last().unwrap().0.temperature.copy_to_cpu()?;
 			let dt = bwd.attn_dt.last().unwrap().copy_to_cpu()?;
 			device.synchronize()?;
-			for (name, tensor) in [("temperature", &temperature), ("dTemperature", &dt)] {
+			for (name, tensor) in [("temperature after update", &temperature), ("dTemperature", &dt)] {
 				let values = &floats(tensor)[..heads];
 				if let Some(i) = values.iter().position(|v| !v.is_finite()) {
 					return Err(invalid_data(format!("non-finite {name} in final attention head {i}")).into());
@@ -1086,12 +1087,21 @@ fn lion_all_pairs() -> Result<()> {
 	let embedding_row = || -> Result<_> {
 		Ok((embedding.master.select(id)?.to_cpu()?, embedding.momentum.select(id)?.to_cpu()?))
 	};
+	let temperatures = || -> Result<Vec<_>> {
+		model.pairs.iter().map(|(attn, _)| {
+			let opt = attn.optimizer.as_ref().unwrap();
+			Ok((attn.temperature.copy_to_cpu()?, opt.temperature_momentum.copy_to_cpu()?))
+		}).collect()
+	};
+	let mut temp = temperatures()?;
 	let (mut ew, mut em) = embedding_row()?;
 	let mut q = model.queries.copy_to_cpu()?;
 	let mut m = momentum.copy_to_cpu()?;
 	device.synchronize()?;
 	for _ in 0..2 {
 		exec.launch()?;
+		let next_temp = temperatures()?;
+		let dt = bwd.attn_dt.iter().map(Tensor::copy_to_cpu).collect::<std::result::Result<Vec<_>, _>>()?;
 		let (next_ew, next_em) = embedding_row()?;
 		let dy = input.head().unwrap().grad.copy_to_cpu()?;
 		let next_q = model.queries.copy_to_cpu()?;
@@ -1103,24 +1113,37 @@ fn lion_all_pairs() -> Result<()> {
 		}
 		let lion = super::LION;
 		let bf = |t: &Tensor, i: usize| f32::from_bits((words(t)[i] as u32) << 16);
-		let check = |name: &str, i, grad: f32, w: &Tensor, m: &Tensor, next_w: &Tensor, next_m: &Tensor| {
+		let check = |name: &str, i, grad: f32, lr: f32, w: &Tensor, m: &Tensor, next_w: &Tensor, next_m: &Tensor| {
 			let weight = floats(w)[i];
 			let prev = bf(m, i);
 			let u = lion.beta1 * prev + (1.0 - lion.beta1) * grad;
 			let sign = if u == 0.0 { 0.0 } else { u.signum() };
-			let expected_w = weight - lion.lr * (sign + lion.decay * weight);
+			let expected_w = weight - lr * (sign + lion.decay * weight);
 			let expected_m = lion.beta2 * prev + (1.0 - lion.beta2) * grad;
 			let tol = 0.004 * expected_m.abs() + 1e-7 * (prev.abs() + grad.abs());
 			assert!((bf(next_m, i) - expected_m).abs() <= tol, "{name} momentum {i}");
-			assert!((floats(next_w)[i] - expected_w).abs() <= 2e-7 * (weight.abs() + lion.lr), "{name} weight {i}");
+			assert!((floats(next_w)[i] - expected_w).abs() <= 2e-7 * (weight.abs() + lr), "{name} weight {i}");
 		};
+		for (pair, ((w, m), (nw, nm))) in temp.iter().zip(&next_temp).enumerate() {
+			let name = format!("temperature in pair {pair}");
+			for (h, &g) in floats(&dt[pair]).iter().enumerate() {
+				if h < model.config.learned_heads() {
+					check(&name, h, g, lion.lr / 10.0, w, m, nw, nm);
+				} else {
+					assert_eq!(g, 0.0);
+					assert_eq!(floats(nw)[h], floats(w)[h]);
+					assert_eq!(words(nm)[h], words(m)[h]);
+				}
+			}
+		}
+		temp = next_temp;
 		for (i, &grad) in floats(&dq).iter().enumerate() {
-			check("AttnRes", i, grad, &q, &m, &next_q, &next_m);
+			check("AttnRes", i, grad, lion.lr, &q, &m, &next_q, &next_m);
 		}
 		let dim = model.config.model_dim;
 		for i in 0..dim {
 			let grad = positions.iter().map(|&t| bf(&dy, t * dim + i)).sum();
-			check("embedding", i, grad, &ew, &em, &next_ew, &next_em);
+			check("embedding", i, grad, lion.lr, &ew, &em, &next_ew, &next_em);
 		}
 		assert_ne!(words(&em), words(&next_em));
 		(ew, em) = (next_ew, next_em);
@@ -1182,6 +1205,7 @@ fn vocab_fixture() -> Result<()> {
 		(&attn.qg, &attn_opt.qg), (&attn.kv, &attn_opt.kv),
 	];
 	let initial_sinks = [attn.sinks_k.copy_to_cpu()?, attn.sinks_v.copy_to_cpu()?];
+	let initial_temp = attn.temperature.copy_to_cpu()?;
 	let initial_codes = params.iter().map(|(w, _)| w.copy_to_cpu()).collect::<std::result::Result<Vec<_>, _>>()?;
 	device.synchronize()?;
 	exec.launch()?;
@@ -1204,12 +1228,14 @@ fn vocab_fixture() -> Result<()> {
 	};
 	let before = snapshot()?;
 	let old_sinks = [attn.sinks_k.copy_to_cpu()?, attn.sinks_v.copy_to_cpu()?];
+	let old_temp = attn.temperature.copy_to_cpu()?;
 	let old_master = attn_opt.sink_master.copy_to_cpu()?;
 	let old_momentum = attn_opt.sink_momentum.copy_to_cpu()?;
 	device.synchronize()?;
-	// With zero initial remainders the first step can leave all INT8 codes unchanged.
+	// FP32 temperature changes can affect attention even when all INT8 codes stay fixed.
 	let changed = initial_codes.iter().zip(&before).any(|(old, step)| codes(old) != codes(&step[0]))
-		|| initial_sinks.iter().zip(&old_sinks).any(|(old, step)| codes(old) != codes(step));
+		|| initial_sinks.iter().zip(&old_sinks).any(|(old, step)| codes(old) != codes(step))
+		|| floats(&initial_temp) != floats(&old_temp);
 	x.save_safetensors_file(output_path("vocab_x_i8.safetensors"))?;
 	exec.launch()?;
 	let next_loss = head.mean_loss();
@@ -1222,9 +1248,10 @@ fn vocab_fixture() -> Result<()> {
 	let next_master = attn_opt.sink_master.copy_to_cpu()?;
 	let next_momentum = attn_opt.sink_momentum.copy_to_cpu()?;
 	device.synchronize()?;
-	// Restore the second launch's input codes for the direct replay.
+	// Direct replay, dQ and dKV must all see the second launch's pre-update weights.
 	attn.sinks_k.copy_from_cpu(&old_sinks[0])?;
 	attn.sinks_v.copy_from_cpu(&old_sinks[1])?;
+	attn.temperature.copy_from_cpu(&old_temp)?;
 
 	// Both AttnRes steps write a query gradient and retire a history slot.
 	let last = model.config.layers;
@@ -1299,6 +1326,7 @@ fn vocab_fixture() -> Result<()> {
 	let direct_dq = bwd.attn_dqg.copy_to_cpu()?;
 	let direct_dkv = bwd.attn_dkv.copy_to_cpu()?;
 	let direct_dt = bwd.attn_dt[last_pair].copy_to_cpu()?;
+	let direct_temp = attn.temperature.copy_to_cpu()?;
 	let direct_g = bwd.attn_g.copy_to_cpu()?;
 	let direct_dsinks = bwd.attn_dsinks.copy_to_cpu()?;
 	device.synchronize()?;
@@ -1312,6 +1340,7 @@ fn vocab_fixture() -> Result<()> {
 		assert!(words(graph).iter().all(|&v| v & 0x7f80 != 0x7f80), "non-finite {name}");
 	}
 	assert_eq!(floats(&graph_dt), floats(&direct_dt));
+	assert_eq!(floats(&direct_temp), floats(&old_temp), "standalone dQ changed temperature");
 	assert!(floats(&graph_dt).iter().all(|x| x.is_finite()));
 	assert!(floats(&graph_dt).iter().any(|&x| x != 0.0));
 	assert_eq!(floats(&graph_dsinks), floats(&direct_dsinks));
