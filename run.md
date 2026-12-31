@@ -1,7 +1,7 @@
 # Prepare training data
 
 Run `python3 prepare_data.py` with Python 3.11+, NumPy, PyArrow, requests
-and Hugging Face tokenizers. The script downloads about 332 MB and writes
+and Hugging Face tokenizers. The script downloads about 330 MB and writes
 the finished dataset to a new `data/` directory. Use `--output` to choose
 a different destination or `--source-dir` to keep the downloads for reuse.
 It checks the input files against fixed SHA-256 digests.
@@ -9,26 +9,59 @@ It checks the input files against fixed SHA-256 digests.
 The source is Hugging Face's [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)
 `sample-10BT`, first 110 row groups of the first Parquet shard. See the
 dataset card for ODC-By 1.0 attribution and Common Crawl terms.
-The [SmolLM2-360M tokenizer](https://huggingface.co/HuggingFaceTB/SmolLM2-360M/blob/main/tokenizer.json)
-is distributed under Apache 2.0. We keep IDs 0 through 32,767 and the
-first 32,516 BPE merges in `data/tokenizer.json`.
+The [16,384-entry dictionary](tokenizer.json) was trained on the training
+split. Preparation uses this exact dictionary and saves a copy alongside
+the token streams.
 
-| File | Tokens | Bytes |
-|---|---:|---:|
-| `data/train/0000.bin` | 100,000,000 | 200,000,000 |
-| `data/validation/0000.bin` | 1,000,000 | 2,000,000 |
+| File | Documents | Tokens | Bytes |
+|---|---:|---:|---:|
+| `data/train/0000.bin` | 91,775 | 106,695,052 | 213,390,104 |
+| `data/validation/0000.bin` | 939 | 1,066,474 | 2,132,948 |
 
 Each file is a headerless stream of little-endian `u16` IDs. Every document
-ends with ID 0 (`<|endoftext|>`), included in the counts. Validation is
-filled first. Both splits share a filter for repeated URLs and identical
-text after whitespace normalization. Only complete documents that round-trip
-through the tokenizer and contain no special IDs are used. The tail of each
-split uses a subset of whole documents to hit its exact token count.
-`data/manifest.json` records sources, counts and checksums.
+ends with ID 0 (`<|endoftext|>`), included in the counts. The script filters
+duplicate URLs and text after whitespace normalization, then selects the
+same documents used in the original split. It checks that all documents
+round-trip. `data/manifest.json` records sources, counts and checksums.
 
 For next-token training read 16,385 consecutive IDs within one split.
 Use the first 16,384 as inputs and the last 16,384 as targets, then
 advance by 16,384 IDs. The stack launcher processes the first such sequence.
+
+## Tokenizer
+
+The model and the binary streams must use the same token IDs. Keep 32K
+data and models in separate directories when switching to this dictionary.
+Generate new data and initialize new token tables before running the stack.
+
+Each digit and each character in `()[]{}` occupies its own token, even
+next to whitespace or punctuation. ID 0 ends a document. IDs 1–256
+represent bytes. The remaining model IDs represent learned merges.
+
+The tokenizer hides a learned piece if at least
+99.9% of its occurrences during BPE construction become part of a larger
+token. BPE can still use the piece to construct larger tokens. When the
+piece survives on its own, the encoder recursively emits its parts.
+The next learned merges fill the freed slots until the model has 16,384 IDs.
+
+In `data/vocabulary.csv`, the left and right IDs refer to the `bpe_id` column.
+Only pieces with a `model_id` have an embedding. The `created` and
+`absorbed` counts describe the training merge process, while `train_count`
+and `validation_count` count IDs in the output files. The saved tokenizer
+includes the internal BPE and the hidden IDs. Load both together with
+
+```python
+from train_tokenizer import PrunedBPE
+
+tokenizer = PrunedBPE.load("tokenizer.json")
+ids = tokenizer.encode("f(g(x))")
+assert tokenizer.decode(ids) == "f(g(x))"
+```
+
+To retrain the tokenizer, run
+`python train_tokenizer.py --absorb-percent 99.9 --output tmp/experiment`.
+This fits a new dictionary on `data/train/` and encodes both splits into
+a fresh directory. It leaves the active dictionary and data untouched.
 
 # Initialize the transformer stack
 
@@ -47,12 +80,19 @@ Each file contains one tensor named after the file stem. The default
 layout follows the dimensions in `block.config.json`.
 
 `model/embedding.safetensors` holds the independent input embedding table
-of shape `[VOCAB_SIZE, MODEL_DIM]` (32,768 × 2,048, 64 MiB in FP8 E4M3).
+of shape `[VOCAB_SIZE, MODEL_DIM]` (16,384 × 2,048, 32 MiB in FP8 E4M3).
 It uses a standard normal initialization with seed + 1, leaving all layer
 weights reproducible. The independent output projection uses seed + 2.
 Under `model/vocab/`, the files `weights.safetensors` (INT8 ×8),
 `remainder.safetensors` (INT16) and `momentum.safetensors` (zero BF16)
-each have shape `[32768, 2048]`. The last two are loaded for Lion only.
+each have shape `[16384, 2048]`. The last two are loaded for Lion only.
+
+The embedding optimizer uses `model/embedding/lion/master.safetensors`
+(FP32) and `momentum.safetensors` (BF16). New models include both files.
+For an existing E4M3 table, run `python init_model.py --add-embedding-lion`.
+This preserves existing state and recovers the original FP32 values if
+the seed reproduces the table. Otherwise it decodes the current E4M3
+weights into the master. New momentum starts at zero.
 
 Run `python init_model.py --convert-embedding` once for a model with an
 INT8 ×8 input table. It converts `embedding.safetensors` in place using
@@ -118,7 +158,7 @@ on the GPU and downloads 64 KiB of FP32 cross-entropy values.
 The launcher prints their mean in nats and writes
 `tmp/block_rust/vocab_loss_f32.safetensors`.
 
-Append `--lion` to update the vocabulary matrix, all AttnRes queries,
+Append `--lion` to update the active input embeddings, vocabulary matrix, all AttnRes queries,
 both projections of every FFN, and the Q, gate, KV and output projections
 and sinks of every attention layer. Each launch applies
 one step per sequence with learning rate 0.0001, β₁ 0.9, β₂ 0.99 and
@@ -144,7 +184,6 @@ New momentum starts at zero. Existing complete optimizer pairs are preserved.
 
 The default 56-layer stack with 16,384 tokens uses about 6,782 MiB of
 [resident tensors](docs/backward.md#resident-training-buffers) with Lion.
-The 8 GiB RTX 3060 Ti had about 940 MiB free during a training step.
 Run GPU tests one at a time.
 
 The graph runs [AttnRes backward](docs/backward.md#full-attnres-backward)
@@ -173,10 +212,13 @@ Q and gate jointly write BF16 dX into the dY buffer and the KV
 projection adds to it in place. Each weight update uses X and starts
 after its dX product has read the old weights.
 After both input weight updates finish, the preceding pair reuses the same
-scratch. The last two weight updates in pair 0 both precede the
-[AttnRes query update](docs/backward.md#attnres-query-update). It uses
-the FP32 gradients from all 56 reductions. Embeddings and temperatures
-remain unchanged. After timing the graph,
+scratch. The last two weight updates in pair 0 precede depth-one AttnRes
+backward, which writes the embedding gradient into the shared BF16 buffer.
+The [AttnRes query update](docs/backward.md#attnres-query-update) and
+[sparse embedding update](docs/backward.md#sparse-embedding-update) can then
+run concurrently. Each input ID receives one update using the FP32 sum
+of its gradients. Unused rows retain their weights and momentum without
+decay. Temperatures remain unchanged. After timing the graph,
 `--lion` reports the temperature and gradient ranges for the final attention
 layer's learned heads. A reuses the FFN replay input buffer.
 The shared dA and G buffer takes 64 MiB. At the default dimensions
@@ -258,8 +300,8 @@ model weights and compares every loss against the Rust graph. The model
 files stay unchanged.
 
 The [CUDA kernel](cuda/vocab_fwd_dx.cuh) launches 2,048 blocks for 16,384
-tokens. Each 128-thread block handles eight tokens and scans all 32,768
-vocabulary rows in 2,048 iterations. Four warps each keep 512 input and
+tokens. Each 128-thread block handles eight tokens and scans all 16,384
+vocabulary rows in 1,024 iterations. Four warps each keep 512 input and
 output channels. The block uses 66 KiB of dynamic shared memory. Two
 32 KiB buffers at byte offsets 0 and 32,768 let the block load the next
 16 weight rows while computing the current tile. The remaining 2 KiB
@@ -276,7 +318,7 @@ writing BF16 dX. Only [gradient history](docs/backward.md#gradient-storage)
 uses per-token RMS scaling.
 
 The [weight gradient kernel](cuda/vocab_dw.cuh) uses the same double buffering
-with X and W exchanged. Its 4,096 blocks each handle eight vocabulary rows
+with X and W exchanged. Its 2,048 blocks each handle eight vocabulary rows
 and scan tokens in groups of 16. The token count must be a multiple of 16.
 The kernel reads saved L, subtracts the target from each reconstructed
 probability and [quantizes the result to signed INT8](docs/backward.md#vocabulary-weight-gradient)

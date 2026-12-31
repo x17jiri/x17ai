@@ -2,6 +2,8 @@
 #include "cuda/vocab_fwd_dx.cuh"
 #include "cuda/vocab_dw.cuh"
 
+extern "C" int vocab_size() { return vocab::V; }
+
 template<typename Kernel>
 int configure(Kernel kernel, int *regs, int *blocks) {
 	using namespace vocab;

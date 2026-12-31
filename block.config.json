@@ -1,6 +1,7 @@
 {
 	"seq_len": 16384,
 	"MODEL_DIM": 2048,
+	"VOCAB_SIZE": 16384,
 	"HEAD_DIM": 32,
 	"N_HEADS": 64,
 	"N_POSITIONAL_HEADS": 4, // Trailing heads copy V at consecutive lags starting at zero.

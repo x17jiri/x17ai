@@ -11,18 +11,53 @@ from safetensors.torch import load_file, save_file
 
 from block_utils import (
 	ATTN_OUT_I8_SCALE, ATTN_WIDTH, F8_DTYPE, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, K_I8_SCALE, KV_WIDTH,
-	MODEL_DIM, N_HEADS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, ROOT, e4m3_ftz,
+	MODEL_DIM, N_HEADS, N_LEARNED_HEADS, N_POSITIONAL_HEADS, Q_WIDTH, ROOT, VOCAB_SIZE, e4m3_ftz,
 )
 from new_block import quantize_i8_codes, rms_norm
 
-VOCAB_SIZE = 32768
+
+def embedding_samples(seed: int, shape: tuple[int, int]) -> torch.Tensor:
+	# Separate RNG so adding the input table leaves the layer weights unchanged.
+	rng = torch.Generator(device="cpu").manual_seed(seed + 1)
+	return torch.randn(*shape, generator=rng, dtype=torch.float32)
+
+
+def init_embedding_lion(directory: Path, master: torch.Tensor) -> None:
+	state = directory / "embedding/lion"
+	state.parent.mkdir(exist_ok=True)
+	with TemporaryDirectory(dir=state.parent) as tmp:
+		momentum = torch.zeros_like(master, dtype=torch.bfloat16)
+		save_file({"master": master}, str(Path(tmp) / "master.safetensors"))
+		save_file({"momentum": momentum}, str(Path(tmp) / "momentum.safetensors"))
+		Path(tmp).rename(state)
+
+
+def add_embedding_lion(directory: Path) -> None:
+	"""Recover the original FP32 values only if they reproduce the existing lookup table."""
+	config = json.loads((directory / "config.json").read_text())
+	shape = (config["VOCAB_SIZE"], config["MODEL_DIM"])
+	codes = load_file(str(directory / "embedding.safetensors")).get("embedding")
+	if codes is None or codes.shape != shape or codes.dtype != F8_DTYPE:
+		raise ValueError("expected an E4M3 embedding table matching config.json")
+	state = directory / "embedding/lion"
+	if state.exists():
+		for name, dtype in (("master", torch.float32), ("momentum", torch.bfloat16)):
+			path = state / f"{name}.safetensors"
+			tensor = load_file(str(path)).get(name) if path.is_file() else None
+			if tensor is None or tensor.shape != shape or tensor.dtype != dtype:
+				raise ValueError(f"missing or invalid embedding state in {path}")
+		return
+	master = embedding_samples(config["seed"], shape)
+	if not torch.equal(e4m3_ftz(master).to(F8_DTYPE).view(torch.uint8), codes.view(torch.uint8)):
+		print("Embedding differs from the seed. Starting from the decoded E4M3 weights.")
+		master = codes.float()
+	init_embedding_lion(directory, master)
 
 
 def init_embedding(directory: Path, seed: int) -> None:
-	# Separate RNG so adding the input table leaves the layer weights unchanged.
-	rng = torch.Generator(device="cpu").manual_seed(seed + 1)
-	weights = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
+	weights = embedding_samples(seed, (VOCAB_SIZE, MODEL_DIM))
 	save_file({"embedding": e4m3_ftz(weights).to(F8_DTYPE)}, str(directory / "embedding.safetensors"))
+	init_embedding_lion(directory, weights)
 
 
 def convert_embedding(directory: Path) -> None:
@@ -293,6 +328,7 @@ if __name__ == "__main__":
 	extend.add_argument("--add-gates", action="store_true", help="Initialize missing attention gate weights in an existing stack")
 	extend.add_argument("--add-attn-lion", action="store_true", help="Add missing Lion state for all attention projections and sinks")
 	extend.add_argument("--add-attnres-lion", action="store_true", help="Add missing Lion momentum for AttnRes queries")
+	extend.add_argument("--add-embedding-lion", action="store_true", help="Add the FP32 embedding master and BF16 Lion momentum")
 	extend.add_argument("--add-ffn-lion", action="store_true", help="Add missing Lion state for all FFN projections")
 	extend.add_argument("--add-vocab", action="store_true", help="Extend an existing stack with an output head and final query")
 	args = parser.parse_args()
@@ -304,6 +340,10 @@ if __name__ == "__main__":
 		if args.convert_embedding:
 			convert_embedding(args.output)
 			print(f"Embedding table in {args.output} is E4M3")
+			raise SystemExit(0)
+		if args.add_embedding_lion:
+			add_embedding_lion(args.output)
+			print(f"Embedding Lion state ready in {args.output}")
 			raise SystemExit(0)
 		if args.add_gates:
 			config = json.loads((args.output / "config.json").read_text())

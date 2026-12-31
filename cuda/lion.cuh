@@ -5,7 +5,7 @@
 struct Lion {
 	f32 lr, beta1, beta2, decay;
 
-	// FP32 master weights for attention sinks and AttnRes queries.
+	// FP32 master weights for embeddings, attention sinks and AttnRes queries.
 	X17_DEVICE f32 update(f32 weight, bf16 &momentum, f32 grad) const {
 		const f32 prev = f32(momentum);
 		const f32 u = beta1 * prev + (1.0f - beta1) * grad;

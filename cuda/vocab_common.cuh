@@ -7,7 +7,7 @@
 // Four warps share eight rows, each warp owning 512 channels. Forward
 // holds X in registers and streams W. The weight gradient swaps X and W.
 namespace vocab {
-	constexpr usize D = 2048, V = 32768;
+	constexpr usize D = 2048, V = 16384;
 	constexpr usize M = 8, N = 16, WARPS = 4, THREADS = WARPS * WARP_SIZE;
 	constexpr usize WIDTH = D / WARPS;
 	constexpr usize TILE_BYTES = N * D * sizeof(i8);

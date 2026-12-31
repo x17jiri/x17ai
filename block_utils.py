@@ -21,6 +21,7 @@ def config_value(name: str):
 
 N_INPUTS = int(config_value("seq_len"))
 MODEL_DIM = int(config_value("MODEL_DIM"))
+VOCAB_SIZE = int(config_value("VOCAB_SIZE"))
 N_HEADS = int(config_value("N_HEADS"))
 N_POSITIONAL_HEADS = int(config_value("N_POSITIONAL_HEADS"))
 if not 0 <= N_POSITIONAL_HEADS < N_HEADS or N_POSITIONAL_HEADS % 4:

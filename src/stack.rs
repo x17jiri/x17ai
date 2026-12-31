@@ -11,7 +11,7 @@ use x17ai::Diagnostics;
 use x17ai::device::cuda::CudaDevice;
 use x17ai::device::cuda::attn::{AttnDKVArgs, AttnDQArgs, AttnReplayArgs, SinkLionArgs};
 use x17ai::device::cuda::attnres::{AttnResArgs, AttnResBackwardArgs, AttnResKernel, QUERY_BLOCKS};
-use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingKernel};
+use x17ai::device::cuda::embedding::{EmbeddingArgs, EmbeddingBackwardArgs, EmbeddingKernel};
 use x17ai::device::cuda::graph::{CudaGraph, CudaGraphExec, Node, PinnedCPUDevice};
 use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
@@ -140,6 +140,11 @@ impl Kernels {
 	}
 }
 
+struct EmbeddingOptimizer {
+	master: Tensor,
+	momentum: Tensor,
+}
+
 enum StackInput {
 	Embedded(Tensor),
 	Tokens {
@@ -147,6 +152,7 @@ enum StackInput {
 		ids: Tensor,
 		weights: Tensor,
 		lookup: EmbeddingKernel,
+		optimizer: Option<Box<EmbeddingOptimizer>>,
 		head: Option<Box<VocabHead>>,
 	},
 }
@@ -202,17 +208,27 @@ impl StackInput {
 		} else {
 			None
 		};
+		let shape = [config.vocab_size, config.model_dim];
+		let optimizer = if lion {
+			let state = dir.join("embedding/lion");
+			if !state.is_dir() {
+				return Err(invalid_data(format!(
+					"Missing embedding state. Run python init_model.py --add-embedding-lion --output {}", dir.display(),
+				)).into());
+			}
+			Some(Box::new(EmbeddingOptimizer {
+				master: load_tensor(&state, "master", device, shape, DType::F32)?,
+				momentum: load_tensor(&state, "momentum", device, shape, DType::Bf16)?,
+			}))
+		} else {
+			None
+		};
 		Ok(Self::Tokens {
 			head,
+			optimizer,
 			host: sequence(&bytes[..2 * TOKENS])?,
 			ids: Tensor::new_empty(&[TOKENS], DType::UInt16, device.clone())?,
-			weights: load_tensor(
-				dir,
-				"embedding",
-				device,
-				[config.vocab_size, config.model_dim],
-				DType::E4m3,
-			)?,
+			weights: load_tensor(dir, "embedding", device, shape, DType::E4m3)?,
 			lookup: EmbeddingKernel::new(device.clone(), diag)
 				.map_err(|_| "failed to generate embedding kernel")?,
 		})
@@ -240,6 +256,16 @@ impl StackInput {
 				Ok(graph.add_kernel(lookup, EmbeddingArgs { ids, weights, output }, &[upload])?)
 			},
 		}
+	}
+
+	fn add_backward<'a>(&'a self, graph: &mut CudaGraph<'a>, dy: &'a Tensor, deps: &[Node]) -> Result<Node> {
+		let Self::Tokens { ids, weights, lookup, optimizer: Some(opt), .. } = self else {
+			return Err(invalid_data("embedding backward requires token IDs and Lion state".into()).into());
+		};
+		let args = EmbeddingBackwardArgs {
+			ids, weights, dy, master: &opt.master, momentum: &opt.momentum, params: super::LION,
+		};
+		Ok(lookup.add_backward(graph, args, deps)?)
 	}
 }
 
@@ -579,12 +605,18 @@ impl ForwardState {
 						&mut graph, &bwd.attn_input, &self.x, (&bwd.attn_dqg, dq), (&bwd.attn_dkv, dkv),
 						(&head.grad, updated),
 					)?;
-					// Only a complete sweep writes every dQ row. Earlier sources
-					// need the original queries for their key gradients.
-					if i == 0 && let Some(momentum) = &model.query_momentum {
-						kernels.attnres.add_query_update(
-							&mut graph, &model.queries, &bwd.dq, momentum, super::LION, &ready,
+					if i == 0 {
+						// The embedding is the last source that needs the old queries.
+						// Its optimizer and the query update can then run in parallel.
+						let dy = kernels.attnres.add_backward(
+							&mut graph, AttnResBackwardArgs { depth: 1, ..backward }, &ready,
 						)?;
+						input.add_backward(&mut graph, &head.grad, &[dy])?;
+						if let Some(momentum) = &model.query_momentum {
+							kernels.attnres.add_query_update(
+								&mut graph, &model.queries, &bwd.dq, momentum, super::LION, &[dy],
+							)?;
+						}
 					}
 				}
 			}
@@ -641,7 +673,7 @@ pub fn run(dir: &Path, input_path: &Path, lion: bool) -> Result<()> {
 		);
 		if let Some(bwd) = &state.backward {
 			println!(
-				"Applied one Lion step to the vocabulary, AttnRes queries and all {} pairs' projections and sinks in memory. Reported loss precedes the update.",
+				"Applied one Lion step to the input embedding rows in use, vocabulary, AttnRes queries and all {} pairs' projections and sinks in memory. Reported loss precedes the update.",
 				model.config.pairs,
 			);
 			// Only the learned heads contribute. Read these small vectors outside graph timing.
@@ -885,6 +917,84 @@ fn benchmark_embedding() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires CUDA and nvcc"]
+fn sparse_embedding_lion() -> Result<()> {
+	use safetensors::Dtype;
+	use x17ai::device::cuda::lion::Lion;
+	use x17ai::literal::TensorLiteral1D;
+	const D: usize = 4096;
+	const V: usize = 5;
+	const T: usize = 35;
+	let device = CudaDevice::new(0)?;
+	let host = PinnedCPUDevice::new(device.clone());
+	let kernel = EmbeddingKernel::new(device.clone(), &mut Diagnostics::new())
+		.map_err(|_| "failed to generate embedding kernels")?;
+	let input = Tensor::new_empty(&[T], DType::UInt16, host.clone())?;
+	let ids = Tensor::new_empty(&[T], DType::UInt16, device.clone())?;
+	let matrix = |dtype, rows, bytes: &[u8]| -> Result<Tensor> {
+		let view = safetensors::tensor::TensorView::new(dtype, vec![rows, D], bytes)?;
+		Ok(Tensor::from_safetensors_view(&view, device.clone())?)
+	};
+	let weights = matrix(Dtype::F8_E4M3, V, &vec![0x38; V*D])?;
+	let master = matrix(Dtype::F32, V, &1.0_f32.to_le_bytes().repeat(V*D))?;
+	let momentum = matrix(Dtype::BF16, V, &vec![0; 2*V*D])?;
+	// Opposite contributions at 31 and 32 cancel across a warp boundary.
+	let grad = |t: usize, d: usize| if (t + d).is_multiple_of(2) { 1.0_f32 } else { -1.0 };
+	let bytes: Vec<_> = (0..T*D)
+		.flat_map(|i| ((grad(i/D, i%D).to_bits() >> 16) as u16).to_le_bytes()).collect();
+	let dy = matrix(Dtype::BF16, T, &bytes)?;
+	// Binary fractions make both steps exact, including the BF16 momentum.
+	let params = Lion { lr: 0.125, beta1: 0.5, beta2: 0.75, decay: 0.5 };
+	let args = EmbeddingBackwardArgs {
+		ids: &ids, weights: &weights, master: &master, momentum: &momentum, dy: &dy, params,
+	};
+	let aliased = dy.prefix(&[V, D])?;
+	let mut graph = CudaGraph::new(&device)?;
+	let upload = graph.add_upload(&input, &ids, &[])?;
+	for invalid in [
+		EmbeddingBackwardArgs { dy: &weights, ..args },
+		EmbeddingBackwardArgs { momentum: &aliased, ..args },
+	] {
+		assert!(kernel.add_backward(&mut graph, invalid, &[upload]).is_err());
+	}
+	kernel.add_backward(&mut graph, args, &[upload])?;
+	let exec = graph.instantiate()?;
+	let mut w = vec![1.0_f32; V*D];
+	let mut m = vec![0.0_f32; V*D];
+	let mut first = [0_u16; T];
+	first[31..].copy_from_slice(&[1, 1, 4, 2]);
+	// ID 0 becomes absent with nonzero momentum. ID 3 is new on replay.
+	let mut second = [3_u16; T];
+	second[1] = 4;
+	second[34] = 2;
+	for batch in [first, second] {
+		input.copy_from_cpu(&Tensor::new(&TensorLiteral1D::new(&batch), host.clone())?)?;
+		exec.launch()?;
+		let actual_w = master.copy_to_cpu()?;
+		let actual_m = momentum.copy_to_cpu()?;
+		let actual_codes = weights.copy_to_cpu()?;
+		device.synchronize()?;
+		for i in 0..V*D {
+			let id = (i / D) as u16;
+			if batch.contains(&id) {
+				let g = (0..T).filter(|&t| batch[t] == id).map(|t| grad(t, i%D)).sum::<f32>();
+				let u = params.beta1 * m[i] + (1.0 - params.beta1) * g;
+				let sign = if u == 0.0 { 0.0 } else { u.signum() };
+				w[i] -= params.lr * (sign + params.decay * w[i]);
+				m[i] = params.beta2 * m[i] + (1.0 - params.beta2) * g;
+			}
+			assert_eq!(floats(&actual_w)[i], w[i], "embedding master {i}");
+			assert_eq!(words(&actual_m)[i] as u16, (m[i].to_bits() >> 16) as u16, "momentum {i}");
+			// All masters stay between 0.5 and 2, with ties rounded away from zero.
+			let code = if w[i] < 1.0 { 0x30 + ((w[i] - 0.5)*16.0).round() as i8 }
+				else { 0x38 + ((w[i] - 1.0)*8.0).round() as i8 };
+			assert_eq!(codes(&actual_codes)[i], code, "embedding code {i}");
+		}
+	}
+	Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA, nvcc, a prepared Lion pair and data/train/0000.bin"]
 fn attention_replay_across_pairs() -> Result<()> {
 	let device = CudaDevice::new(0)?;
@@ -965,11 +1075,25 @@ fn lion_all_pairs() -> Result<()> {
 	let before = sample()?;
 	let momentum = model.query_momentum.as_ref().unwrap();
 	let bwd = state.backward.as_ref().unwrap();
+	// Check the most frequent input ID against a CPU sum of its actual depth-one dY rows.
+	let StackInput::Tokens { host, optimizer: Some(embedding), .. } = &input else { unreachable!() };
+	// SAFETY: StackInput loaded a contiguous pinned vector of u16 token IDs.
+	let ids = unsafe { std::slice::from_raw_parts(host.device_ptr().as_ptr::<u16>(), host.elems()) };
+	let mut counts = vec![0; model.config.vocab_size];
+	for &id in ids { counts[usize::from(id)] += 1; }
+	let id = counts.iter().enumerate().max_by_key(|(_, n)| **n).unwrap().0;
+	let positions: Vec<_> = (0..ids.len()).filter(|&t| usize::from(ids[t]) == id).collect();
+	let embedding_row = || -> Result<_> {
+		Ok((embedding.master.select(id)?.to_cpu()?, embedding.momentum.select(id)?.to_cpu()?))
+	};
+	let (mut ew, mut em) = embedding_row()?;
 	let mut q = model.queries.copy_to_cpu()?;
 	let mut m = momentum.copy_to_cpu()?;
 	device.synchronize()?;
 	for _ in 0..2 {
 		exec.launch()?;
+		let (next_ew, next_em) = embedding_row()?;
+		let dy = input.head().unwrap().grad.copy_to_cpu()?;
 		let next_q = model.queries.copy_to_cpu()?;
 		let next_m = momentum.copy_to_cpu()?;
 		let dq = bwd.dq.copy_to_cpu()?;
@@ -979,17 +1103,27 @@ fn lion_all_pairs() -> Result<()> {
 		}
 		let lion = super::LION;
 		let bf = |t: &Tensor, i: usize| f32::from_bits((words(t)[i] as u32) << 16);
-		for (i, &grad) in floats(&dq).iter().enumerate() {
-			let weight = floats(&q)[i];
-			let prev = bf(&m, i);
+		let check = |name: &str, i, grad: f32, w: &Tensor, m: &Tensor, next_w: &Tensor, next_m: &Tensor| {
+			let weight = floats(w)[i];
+			let prev = bf(m, i);
 			let u = lion.beta1 * prev + (1.0 - lion.beta1) * grad;
 			let sign = if u == 0.0 { 0.0 } else { u.signum() };
-			let expected_q = weight - lion.lr * (sign + lion.decay * weight);
+			let expected_w = weight - lion.lr * (sign + lion.decay * weight);
 			let expected_m = lion.beta2 * prev + (1.0 - lion.beta2) * grad;
 			let tol = 0.004 * expected_m.abs() + 1e-7 * (prev.abs() + grad.abs());
-			assert!((bf(&next_m, i) - expected_m).abs() <= tol, "AttnRes momentum {i}");
-			assert!((floats(&next_q)[i] - expected_q).abs() <= 2e-7 * (weight.abs() + lion.lr), "AttnRes query {i}");
+			assert!((bf(next_m, i) - expected_m).abs() <= tol, "{name} momentum {i}");
+			assert!((floats(next_w)[i] - expected_w).abs() <= 2e-7 * (weight.abs() + lion.lr), "{name} weight {i}");
+		};
+		for (i, &grad) in floats(&dq).iter().enumerate() {
+			check("AttnRes", i, grad, &q, &m, &next_q, &next_m);
 		}
+		let dim = model.config.model_dim;
+		for i in 0..dim {
+			let grad = positions.iter().map(|&t| bf(&dy, t * dim + i)).sum();
+			check("embedding", i, grad, &ew, &em, &next_ew, &next_em);
+		}
+		assert_ne!(words(&em), words(&next_em));
+		(ew, em) = (next_ew, next_em);
 		q = next_q;
 		m = next_m;
 	}
@@ -998,6 +1132,22 @@ fn lion_all_pairs() -> Result<()> {
 		assert!(words(old) != words(new), "unchanged momentum in pair {}, sample {}", i / 7, i % 7);
 		assert!(words(new).iter().all(|v| v & 0x7f80 != 0x7f80), "non-finite momentum in pair {}", i / 7);
 	}
+	// Time the sparse update alone on the same IDs and final embedding gradient.
+	let mut graph = CudaGraph::new(&device)?;
+	input.add_backward(&mut graph, &input.head().unwrap().grad, &[])?;
+	let update = graph.instantiate()?;
+	let timer = x17ai::device::cuda::CudaTimer::new(&device)?;
+	let mut times = Vec::new();
+	for _ in 0..25 {
+		timer.start()?;
+		update.launch()?;
+		timer.stop()?;
+		device.synchronize()?;
+		times.push(timer.elapsed_seconds()? * 1e3);
+	}
+	times.sort_by(f64::total_cmp);
+	println!("Embedding backward + Lion, {} active IDs, median {:.3} ms",
+		counts.iter().filter(|&&n| n > 0).count(), times[times.len()/2]);
 	Ok(())
 }
 

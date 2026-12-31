@@ -10,7 +10,10 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from jsonc import load_jsonc
+
 ROOT = Path(__file__).resolve().parent
+VOCAB_SIZE = load_jsonc(ROOT / "block.config.json")["VOCAB_SIZE"]
 BATCH = 512  # Bound memory used by the FP32 reference.
 SCALE = 8
 
@@ -127,7 +130,7 @@ def check_lion(lib, x, weights, ids, lse, dw, remainder, momentum, params):
 def check_token_magnitudes(lib, device):
 	# All logits are zero. Opposite weight pairs cancel exactly, leaving -W[target].
 	x = torch.zeros((8, 2048), device=device, dtype=torch.int8)
-	w = torch.zeros((32768, 2048), device=device, dtype=torch.int8)
+	w = torch.zeros((VOCAB_SIZE, 2048), device=device, dtype=torch.int8)
 	for i in range(1, 8):
 		w[i, (i%4)*512:(i%4+1)*512] = 1 << (i-1)
 	w[8:16] = -w[:8]
@@ -143,7 +146,7 @@ def check_token_magnitudes(lib, device):
 def check_saturated_dw(lib, device):
 	# All 16 tokens predict word 0 with probability one in FP32.
 	x = torch.full((16, 2048), 15, device=device, dtype=torch.int8)
-	w = torch.zeros((32768, 2048), device=device, dtype=torch.int8)
+	w = torch.zeros((VOCAB_SIZE, 2048), device=device, dtype=torch.int8)
 	w[0] = 13
 	ids = torch.zeros(16, device=device, dtype=torch.uint16)
 	lse = torch.empty(16, device=device)
@@ -155,7 +158,7 @@ def check_saturated_dw(lib, device):
 	assert dw.abs().max().item() == 0
 
 	# Repeated mismatches should add opposite contributions to the two rows.
-	ids[::2] = 32767
+	ids[::2] = VOCAB_SIZE - 1
 	launch_dw(lib, x, w, ids, lse, dw)
 	expected = x[::2].float().sum(0) / (SCALE * math.sqrt(x.size(1)))
 	torch.testing.assert_close(dw[0], expected)
@@ -166,9 +169,9 @@ def check_saturated_dw(lib, device):
 def check_lion_boundaries(lib, device):
 	# X = 0 makes dW zero. Momentum alone moves the master one tick.
 	x = torch.zeros((16, 2048), device=device, dtype=torch.int8)
-	w = torch.zeros((32768, 2048), device=device, dtype=torch.int8)
+	w = torch.zeros((VOCAB_SIZE, 2048), device=device, dtype=torch.int8)
 	ids = torch.zeros(16, device=device, dtype=torch.uint16)
-	lse = torch.full((16,), 15.0, device=device)
+	lse = torch.full((16,), math.log2(VOCAB_SIZE), device=device)
 	r = torch.zeros_like(w, dtype=torch.int16)
 	m = torch.zeros_like(w, dtype=torch.bfloat16)
 	w[0, :5] = torch.tensor([0, 0, 127, -127, 2], device=device)
@@ -190,7 +193,7 @@ def main():
 		return load_file(ROOT / f"model/vocab/{name}.safetensors", device=device)[name]
 
 	weights = parameter("weights")
-	assert weights.shape == (32768, d) and weights.dtype == torch.int8
+	assert weights.shape == (VOCAB_SIZE, d) and weights.dtype == torch.int8
 	data = np.fromfile(ROOT / "data/train/0000.bin", dtype="<u2", count=n+1)
 	ids = torch.tensor(data[1:], device=device)
 	targets = ids.long()
@@ -198,6 +201,8 @@ def main():
 	print(f"tokens {n}, dim {d}, vocabulary {len(weights)}")
 
 	lib = ct.CDLL(str(ROOT / "tmp/vocab.so"))
+	if not hasattr(lib, "vocab_size") or lib.vocab_size() != VOCAB_SIZE:
+		raise RuntimeError("Rebuild tmp/vocab.so for the configured vocabulary size")
 	regs, blocks = ct.c_int(), ct.c_int()
 	for name, setup in (("forward + dX", lib.setup), ("dW", lib.setup_dw), ("dW + Lion", lib.setup_lion)):
 		check(setup(ct.byref(regs), ct.byref(blocks)))

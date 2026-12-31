@@ -237,7 +237,7 @@ History[0..56] → final AttnRes + RMSNorm → X_vocab (INT8 ×8)
 ```
 
 History slot 0 holds the whole `[tokens, MODEL_DIM]` embedding matrix.
-For token IDs, the [embedding kernel](../cuda/embedding_fwd_f8.cu)
+For token IDs, the [embedding kernel](../cuda/embedding.cu)
 copies rows from the independent E4M3 table, 16 bytes per thread.
 For precomputed E4M3 embeddings, a single graph upload writes directly
 to slot 0. The first AttnRes call computes the embedding RRMS and writes
@@ -356,20 +356,21 @@ reconstructing Y. Finish the branch and its AttnRes backward before
 reusing the workspace. [AttnRes backward](backward.md#full-attnres-backward)
 replaces each retired history slot with G in E4M3 at RMS 8. Its cached
 key multiplier becomes the FP32 decode scale. A shared 64 MiB BF16
-buffer holds vocabulary dX, FFN dY, FFN dX, attention dY and the combined
-Q, gate and KV input gradient in sequence.
+buffer holds vocabulary dX, FFN dY, FFN dX, attention dY, the combined
+Q, gate and KV input gradient, and finally the embedding dY.
 The 128 MiB dZ workspace later holds the 124 MiB packed dKV. During training,
 the 32 MiB E4M3 FFN activation uses the first half of the attention dA
 buffer. With backward disabled it uses the first half of vocabulary dX
 when the head is present.
 
 The standard model keeps [Lion state](backward.md#resident-training-buffers)
-for all 28 pairs and the vocabulary head on the GPU during training.
+for all 28 pairs, both token tables and the AttnRes queries on the GPU during training.
 The [backward graph](graphs/attn_backward.png) shows the final attention
 layer. Its two input weight updates release the shared scratch for the
 preceding pair. Repeat through the first attention layer. Once both
-input weight updates in pair 0 finish, one [Lion kernel](backward.md#attnres-query-update)
-applies the accumulated gradients to all AttnRes queries.
+input weight updates in pair 0 finish, depth-one AttnRes backward gathers
+the embedding gradient using the original queries. The [query update](backward.md#attnres-query-update)
+and [sparse embedding update](backward.md#sparse-embedding-update) can then run in parallel.
 With the standard test inputs, `cargo test --bin x17ai history_only_forward -- --ignored`
 compares KV, A and F byte for byte with and without the optional writes.
 It also compares in-place dZ against a separate BF16 output byte for byte.

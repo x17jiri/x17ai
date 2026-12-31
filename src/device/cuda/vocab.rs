@@ -13,7 +13,7 @@ use crate::{Diagnostics, ErrPack, KernelGeneratorError, TensorOpError};
 
 // Checked against the CUDA constants in cuda/vocab.cu.
 pub const DIM: usize = 2048;
-pub const VOCAB: usize = 32768;
+pub const VOCAB: usize = 16384;
 const THREADS: usize = 128;
 const SMEM: usize = 66 * 1024;
 
