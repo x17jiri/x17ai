@@ -58,14 +58,15 @@ well the model generalizes or isolate the effect of learning temperatures.
 
 ## Reproduce
 
-Follow the [data and model setup](../../run.md). These measurements predate
-the [sliding window schedule](../design.md#sliding-windows). To reproduce
-them, set `"ATTENTION_WINDOWS": [0]` in `model/config.json` and run from
+Follow the [data setup](../../run.md) and generate the original PyTorch
+weights with `python init_model.py --seed 42 --output tmp/model_42`.
+These measurements predate the [sliding window schedule](../design.md#sliding-windows).
+Set `"ATTENTION_WINDOWS": [0]` in `tmp/model_42/config.json` and run from
 the project root.
 
 ```sh
-cargo run -- --model model data/train/0000.bin --overfit 64 data/validation/0000.bin
-cargo run -- --model model data/train/0000.bin --overfit 1024 data/validation/0000.bin 128
+cargo run -- --model tmp/model_42 data/train/0000.bin --overfit 64 data/validation/0000.bin
+cargo run -- --model tmp/model_42 data/train/0000.bin --overfit 1024 data/validation/0000.bin 128
 ```
 
 Both use full causal attention and the same Lion settings. The base learning
@@ -93,8 +94,9 @@ validation. Losses are measured after the 16th update.
 
 This is a 35% reduction in training time per update. The short comparison
 on one validation sequence is insufficient to judge model quality.
-To repeat the follow-up with the default schedule, run
+To repeat the follow-up, remove the `ATTENTION_WINDOWS` override from
+`tmp/model_42/config.json` to restore the default schedule and run
 
 ```sh
-cargo run -- --model model data/train/0000.bin --overfit 16 data/validation/0000.bin
+cargo run -- --model tmp/model_42 data/train/0000.bin --overfit 16 data/validation/0000.bin
 ```

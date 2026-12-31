@@ -65,11 +65,28 @@ a fresh directory. It leaves the active dictionary and data untouched.
 
 # Initialize the transformer stack
 
-Run `python init_model.py` from the repository root to create `model/`
-with seed 42. For another initialization, use a fresh destination such as
-`python init_model.py --layers 56 --seed 43 --output tmp/model_43`.
-The generator leaves existing directories untouched. The default generated
-weights are excluded from Git.
+Run `python init_model.py` from the repository root to create `model/`.
+The default 48-byte seed lives in [model.init.json](model.init.json) as
+Base64. The initializer copies it to `model/config.json`. To reproduce
+the same weights in a fresh directory, run
+`python init_model.py --output tmp/reproduction`. Existing directories
+are left untouched. Generated weights are excluded from Git.
+
+The script uses `rustc` to compile the [CPU sampler](src/model_rng.rs)
+in a temporary directory. Each FP32 draw uses one full block from the
+[Rust RNG](src/rng.rs), with the sum of 16 Box–Muller samples divided by
+four. A tensor's stream number is XORed into the last eight seed bytes
+in little-endian order. Layer tensors start at stream 0, the embedding
+at 1, the vocabulary projection at 2 and attention gates at 3. Each group
+advances by four per tensor. Keep the order in `pair_samples` stable so
+the seed also reproduces missing optimizer state.
+
+Pass `--seed` with a different 48-byte Base64 string to override the file.
+For example, generate a fresh seed with
+`python -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(48)).decode())'`.
+Integer seeds select the legacy PyTorch initializer and its rounding rules.
+Use `python init_model.py --seed 42 --output tmp/model_42` to recreate the
+weights used for the original overfitting measurements.
 
 Attention and FFN count as separate AttnRes layers. Each directory holds
 one pair, so the default 56-layer stack uses `layer_0` through `layer_27`.
@@ -89,8 +106,8 @@ weights. The standalone benchmark still uses `WINDOW_SIZE = 0`.
 
 `model/embedding.safetensors` holds the independent input embedding table
 of shape `[VOCAB_SIZE, MODEL_DIM]` (16,384 × 2,048, 32 MiB in FP8 E4M3).
-It uses a standard normal initialization with seed + 1, leaving all layer
-weights reproducible. The independent output projection uses seed + 2.
+The input embedding and output projection have independent standard normal
+initializations.
 Under `model/vocab/`, the files `weights.safetensors` (INT8 ×8),
 `remainder.safetensors` (INT16) and `momentum.safetensors` (zero BF16)
 each have shape `[16384, 2048]`. The last two are loaded for Lion only.
@@ -123,8 +140,7 @@ directory still runs through the last FFN.
 
 Run `python init_model.py --add-gates` on an existing stack to add missing
 `attn/gate.safetensors` files. It preserves existing weights. New stacks
-include these weights automatically, using a separate generator seeded
-with seed + 3.
+include these weights automatically.
 
 | File under `layer_N/` | Shape | Storage |
 |---|---|---|
@@ -200,6 +216,14 @@ It also holds `sinks_master.safetensors` in FP32 and
 The FP32 temperatures serve as their own masters. Each layer stores
 `temperature_momentum.safetensors` in the same `attn/lion/` directory
 as a BF16 tensor of shape `[64, 1]`.
+
+For the vocabulary and all six projections per pair, the Rust-seeded
+initializer draws each master weight once. It rounds the weight
+to a multiple of 2⁻¹⁹ and splits it using the same half-step rule as
+[Lion](cuda/lion.cuh). The INT8 code and INT16 remainder reconstruct
+`(65536 * code + remainder) / 524288`. An exact half step uses the higher
+code and remainder −32768. All BF16 momentum buffers start at zero.
+
 For older models, run `python init_model.py --add-attn-lion` to add missing
 state even if the output projection already has its two files. Use
 `python init_model.py --add-ffn-lion` for missing FFN state.

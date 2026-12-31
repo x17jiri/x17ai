@@ -2,8 +2,13 @@
 """Initialize the paired attention and FFN weights for a Full AttnRes stack."""
 
 import argparse
+import atexit
+import base64
+from functools import cache
 import json
+import math
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
 import torch
@@ -16,10 +21,57 @@ from block_utils import (
 from new_block import quantize_i8_codes, rms_norm
 
 
-def embedding_samples(seed: int, shape: tuple[int, int]) -> torch.Tensor:
-	# Separate RNG so adding the input table leaves the layer weights unchanged.
-	rng = torch.Generator(device="cpu").manual_seed(seed + 1)
-	return torch.randn(*shape, generator=rng, dtype=torch.float32)
+@cache
+def model_rng() -> Path:
+	build = TemporaryDirectory(prefix="x17ai-init-")
+	atexit.register(build.cleanup)
+	exe = Path(build.name) / "model_rng"
+	subprocess.run(["rustc", "--edition=2024", "-O", ROOT / "src/model_rng.rs", "-o", exe], check=True)
+	return exe
+
+
+class NormalSamples:
+	"""Separate streams for the layers, embedding, vocabulary and gates."""
+	def __init__(self, seed: str | int, stream: int):
+		self.legacy = isinstance(seed, int)
+		if self.legacy:
+			self.generator = torch.Generator(device="cpu").manual_seed(seed + stream)
+		else:
+			self.seed = base64.b64decode(seed, validate=True)
+			if len(self.seed) != 48:
+				raise ValueError("the base64 model seed must decode to 48 bytes")
+			self.stream = stream
+
+	def __call__(self, *shape: int) -> torch.Tensor:
+		if self.legacy:
+			return torch.randn(*shape, generator=self.generator, dtype=torch.float32)
+		# Each tensor gets its own stream. Leave the initial block counter alone.
+		nonce = int.from_bytes(self.seed[40:], "little") ^ self.stream
+		seed = self.seed[:40] + nonce.to_bytes(8, "little")
+		self.stream += 4
+		count = math.prod(shape)
+		raw = subprocess.check_output([model_rng(), str(count)], input=seed)
+		if len(raw) != count * 4:
+			raise ValueError("unexpected sample count from model_rng")
+		return torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape)
+
+
+def embedding_samples(seed: str | int, shape: tuple[int, int]) -> torch.Tensor:
+	return NormalSamples(seed, 1)(*shape)
+
+
+def split_master(values: torch.Tensor, *, legacy: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+	"""Split a single draw into the INT8 code and its signed 16-bit fraction."""
+	unit = 1 << 16
+	scaled = values.mul(FIXED_I8_SCALE).clamp_(-127, 127)
+	if legacy:
+		# Older PyTorch projections rounded the code first, with ties to even.
+		codes = scaled.round()
+		return codes.to(torch.int8), ((scaled - codes) * unit).round_().clamp_(-32768, 32767).short()
+	# Match cuda/lion.cuh. At a half step the higher code owns remainder -32768.
+	master = scaled.mul_(unit).round_().int()
+	codes = (master + unit // 2) >> 16
+	return codes.to(torch.int8), (master - codes * unit).short()
 
 
 def init_embedding_lion(directory: Path, master: torch.Tensor) -> None:
@@ -54,7 +106,7 @@ def add_embedding_lion(directory: Path) -> None:
 	init_embedding_lion(directory, master)
 
 
-def init_embedding(directory: Path, seed: int) -> None:
+def init_embedding(directory: Path, seed: str | int) -> None:
 	weights = embedding_samples(seed, (VOCAB_SIZE, MODEL_DIM))
 	save_file({"embedding": e4m3_ftz(weights).to(F8_DTYPE)}, str(directory / "embedding.safetensors"))
 	init_embedding_lion(directory, weights)
@@ -82,16 +134,11 @@ def convert_embedding(directory: Path) -> None:
 		converted.replace(path)
 
 
-def init_vocab(directory: Path, seed: int) -> None:
+def init_vocab(directory: Path, seed: str | int) -> None:
 	directory.mkdir()
-	rng = torch.Generator(device="cpu").manual_seed(seed + 2)
-	# Round the master once, then split at the same half-step as Lion.
-	unit = 1 << 16
-	values = torch.randn(VOCAB_SIZE, MODEL_DIM, generator=rng, dtype=torch.float32)
-	master = values.mul_(FIXED_I8_SCALE).clamp_(-127, 127).mul_(unit).round_().int()
-	codes = (master + unit // 2) >> 16
-	remainder = (master - codes * unit).short()
-	save_file({"weights": codes.to(torch.int8)}, str(directory / "weights.safetensors"))
+	values = NormalSamples(seed, 2)(VOCAB_SIZE, MODEL_DIM)
+	codes, remainder = split_master(values)
+	save_file({"weights": codes}, str(directory / "weights.safetensors"))
 	save_file({"remainder": remainder}, str(directory / "remainder.safetensors"))
 	momentum = torch.zeros_like(codes, dtype=torch.bfloat16)
 	save_file({"momentum": momentum}, str(directory / "momentum.safetensors"))
@@ -160,21 +207,19 @@ def add_vocab(output: Path) -> None:
 	init_query_lion(output, queries)
 
 
-def init_gates(root: Path, pairs: int, seed: int, heads: int, dim: int) -> None:
+def init_gates(root: Path, pairs: int, seed: str | int, heads: int, dim: int) -> None:
 	"""Add missing gate weights without changing Q or advancing the other parameter RNG."""
-	rng = torch.Generator(device="cpu").manual_seed(seed + 3)
+	rng = NormalSamples(seed, 3)
 	for i in range(pairs):
 		path = root / f"layer_{i}/attn/gate.safetensors"
-		weights = torch.randn(heads, dim, generator=rng, dtype=torch.float32)
+		weights = rng(heads, dim)
 		if not path.exists():
-			save_file({"gate": quantize_i8_codes(weights).to(torch.int8)}, str(path))
+			codes, _ = split_master(weights, legacy=rng.legacy)
+			save_file({"gate": codes}, str(path))
 
 
-def pair_samples(rng: torch.Generator) -> dict[str, torch.Tensor]:
+def pair_samples(sample: NormalSamples) -> dict[str, torch.Tensor]:
 	# Keep the draw order stable so existing INT8 models can recover their remainders.
-	def sample(rows: int, cols: int) -> torch.Tensor:
-		return torch.randn(rows, cols, generator=rng, dtype=torch.float32)
-
 	return {
 		"attn/q": sample(Q_WIDTH, MODEL_DIM),
 		"attn/kv": sample(KV_WIDTH, MODEL_DIM),
@@ -202,8 +247,10 @@ def sink_master(directory: Path, samples: dict[str, torch.Tensor]) -> torch.Tens
 	return torch.cat(masters)
 
 
-def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) -> None:
-	"""Add state without changing the existing projection weight codes."""
+def init_branch_lion(
+	pair: Path, branch: str, samples: dict[str, torch.Tensor], *, legacy: bool, create_weights: bool = False,
+) -> None:
+	"""Write both parts of new projections, or recover state for existing codes."""
 	directory = pair / branch
 	names = {"ffn": ("f", "y"), "attn": ("q", "gate", "kv", "y", "sinks")}[branch]
 	state = directory / "lion"
@@ -231,17 +278,17 @@ def init_branch_lion(pair: Path, branch: str, samples: dict[str, torch.Tensor]) 
 				save_file({"sinks_master": master}, str(Path(tmp) / "sinks_master.safetensors"))
 				save_file({"sinks_momentum": momentum}, str(Path(tmp) / "sinks_momentum.safetensors"))
 				continue
-			values = samples[f"{branch}/{name}"]
-			codes = load_file(str(directory / f"{name}.safetensors"))[name]
-			if codes.dtype != torch.int8 or codes.shape != values.shape:
-				raise ValueError(f"unexpected {branch} {name} codes")
-			if torch.equal(codes, quantize_i8_codes(values).to(torch.int8)):
-				# Preserve the original nearest-even codes, including half-step ties.
-				diff = values.mul(FIXED_I8_SCALE).clamp_(-127, 127).sub_(codes)
-				remainder = diff.mul_(65536).round_().clamp_(-32768, 32767).short()
+			codes, remainder = split_master(samples[f"{branch}/{name}"], legacy=legacy)
+			path = directory / f"{name}.safetensors"
+			if create_weights:
+				save_file({name: codes}, str(path))
 			else:
-				print(f"{branch} {name} differs from the seed. Starting from the decoded INT8 weights.")
-				remainder = torch.zeros_like(codes, dtype=torch.int16)
+				existing = load_file(str(path))[name]
+				if existing.dtype != torch.int8 or existing.shape != codes.shape:
+					raise ValueError(f"unexpected {branch} {name} codes")
+				if not torch.equal(existing, codes):
+					print(f"{branch} {name} differs from the seed. Starting from the decoded INT8 weights.")
+					remainder.zero_()
 			momentum = torch.zeros_like(codes, dtype=torch.bfloat16)
 			for kind, tensor in (("remainder", remainder), ("momentum", momentum)):
 				key = f"{name}_{kind}"
@@ -257,17 +304,17 @@ def add_projection_lion(output: Path, branch: str) -> None:
 	config = json.loads((output / "config.json").read_text())
 	if config["FIXED_I8_SCALE"] != FIXED_I8_SCALE or config["pairs"] < 1:
 		raise ValueError("incompatible projection configuration")
-	rng = torch.Generator(device="cpu").manual_seed(config["seed"])
-	gate_rng = torch.Generator(device="cpu").manual_seed(config["seed"] + 3)
+	rng = NormalSamples(config["seed"], 0)
+	gate_rng = NormalSamples(config["seed"], 3)
 	# Consume the original draws even for pairs that already have state.
 	for i in range(config["pairs"]):
 		samples = pair_samples(rng)
 		if branch == "attn":
-			samples["attn/gate"] = torch.randn(N_HEADS, MODEL_DIM, generator=gate_rng, dtype=torch.float32)
-		init_branch_lion(output / f"layer_{i}", branch, samples)
+			samples["attn/gate"] = gate_rng(N_HEADS, MODEL_DIM)
+		init_branch_lion(output / f"layer_{i}", branch, samples, legacy=rng.legacy)
 
 
-def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator) -> None:
+def init_pair(directory: Path, rng: NormalSamples, gate_rng: NormalSamples) -> None:
 	def save(name: str, tensor: torch.Tensor) -> None:
 		path = directory / f"{name}.safetensors"
 		save_file({path.stem: tensor}, str(path))
@@ -275,10 +322,7 @@ def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator) 
 	for branch in ("attn", "ffn"):
 		(directory / branch).mkdir(parents=True)
 	samples = pair_samples(rng)
-	samples["attn/gate"] = torch.randn(N_HEADS, MODEL_DIM, generator=gate_rng, dtype=torch.float32)
-	# KV uses learned K/V pairs followed by fixed V. GeGLU interleaves gate and linear rows.
-	for name in ("attn/q", "attn/gate", "attn/kv", "attn/y", "ffn/f", "ffn/y"):
-		save(name, quantize_i8_codes(samples[name]).to(torch.int8))
+	samples["attn/gate"] = gate_rng(N_HEADS, MODEL_DIM)
 	keys, _ = rms_norm(samples["attn/sinks_k"])
 	save("attn/sinks_k", quantize_i8_codes(keys, K_I8_SCALE).to(torch.int8))
 	values, _ = rms_norm(samples["attn/sinks_v"])
@@ -289,11 +333,11 @@ def init_pair(directory: Path, rng: torch.Generator, gate_rng: torch.Generator) 
 	temperature = torch.zeros(N_HEADS, 1, dtype=torch.float32)
 	temperature[:N_LEARNED_HEADS] = 1.0
 	save("attn/temperature", temperature)
-	init_branch_lion(directory, "ffn", samples)
-	init_branch_lion(directory, "attn", samples)
+	for branch in ("ffn", "attn"):
+		init_branch_lion(directory, branch, samples, legacy=rng.legacy, create_weights=True)
 
 
-def init_model(output: Path, layers: int, seed: int) -> None:
+def init_model(output: Path, layers: int, seed: str | int) -> None:
 	if layers <= 0 or layers % 2:
 		raise ValueError("layers must be a positive even count of attention and FFN layers")
 	if output.exists():
@@ -308,7 +352,7 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		"FIXED_I8_SCALE": FIXED_I8_SCALE, "K_I8_SCALE": K_I8_SCALE,
 		"ATTN_OUT_I8_SCALE": ATTN_OUT_I8_SCALE,
 	}
-	rng = torch.Generator(device="cpu").manual_seed(seed)
+	rng = NormalSamples(seed, 0)
 	output.parent.mkdir(parents=True, exist_ok=True)
 	# Publish only a complete model. Each tensor can be freed after writing.
 	with TemporaryDirectory(dir=output.parent) as tmp:
@@ -321,9 +365,10 @@ def init_model(output: Path, layers: int, seed: int) -> None:
 		queries = torch.zeros(layers, MODEL_DIM, dtype=torch.float32)
 		save_file({"attnres_q": queries}, str(root / "attnres/attnres_q.safetensors"))
 		init_query_lion(root, queries)
-		gate_rng = torch.Generator(device="cpu").manual_seed(seed + 3)
+		gate_rng = NormalSamples(seed, 3)
 		for i in range(pairs):
 			init_pair(root / f"layer_{i}", rng, gate_rng)
+			print(f"Initialized pair {i + 1}/{pairs}", flush=True)
 		(root / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 		root.rename(output)
 
@@ -332,7 +377,7 @@ if __name__ == "__main__":
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--output", type=Path, default=ROOT / "model")
 	parser.add_argument("--layers", type=int, default=56, help="Attention and FFN each count as one layer (default: %(default)s)")
-	parser.add_argument("--seed", type=int, default=42)
+	parser.add_argument("--seed", help="48-byte base64 seed (default from model.init.json), or a legacy integer PyTorch seed")
 	extend = parser.add_mutually_exclusive_group()
 	extend.add_argument("--compact-queries", action="store_true", help="Remove the unused first AttnRes query from an existing stack")
 	extend.add_argument("--convert-embedding", action="store_true", help="Convert an existing INT8 embedding table to E4M3 in place")
@@ -380,7 +425,12 @@ if __name__ == "__main__":
 			add_vocab(args.output)
 			print(f"Added vocabulary head and final query to {args.output}")
 			raise SystemExit(0)
-		init_model(args.output, args.layers, args.seed)
+		seed = args.seed
+		if seed is None:
+			seed = json.loads((ROOT / "model.init.json").read_text())["seed"]
+		elif len(seed) != 64 and seed.lstrip("+-").isdecimal():
+			seed = int(seed)
+		init_model(args.output, args.layers, seed)
 	except (ValueError, FileExistsError) as error:
 		parser.error(str(error))
 	print(f"Wrote {args.layers} layers in {args.layers // 2} pairs to {args.output}")
