@@ -19,7 +19,8 @@ pub struct VocabHead {
 	kernel: VocabKernel,
 	weights: Tensor,
 	optimizer: Option<LionState>,
-	host_targets: Tensor,
+	pub host_targets: Tensor,
+	pub hits: Tensor,
 	targets: Tensor,
 	lse: Tensor,
 	loss: Tensor,
@@ -49,6 +50,7 @@ impl VocabHead {
 			weights: load("weights", DType::Int8)?,
 			optimizer,
 			host_targets,
+			hits: Tensor::new_empty(&[tokens], DType::UInt16, device.clone())?,
 			targets: Tensor::new_empty(&[tokens], DType::UInt16, device.clone())?,
 			lse: Tensor::new_empty(&[tokens], DType::F32, device.clone())?,
 			loss: Tensor::new_empty(&[tokens], DType::F32, device.clone())?,
@@ -67,7 +69,7 @@ impl VocabHead {
 
 	/// Return the node producing dX and the last reader of X. The vocabulary
 	/// update can run alongside backward until another kernel overwrites X.
-	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node) -> Result<(Node, Node)> {
+	pub fn add<'a>(&'a self, graph: &mut CudaGraph<'a>, x: &'a Tensor, ready: Node, train: bool) -> Result<(Node, Node)> {
 		let upload = graph.add_upload(&self.host_targets, &self.targets, &[])?;
 		let args = |op| VocabArgs {
 			x,
@@ -78,11 +80,11 @@ impl VocabHead {
 		};
 		let forward = graph.add_kernel(
 			&self.kernel,
-			args(VocabOp::ForwardDx { loss: &self.loss, dx: &self.grad }),
+			args(VocabOp::ForwardDx { loss: &self.loss, dx: &self.grad, hits: &self.hits }),
 			&[ready, upload],
 		)?;
 		graph.add_download(&self.loss, &self.host_loss, &[forward])?;
-		let x_free = if let Some(opt) = &self.optimizer {
+		let x_free = if train && let Some(opt) = &self.optimizer {
 			// Only forward_dx reads the old weights outside the updating block.
 			graph.add_kernel(
 				&self.kernel,

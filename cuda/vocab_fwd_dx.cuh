@@ -4,6 +4,7 @@
 
 namespace vocab {
 	constexpr f32 PROB_SCALE = 255.0f;
+	constexpr f32 LOGIT_SCALE_BASE2 = LOGIT_SCALE * math::fast::logb_e;
 
 	// Keep the weighted sum in registers for the entire scan.
 	X17_DEVICE void scan(
@@ -25,7 +26,7 @@ namespace vocab {
 			int4 s = score_tile(rx, w, col, scores);
 
 			// As in attention, the denominator uses unrounded exponentials.
-			constexpr f32 factor = LOGIT_SCALE * math::fast::logb_e;
+			constexpr f32 factor = LOGIT_SCALE_BASE2;
 			f32 p[4] = {s.x*factor, s.y*factor, s.z*factor, s.w*factor};
 			f32 peak = fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3]));
 			f32 prev_scale = 1.0f;
@@ -58,7 +59,8 @@ namespace vocab {
 
 	// Write FP32 base-2 log-sum-exp and loss in nats, plus full-magnitude BF16 dX.
 	extern "C" X17_KERNEL(THREADS) void forward_dx(
-		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, bf16 *dx
+		const i8 *x, i8 *weights, const u16 *targets, f32 *lse, f32 *loss, bf16 *dx,
+		u16 *hits = nullptr
 	) {
 		Accumulator o = {};
 		f32 m = -INFINITY, sum = 0;
@@ -107,6 +109,8 @@ namespace vocab {
 			i32 target_dot = v.x + v.y + v.z + v.w;
 			f32 log_sum = math::fast::logb(sum);
 			lse[token] = m + log_sum;
+			// Compare in the same units as scan(). A tied maximum counts as a hit.
+			if (hits) hits[token] = m == f32(target_dot) * LOGIT_SCALE_BASE2;
 			loss[token] = (m - f32(target_dot)*(LOGIT_SCALE * math::fast::logb_e)
 				+ log_sum) * f32(1.0 / math::fast::logb_e);
 		}

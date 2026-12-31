@@ -11,7 +11,7 @@ use x17ai::dtype::DType;
 use x17ai::tensor::Tensor;
 
 use super::{
-	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS, WINDOW_SIZE,
+	ATTN_OUT_I8_SCALE, ATTN_WIDTH, FIXED_I8_SCALE, F_WIDTH, HEAD_DIM, N_HEADS,
 	create_attn_da_kernel, create_attn_dw_y_kernel, create_attn_kernel, create_attn_kv_kernel,
 	create_ffn_df_kernel, create_ffn_dw_y_kernel, create_ffn_f_kernel, create_ffn_y_kernel,
 	create_i8_projection_kernel, create_input_dw_kernel, create_input_dx_kernel, invalid_data,
@@ -20,6 +20,7 @@ use super::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct AttnLayer {
+	window_size: usize,
 	pub qg: Tensor,
 	q: Tensor,
 	gate: Tensor,
@@ -236,7 +237,9 @@ impl FfnKernels {
 
 impl AttnLayer {
 	/// Load the seven files in layer_N/attn. Only learned heads have Q and K.
-	pub fn load(dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize, train: bool) -> Result<Self> {
+	pub fn load(
+		dir: &Path, device: &Rc<CudaDevice>, dim: usize, heads: usize, window_size: usize, train: bool,
+	) -> Result<Self> {
 		let i8 = |name, shape| load_tensor(dir, name, device, shape, DType::Int8);
 		let q_width = heads * HEAD_DIM;
 		let y_shape = [dim, ATTN_WIDTH];
@@ -283,7 +286,7 @@ impl AttnLayer {
 			None
 		};
 		Ok(Self {
-			qg, q, gate,
+			window_size, qg, q, gate,
 			kv: i8("kv", [q_width + ATTN_WIDTH, dim])?,
 			y: i8("y", y_shape)?,
 			optimizer,
@@ -305,7 +308,7 @@ impl AttnLayer {
 			attn_temperature: &self.temperature,
 			out: &scratch.out,
 			saved_m,
-			window_size: WINDOW_SIZE,
+			window_size: self.window_size,
 		}
 	}
 

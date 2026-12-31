@@ -1,6 +1,8 @@
 //! Full AttnRes forward. Embeddings occupy history slot zero. Each projection
 //! writes the next slot, which becomes visible to the following AttnRes call.
 
+pub mod overfit;
+
 use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
@@ -29,6 +31,11 @@ use super::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+// Older model directories predate the per-attention-layer schedule.
+fn default_attention_windows() -> Vec<usize> {
+	vec![128, 256, 512, 1024, 2048, 4096, 8192, 0]
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 struct Config {
@@ -43,6 +50,8 @@ struct Config {
 	head_dim: usize,
 	n_heads: usize,
 	n_positional_heads: usize,
+	#[serde(default = "default_attention_windows")]
+	attention_windows: Vec<usize>,
 	fixed_i8_scale: f64,
 	k_i8_scale: f64,
 	attn_out_i8_scale: f64,
@@ -50,6 +59,13 @@ struct Config {
 
 impl Config {
 	fn validate(&self) -> Result<()> {
+		if self.attention_windows.is_empty()
+			|| self.attention_windows.iter().any(|w| !w.is_multiple_of(16))
+		{
+			return Err(invalid_data(
+				"ATTENTION_WINDOWS must be a nonempty list of multiples of 16 (0 for unlimited)".into(),
+			).into());
+		}
 		if self.layers == 0
 			|| self.pairs.checked_mul(2) != Some(self.layers)
 			|| self.model_dim == 0
@@ -72,15 +88,48 @@ impl Config {
 		self.n_heads - self.n_positional_heads
 	}
 
+	// Each zero-based pair contains one attention layer and one FFN.
+	fn attention_window(&self, pair: usize) -> usize {
+		self.attention_windows[pair % self.attention_windows.len()]
+	}
+
 	fn load_pair(
 		&self, dir: &Path, device: &Rc<CudaDevice>, index: usize, lion: bool,
 	) -> Result<(AttnLayer, FfnLayer)> {
 		let path = dir.join(format!("layer_{index}"));
 		Ok((
-			AttnLayer::load(&path.join("attn"), device, self.model_dim, self.learned_heads(), lion)?,
+			AttnLayer::load(
+				&path.join("attn"), device, self.model_dim, self.learned_heads(),
+				self.attention_window(index), lion,
+			)?,
 			FfnLayer::load(&path.join("ffn"), device, self.model_dim, lion)?,
 		))
 	}
+}
+
+#[test]
+fn attention_window_schedule() -> Result<()> {
+	let mut json = serde_json::json!({
+		"layers": 56, "pairs": 28, "MODEL_DIM": 2048, "F_WIDTH": F_WIDTH,
+		"HEAD_DIM": HEAD_DIM, "N_HEADS": N_HEADS, "N_POSITIONAL_HEADS": 4,
+		"FIXED_I8_SCALE": FIXED_I8_SCALE, "K_I8_SCALE": K_I8_SCALE,
+		"ATTN_OUT_I8_SCALE": ATTN_OUT_I8_SCALE,
+	});
+	let config: Config = serde_json::from_value(json.clone())?;
+	config.validate()?;
+	for i in 0..config.pairs {
+		let expected = if i % 8 == 7 { 0 } else { 128 << (i % 8) };
+		assert_eq!(config.attention_window(i), expected, "attention layer {}", i + 1);
+	}
+	json["ATTENTION_WINDOWS"] = serde_json::json!([0]);
+	let mut config: Config = serde_json::from_value(json)?;
+	config.validate()?;
+	assert!((0..config.pairs).all(|i| config.attention_window(i) == 0));
+	config.attention_windows = vec![128, 129];
+	assert!(config.validate().is_err());
+	config.attention_windows.clear();
+	assert!(config.validate().is_err());
+	Ok(())
 }
 
 struct Model {
@@ -166,6 +215,38 @@ impl StackInput {
 		lion: bool,
 		diag: &mut Diagnostics,
 	) -> Result<Self> {
+		Self::load_n(path, dir, config, device, lion, diag, 16384)
+	}
+
+	fn read_ids(
+		path: &Path, config: &Config, pinned: Rc<PinnedCPUDevice>, tokens: usize, with_head: bool,
+	) -> Result<(Tensor, Option<Tensor>)> {
+		// Read one sequence from the start of the little-endian u16 corpus.
+		let mut bytes = vec![0; 2 * (tokens + usize::from(with_head))];
+		std::fs::File::open(path)?.read_exact(&mut bytes)?;
+		for (i, pair) in bytes.chunks_exact(2).enumerate() {
+			let id = u16::from_le_bytes([pair[0], pair[1]]);
+			if usize::from(id) >= config.vocab_size {
+				return Err(invalid_data(format!(
+					"token ID {id} at position {i} is outside the vocabulary"
+				))
+				.into());
+			}
+		}
+		let sequence = |data: &[u8]| -> Result<Tensor> {
+			let view =
+				safetensors::tensor::TensorView::new(safetensors::Dtype::U16, vec![tokens], data)?;
+			Ok(Tensor::from_safetensors_view(&view, pinned.clone())?)
+		};
+		let host = sequence(&bytes[..2 * tokens])?;
+		let targets = if with_head { Some(sequence(&bytes[2..])?) } else { None };
+		Ok((host, targets))
+	}
+
+	fn load_n(
+		path: &Path, dir: &Path, config: &Config, device: &Rc<CudaDevice>,
+		lion: bool, diag: &mut Diagnostics, count: usize,
+	) -> Result<Self> {
 		let pinned = PinnedCPUDevice::new(device.clone());
 		let tokens = path.extension().is_some_and(|ext| ext == "bin");
 		let vocab = dir.join("vocab");
@@ -179,32 +260,15 @@ impl StackInput {
 		if !(1..=65536).contains(&config.vocab_size) {
 			return Err(invalid_data("token input requires VOCAB_SIZE in 1..=65536".into()).into());
 		}
-		// Read one sequence from the start of the little-endian u16 corpus.
-		const TOKENS: usize = 16384;
-		let mut bytes = vec![0; 2 * (TOKENS + usize::from(with_head))];
-		std::fs::File::open(path)?.read_exact(&mut bytes)?;
-		for (i, pair) in bytes.chunks_exact(2).enumerate() {
-			let id = u16::from_le_bytes([pair[0], pair[1]]);
-			if usize::from(id) >= config.vocab_size {
-				return Err(invalid_data(format!(
-					"token ID {id} at position {i} is outside the vocabulary"
-				))
-				.into());
-			}
-		}
-		let sequence = |data: &[u8]| -> Result<Tensor> {
-			let view =
-				safetensors::tensor::TensorView::new(safetensors::Dtype::U16, vec![TOKENS], data)?;
-			Ok(Tensor::from_safetensors_view(&view, pinned.clone())?)
-		};
-		let head = if with_head {
+		let (host, targets) = Self::read_ids(path, config, pinned, count, with_head)?;
+		let head = if let Some(targets) = targets {
 			use x17ai::device::cuda::vocab::{DIM, VOCAB};
 			if config.vocab_size != VOCAB || config.model_dim != DIM {
 				return Err(
 					invalid_data(format!("vocabulary kernel requires [{VOCAB}, {DIM}]")).into()
 				);
 			}
-			Some(Box::new(VocabHead::load(&vocab, device, sequence(&bytes[2..])?, lion, diag)?))
+			Some(Box::new(VocabHead::load(&vocab, device, targets, lion, diag)?))
 		} else {
 			None
 		};
@@ -226,8 +290,8 @@ impl StackInput {
 		Ok(Self::Tokens {
 			head,
 			optimizer,
-			host: sequence(&bytes[..2 * TOKENS])?,
-			ids: Tensor::new_empty(&[TOKENS], DType::UInt16, device.clone())?,
+			host,
+			ids: Tensor::new_empty(&[count], DType::UInt16, device.clone())?,
 			weights: load_tensor(dir, "embedding", device, shape, DType::E4m3)?,
 			lookup: EmbeddingKernel::new(device.clone(), diag)
 				.map_err(|_| "failed to generate embedding kernel")?,
@@ -461,6 +525,15 @@ impl ForwardState {
 		// Only the diagnostic tests request a host copy of each attention output.
 		downloads: Option<&'a [Tensor]>,
 	) -> Result<CudaGraphExec<'a>> {
+		self.graph(device, model, kernels, input, output, downloads, self.backward.as_ref())
+	}
+
+	// An evaluation graph shares the live weights and workspace, with all updates omitted.
+	fn graph<'a>(
+		&'a self, device: &'a CudaDevice, model: &'a Model, kernels: &'a Kernels,
+		input: &'a StackInput, output: &'a Tensor, downloads: Option<&'a [Tensor]>,
+		backward: Option<&'a BackwardState>,
+	) -> Result<CudaGraphExec<'a>> {
 		let mut graph = CudaGraph::new(device)?;
 		// Recompute both branch inputs with the same online summation and
 		// rounding as forward. Only the destination buffer may differ.
@@ -485,7 +558,7 @@ impl ForwardState {
 			let depth = 2 * i + 1;
 			let x_attn = graph.add_kernel(&kernels.attnres, mix(depth, &self.x), &[ready])?;
 			#[cfg(test)]
-			let x_attn = if let Some(bwd) = self.backward.as_ref().filter(|_| i + 1 == model.config.pairs) {
+			let x_attn = if let Some(bwd) = backward.filter(|_| i + 1 == model.config.pairs) {
 				graph.add_download(&self.x, &bwd.attn_x, &[x_attn])?
 			} else {
 				x_attn
@@ -510,7 +583,7 @@ impl ForwardState {
 			}
 			let x_ffn = graph.add_kernel(&kernels.attnres, mix(depth + 1, &self.x), &[attn_y])?;
 			#[cfg(test)]
-			let x_ffn = if let Some(bwd) = self.backward.as_ref().filter(|_| i + 1 == model.config.pairs) {
+			let x_ffn = if let Some(bwd) = backward.filter(|_| i + 1 == model.config.pairs) {
 				graph.add_download(&self.x, &bwd.ffn_forward_x, &[x_ffn])?
 			} else {
 				x_ffn
@@ -529,8 +602,8 @@ impl ForwardState {
 		if let Some(head) = input.head() {
 			let final_x =
 				graph.add_kernel(&kernels.attnres, mix(self.history_slots.len(), &self.x), &[ready])?;
-			let (dx, x_free) = head.add(&mut graph, &self.x, final_x)?;
-			if let Some(bwd) = &self.backward {
+			let (dx, x_free) = head.add(&mut graph, &self.x, final_x, backward.is_some())?;
+			if let Some(bwd) = backward {
 				// The vocabulary weight update can run in parallel. The host
 				// copy must finish before the final history slot is reused.
 				let backward = AttnResBackwardArgs {
@@ -996,20 +1069,21 @@ fn sparse_embedding_lion() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, nvcc, a prepared Lion pair and data/train/0000.bin"]
+#[ignore = "requires CUDA, nvcc, two prepared Lion pairs and data/train/0000.bin"]
 fn attention_replay_across_pairs() -> Result<()> {
 	let device = CudaDevice::new(0)?;
 	let dir = Path::new("model");
 	let mut config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
 	config.validate()?;
-	// Load the prepared pair twice with independent weights and optimizer state.
-	// The second pair overwrites all three projections from the first.
+	// The second pair uses a different window and overwrites all three projections.
 	let dim = config.model_dim;
-	let last = config.pairs - 1;
-	let load_pair = || config.load_pair(dir, &device, last, true);
-	let pairs = vec![load_pair()?, load_pair()?];
 	config.pairs = 2;
 	config.layers = 4;
+	config.attention_windows = vec![128, 256];
+	let pairs = vec![
+		config.load_pair(dir, &device, 0, true)?,
+		config.load_pair(dir, &device, 1, true)?,
+	];
 	let queries = Tensor::from_safetensors_file(dir.join("attnres/attnres_q.safetensors"), device.clone())?;
 	let model = Model { queries: queries.rows(0..config.layers)?, query_momentum: None, pairs, config };
 	let mut diag = Diagnostics::new();
@@ -1032,6 +1106,28 @@ fn attention_replay_across_pairs() -> Result<()> {
 			assert!(row.iter().all(|v| v.is_finite()) && row.iter().any(|&v| v != 0.0));
 		}
 	}
+	// The last replay leaves the first layer's projections in scratch. Use the same
+	// post-update sinks and temperatures for both direct launches.
+	let args = model.pairs[0].0.attention_args(&state.attn_scratch, None);
+	assert_eq!(args.window_size, 128);
+	assert_eq!(model.pairs[1].0.attention_args(&state.attn_scratch, None).window_size, 256);
+	let tokens = output.size(0);
+	for window in [0, args.window_size, tokens * 2] {
+		let scores: usize = (0..tokens).map(|t| 1 + if window == 0 { t } else { t.min(window) }).sum();
+		let ops = 4 * model.config.learned_heads() * HEAD_DIM * scores;
+		assert_eq!(kernels.attn.attention.n_ops(tokens, window), ops as f64);
+	}
+	kernels.attn.attention.launch(args)?;
+	let limited = args.out.copy_to_cpu()?;
+	let mut unrestricted = args;
+	unrestricted.window_size = 0;
+	kernels.attn.attention.launch(unrestricted)?;
+	let full = args.out.copy_to_cpu()?;
+	device.synchronize()?;
+	// At t = 128 all 128 previous tokens are still visible.
+	let end = (args.window_size + 1) * ATTN_WIDTH;
+	assert!(codes(&limited)[..end] == codes(&full)[..end]);
+	assert!(codes(&limited)[end..] != codes(&full)[end..]);
 	Ok(())
 }
 

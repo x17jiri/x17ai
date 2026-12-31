@@ -30,8 +30,8 @@ Embeddings, sinks, head temperatures and AttnRes queries have FP32 masters and B
 | Lion momentum for AttnRes queries | 0.22 | 0.25 |
 | E4M3 history, reused for gradients | 1,824.00 | 2,080.00 |
 | AttnRes and attention forward statistics | 224.06 | 256.06 |
-| Shared scratch, token IDs, loss and gradients | 480.88 | 480.94 |
-| **Total** | **6,781.85** | **7,622.62** |
+| Shared scratch, token IDs, loss, hits and gradients | 480.91 | 480.98 |
+| **Total** | **6,781.88** | **7,622.65** |
 
 With the old 32K vocabulary and before adding query momentum,
 `nvidia-smi` reported a peak of 7,031 MiB
@@ -549,10 +549,10 @@ tokens or branches. Normalizing FP8 codes and saving a decode scale
 preserves the original magnitude, so that operation alone does not
 cancel a factor.
 
-The current [`WINDOW_SIZE = 0`](../src/main.rs) keeps full causal attention
-as the benchmark baseline. Compare finite windows against it on throughput
-and validation loss before choosing the training window. Use the same
-window for forward, replay and backward.
+The [stack window schedule](design.md#sliding-windows) applies to forward,
+replay, dQ and dK/dV. The single-pair benchmark keeps full causal attention.
+Set `ATTENTION_WINDOWS` to `[0]` in the model configuration for the same
+baseline across the whole stack.
 
 The [runner](../src/main.rs) already saves Q and packed KV (Q and learned V ×8,
 K and positional V ×16), BF16 gate logits, and two FP32 tensors. `attn_m[head, token]` stores the folded
@@ -654,10 +654,11 @@ regenerate the kernels and write outputs to `tmp/block_rust/`, then
   same BF16 gradients and decoded activation operands.
 - The [input gradient check](../verify_ffn_dx.py) compares BF16 dX with
   FP32 autograd using the stored BF16 dZ.
-- `cargo test --bin x17ai attention_replay_across_pairs -- --ignored` runs two
-  independent copies of the prepared pair. It checks that backward recovers
+- `cargo test --bin x17ai attention_replay_across_pairs -- --ignored` runs the
+  first two pairs with windows of 128 and 256. It checks that backward recovers
   the first attention output exactly after the second pair overwrote Q, KV
-  and gate logits, and that both pairs produce query gradients.
+  and gate logits, and that both pairs produce query gradients. It also checks
+  that the first 129 outputs match unrestricted attention and later outputs differ.
 - `cargo test --bin x17ai sparse_embedding_lion -- --ignored` checks
   the two-step embedding update against a CPU reference, including repeated
   IDs, exact cancellation and changed IDs on graph replay.

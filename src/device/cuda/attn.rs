@@ -81,18 +81,12 @@ impl AttnKernelConfig {
 		self.heads_per_kernel() * self.head_dim
 	}
 
+	#[allow(clippy::cast_precision_loss)]
 	pub fn n_ops(self, seq_len: usize, window_size: usize) -> f64 {
-		#[allow(clippy::cast_precision_loss)]
-		let attended_tokens_per_query = if window_size > 0 {
-			(window_size as f64) + 1.0
-		} else {
-			(seq_len as f64) / 2.0 + 0.5
-		};
-
-		#[allow(clippy::cast_precision_loss)]
-		{
-			4.0 * ((self.learned_heads * self.head_dim) as f64) * (seq_len as f64) * attended_tokens_per_query
-		}
+		// Each query sees one sink plus min(t, window) previous tokens.
+		let window = if window_size == 0 { seq_len } else { window_size.min(seq_len) };
+		let scores = (window as f64 + 1.0) * (seq_len as f64 - window as f64 / 2.0);
+		4.0 * (self.learned_heads * self.head_dim) as f64 * scores
 	}
 
 	fn validate(self, diag: &mut Diagnostics) -> Result<(), KernelGeneratorError> {

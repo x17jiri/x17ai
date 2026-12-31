@@ -43,6 +43,7 @@ const F_WIDTH: usize = 2048;
 const FIXED_I8_SCALE: f64 = 8.0;
 const K_I8_SCALE: f64 = 16.0;
 const ATTN_OUT_I8_SCALE: f64 = 16.0;
+// Single-pair benchmark only. The model stack uses Config::attention_window.
 const WINDOW_SIZE: usize = 0;
 const L2_NORM_EPS: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0);
 
@@ -60,12 +61,19 @@ fn time_gemm<'d, 'a, E: gemm::GemmEpilogue>(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(mode) = args.next() {
-		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin [--lion]]]";
+		let usage = "usage: x17ai [--model DIR [INPUT.safetensors|TOKENS.bin [--lion | --overfit STEPS VALIDATION.bin [TOKENS]]]]";
 		let dir = args.next().ok_or(usage)?;
 		let input = args.next().map(PathBuf::from).unwrap_or_else(|| tensor_path("x_f8.safetensors"));
 		let lion = match args.next() {
 			None => false,
 			Some(flag) if flag == "--lion" => true,
+			Some(flag) if mode == "--model" && flag == "--overfit" => {
+				let steps = args.next().ok_or(usage)?.to_string_lossy().parse()?;
+				let validation = args.next().ok_or(usage)?;
+				let tokens = args.next().map(|n| n.to_string_lossy().parse()).transpose()?.unwrap_or(16384);
+				if args.next().is_some() { return Err(usage.into()); }
+				return stack::overfit::run(Path::new(&dir), &input, Path::new(&validation), steps, tokens);
+			},
 			_ => return Err(usage.into()),
 		};
 		if mode != "--model" || args.next().is_some() {

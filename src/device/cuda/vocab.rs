@@ -26,8 +26,8 @@ pub struct VocabKernel {
 pub use super::lion::Lion;
 
 pub enum VocabOp<'a> {
-	/// Writes FP32 loss in nats, base-2 L, and full-magnitude BF16 dX.
-	ForwardDx { loss: &'a Tensor, dx: &'a Tensor },
+	/// Writes FP32 loss in nats, base-2 L, full-magnitude BF16 dX and one hit flag per token.
+	ForwardDx { loss: &'a Tensor, dx: &'a Tensor, hits: &'a Tensor },
 	/// Reads L from ForwardDx before overwriting all three weight buffers.
 	BackwardLion { remainder: &'a Tensor, momentum: &'a Tensor, params: Lion },
 }
@@ -95,8 +95,9 @@ impl<'a> GraphKernel<'a> for VocabKernel {
 		];
 		let block = [THREADS, 1, 1];
 		match op {
-			VocabOp::ForwardDx { loss, dx } => {
+			VocabOp::ForwardDx { loss, dx, hits } => {
 				tensor_check::vector_shape(OP, "loss", loss, tokens, device, DType::F32)?;
+				tensor_check::vector_shape(OP, "hits", hits, tokens, device, DType::UInt16)?;
 				tensor_check::matrix_shape(
 					OP,
 					"dx",
@@ -107,16 +108,17 @@ impl<'a> GraphKernel<'a> for VocabKernel {
 				)?;
 				if !tokens.is_multiple_of(8) || tensor_check::overlaps(loss, lse)
 					|| tensor_check::overlaps(dx, loss) || tensor_check::overlaps(dx, lse)
+					|| [args.x, args.weights, args.targets, args.lse, loss, dx].iter().any(|t| tensor_check::overlaps(t, hits))
 				{
 					return Err(ErrPack::new(
 						TensorOpError::Other,
-						"forward_dx requires 8-token tiles and distinct loss, L and dX",
+						"forward_dx requires 8-token tiles and distinct loss, L, dX and hit flags",
 					));
 				}
-				let [mut loss, mut dx] = [loss, dx].map(Tensor::device_ptr);
+				let [mut loss, mut dx, mut hits] = [loss, dx, hits].map(Tensor::device_ptr);
 				let [x, w, ids, l] = common;
-				let mut raw = [x, w, ids, l, (&raw mut loss).cast(), (&raw mut dx).cast()];
-				// SAFETY: Six device pointers in forward_dx order, one block per eight tokens.
+				let mut raw = [x, w, ids, l, (&raw mut loss).cast(), (&raw mut dx).cast(), (&raw mut hits).cast()];
+				// SAFETY: Seven device pointers in forward_dx order, one block per eight tokens.
 				unsafe {
 					target.launch(
 						device,
@@ -171,4 +173,42 @@ impl<'a> GraphKernel<'a> for VocabKernel {
 			},
 		}
 	}
+}
+
+#[test]
+#[ignore = "requires CUDA and nvcc"]
+fn vocab_target_at_maximum() -> Result<(), Box<dyn std::error::Error>> {
+	use super::graph::Direct;
+	use crate::literal::TensorLiteral1D;
+	use safetensors::tensor::{Dtype, TensorView};
+
+	let device = CudaDevice::new(0)?;
+	let mut diag = Diagnostics::new();
+	let kernel = VocabKernel::new(device.clone(), &mut diag)
+		.map_err(|_| diag.list.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
+	// Positive inputs have two tied winners in different vocabulary tiles.
+	// Negative inputs have a unique winner. Zero ties every vocabulary item.
+	let mut codes = vec![0_u8; VOCAB * DIM];
+	codes[DIM..2*DIM].fill(3);
+	codes[(VOCAB-1)*DIM..].fill(3);
+	codes[2*DIM..3*DIM].fill((-2_i8) as u8);
+	let view = TensorView::new(Dtype::I8, vec![VOCAB, DIM], &codes)?;
+	let weights = Tensor::from_safetensors_view(&view, device.clone())?;
+	let rows = [1_i8, 2, 1, -3, -1, 0, 0, 7].map(|v| [v as u8; DIM]);
+	let ids = [1_u16, (VOCAB-1) as u16, 2, 2, 0, 0, 1, 0];
+	let view = TensorView::new(Dtype::I8, vec![8, DIM], rows.as_flattened())?;
+	let x = Tensor::from_safetensors_view(&view, device.clone())?;
+	let targets = Tensor::new(&TensorLiteral1D::new(&ids), device.clone())?;
+	let lse = Tensor::new_empty(&[8], DType::F32, device.clone())?;
+	let loss = Tensor::new_empty(&[8], DType::F32, device.clone())?;
+	let hits = Tensor::new_empty(&[8], DType::UInt16, device.clone())?;
+	let dx = Tensor::new_empty(&[8, DIM], DType::Bf16, device.clone())?;
+	let op = VocabOp::ForwardDx { loss: &loss, dx: &dx, hits: &hits };
+	kernel.submit(VocabArgs { x: &x, weights: &weights, targets: &targets, lse: &lse, op }, Direct)?;
+	let result = hits.copy_to_cpu()?;
+	device.synchronize()?;
+	// SAFETY: Synchronized CPU copy of eight u16 hit flags.
+	let actual = unsafe { std::slice::from_raw_parts(result.device_ptr().as_ptr::<u16>(), 8) };
+	assert_eq!(actual, [1, 1, 0, 1, 0, 1, 1, 0]);
+	Ok(())
 }

@@ -408,6 +408,25 @@ kernel after the final merge.
 
 ## INT8 attention
 
+### Sliding windows
+
+The stack repeats an eight-layer schedule over attention layers. FFNs
+and AttnRes queries do not advance it. The 56-layer model has 28 attention
+layers, so attention layers 8, 16 and 24 see the full causal prefix.
+
+| Attention layer within each cycle | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Previous tokens | 128 | 256 | 512 | 1,024 | 2,048 | 4,096 | 8,192 | All |
+
+At query position `t`, a learned head sees its sink and real tokens
+`max(0, t - W) <= s < t`. For unlimited attention, the lower bound is zero.
+SSMax uses the visible count, so its length factor stops growing once
+the window fills. The four fixed positional heads keep their original
+lags. The same [layer arguments](../src/layers.rs) supply the window to
+forward, replay, dQ and dK/dV.
+
+### Kernel layout
+
 Forward and replay process two heads and 64 query tokens per block.
 Each pair of 32-channel heads fills one 128-byte KV row. The double
 buffer for 16 KV rows per step takes 4 KiB. Each Q row copies 64 bytes

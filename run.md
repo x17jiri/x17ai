@@ -79,6 +79,14 @@ reads the depth from the model and accepts existing 64-layer stacks.
 Each file contains one tensor named after the file stem. The default
 layout follows the dimensions in `block.config.json`.
 
+The stack reads `ATTENTION_WINDOWS` from `model/config.json`. Its default
+is `[128, 256, 512, 1024, 2048, 4096, 8192, 0]`, including for older models
+without this field. The [cycle](docs/design.md#sliding-windows) starts at
+`layer_0/attn` and repeats at `layer_8/attn`. Use a nonempty list of multiples
+of 16. Zero means all previous tokens, so `[0]` restores full causal attention
+throughout the stack. Changes take effect on the next launch with the same
+weights. The standalone benchmark still uses `WINDOW_SIZE = 0`.
+
 `model/embedding.safetensors` holds the independent input embedding table
 of shape `[VOCAB_SIZE, MODEL_DIM]` (16,384 × 2,048, 32 MiB in FP8 E4M3).
 It uses a standard normal initialization with seed + 1, leaving all layer
@@ -166,6 +174,22 @@ decay 0.1. Temperatures use one tenth of the base learning rate (0.00001).
 Loss is measured before the update.
 The updated weights and optimizer state live in GPU memory and
 are discarded when the process exits.
+
+Use `--overfit STEPS VALIDATION.bin [TOKENS]` to repeat one training sequence
+with those same Lion settings. For example, run
+
+```sh
+cargo run -- --model model data/train/0000.bin --overfit 64 data/validation/0000.bin
+```
+
+The default is 16,384 predictions. For a shorter test, append a positive
+multiple of 64 up to 16,384. Each split uses its first `TOKENS + 1` IDs.
+The [experiment](docs/overfit/README.md) records training metrics after each
+update and evaluates the other sequence at initialization, every 16 updates
+and at the end. Validation uses a separate graph without any optimizer steps.
+The CSV in `tmp/block_rust/overfit_<tokens>_<steps>.csv` reports mean loss in
+nats and the fraction of targets with the highest logit, including ties.
+The final training measurement also uses the evaluation graph.
 
 New models include optimizer state for all pairs. In each pair,
 `layer_N/ffn/lion/` holds `f_remainder.safetensors`,
